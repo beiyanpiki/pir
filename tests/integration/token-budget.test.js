@@ -118,9 +118,9 @@ async function withRepo(fn) {
 
 /**
  * A reviewer that reads the changed hunk every round (an unread diff would
- * schedule the forced coverage round and confound "one more round" with "the
- * coverage follow-up"), records `firstRound` candidates in round 1 and asks
- * for exactly `rounds` rounds in total.
+ * schedule a coverage pass (ADR 0025) and confound "one more round" with a
+ * pass), records `firstRound` candidates in round 1 and asks for exactly
+ * `rounds` rounds in total.
  */
 function reviewingReviewer(rounds, firstRound) {
   let seen = 0;

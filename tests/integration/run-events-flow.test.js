@@ -55,8 +55,8 @@ function setupRepo() {
 }
 
 async function reviewerRecordsCandidate(tool) {
-  // The reviewer pages the diff's raw hunk: a competent pass reads the change,
-  // so coverage follow-up never needs to fire in this fixture.
+  // The reviewer pages the diff's raw hunk: the change is covered, so no
+  // coverage pass is scheduled in this fixture (ADR 0025).
   await tool("get_change").execute({ path: "src/pay.ts", hunkIndex: 0 });
   await tool("record_candidate").execute({
     title: "retry quota consumed without remote attempt",

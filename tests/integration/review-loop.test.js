@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
-import { createTempGitRepo, submitVerdictWithEvidence } from "../fixtures/helpers.js";
+import { createTempGitRepo, readWholeDiff, submitVerdictWithEvidence } from "../fixtures/helpers.js";
 import { createAppContext } from "../../dist/app/context.js";
 import { findIssues } from "../../dist/core/supervisor.js";
 import { applyVerdict, createReviewState } from "../../dist/core/review-state.js";
@@ -34,6 +34,10 @@ function factory(reviewer, verifier, measured = false) {
             assert.ok(found, `missing tool ${name}`);
             return found;
           };
+          // ADR 0025: a reviewer that completes over an unread diff now gets a
+          // coverage pass. None of these tests is about coverage, so every
+          // reviewer session reads the diff before its own script runs.
+          if (config.systemRole === "code reviewer") await readWholeDiff(tools);
           await (config.systemRole === "code reviewer" ? reviewer : verifier)(tools, text, config);
         },
         getLastAssistantText: () => "done",

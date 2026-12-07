@@ -67,7 +67,7 @@ export type FanoutSessionAccounting = Pick<ReviewerRoundResult, "usage" | "cover
  *
  * The caller does this per completed session the moment the pool settles and before anything else can throw: a sibling session failing must not discard the reads that already landed (dogfood F-122). Evidence replays first and the charge lands second, both in the order the session recorded them.
  *
- * `fallback` is the prompt-side content shared by every session of the round (memory pack, language guidance, user background, PROJECT RULES section — the latter is prompt content too, dogfood F-7/F-9); the session's own assistant text and summary are appended, so a session without measured usage is estimated from everything its prompt actually carried and attributed to the reviewer role.
+ * `fallback` is the prompt-side content shared by every session of the round (memory pack, language guidance, user background, PROJECT RULES section — the latter is prompt content too, dogfood F-7/F-9); the session's own assistant text and summary are appended, so a session without measured usage is estimated from everything its prompt actually carried and attributed to the reviewer role. A hunk entry's optional line count travels with it on the replay (ADR 0025): a coverage pass delivers a hunk it could only partly fit by line count, and the ledger must not take that for the whole hunk. No angle session carries a pass today; the replay simply stays consistent with the single-session one.
  */
 export function settleFanoutSession(
   session: FanoutSessionAccounting,
@@ -75,7 +75,7 @@ export function settleFanoutSession(
   coverage: Pick<ChangeCoverage, "recordHunk" | "recordRead">,
   ...fallback: Array<string | undefined>
 ): void {
-  for (const hunk of session.coverageEvidence?.hunks ?? []) coverage.recordHunk(hunk.path, hunk.hunkIndex);
+  for (const hunk of session.coverageEvidence?.hunks ?? []) coverage.recordHunk(hunk.path, hunk.hunkIndex, hunk.lines);
   for (const read of session.coverageEvidence?.reads ?? []) coverage.recordRead(read.path, read.range);
   budget.chargeSession(session.usage, "reviewer", ...fallback, session.assistantText, session.summary);
 }

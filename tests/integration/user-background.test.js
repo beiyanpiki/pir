@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { createTempGitRepo, submitVerdictWithEvidence } from "../fixtures/helpers.js";
+import { createTempGitRepo, readWholeDiff, submitVerdictWithEvidence } from "../fixtures/helpers.js";
 import { createAppContext } from "../../dist/app/context.js";
 import { findIssues } from "../../dist/core/supervisor.js";
 import { resolveUserBackground } from "../../dist/core/user-background.js";
@@ -58,6 +58,10 @@ function capturingFactory(seen) {
           };
           if (config.systemRole === "code reviewer") {
             seen.reviewer.push(text);
+            // ADR 0025: a reviewer that completes over an unread diff now gets a
+            // coverage pass. This fixture only captures prompts, so it reads the
+            // diff first and no pass is scheduled.
+            await readWholeDiff(tool);
             await tool("record_candidate").execute({
               title: "off-by-one", claim: "next returns n+2", trigger: "call next(1)", category: "correctness", severity: "P2",
               anchors: [{ path: "src/app.ts", startLine: 1 }],

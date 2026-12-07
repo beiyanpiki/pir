@@ -11,7 +11,7 @@ import { buildMemoryPack, matchIssueHistory } from "../memory/retrieval.js";
 import { runTranscriptDir, transcriptsEnabled } from "../agents/transcripts.js";
 import type { AgentSessionFactory, SessionUsage } from "../agents/types.js";
 import { ReviewerRoundError, runReviewerRound, type ReviewerRoundResult } from "../agents/reviewer.js";
-import { resolveAngleIds, type AngleDef } from "../agents/prompts.js";
+import { resolveAngleIds, coveragePassLines, type AngleDef, type CoveragePassContext } from "../agents/prompts.js";
 import { runVerifier } from "../agents/verifier.js";
 import { loadBuiltInPacks, resolveLanguagePacks, type ActivePack } from "../plugins/index.js";
 import { applyProjectRules, loadProjectRules, type ProjectRulesSummary } from "../rules/project-rules.js";
@@ -22,7 +22,7 @@ import { CoverageLedger, type CoverageSummary } from "./coverage.js";
 import { calculateInformationGain, shouldStop } from "./convergence.js";
 import { expandFrontier } from "./frontier.js";
 import { applyVerdict, computeRunVerdict, createReviewState, reportedCount, type RoundInfo, type RunVerdict } from "./review-state.js";
-import { ChangeCoverage } from "./change-coverage.js";
+import { ChangeCoverage, COVERAGE_PASS_MAX_CHARS, COVERAGE_PASS_MAX_HUNKS, type CoveragePassChunk } from "./change-coverage.js";
 import { buildFanoutIdMap, fanoutSessionCandidates, foldFanoutIdMaps, mergeFanoutFailures, reassignFanoutDisplayIds, runFanoutRound, settleFanoutSession, type FanoutFailure, type FanoutIdMapSession, type FanoutSuccess } from "./fanout.js";
 import { userBackgroundRecord, type UserBackground } from "./user-background.js";
 import type { VerifiedFinding } from "../findings/types.js";
@@ -483,6 +483,26 @@ async function drainVerifications(
   return counters;
 }
 
+/**
+ * ADR 0025: shape a planned coverage pass for the reviewer prompt — the
+ * ledger's flat hunk list grouped by file in its own order, each file
+ * labelled with its change status. The chunk is a prefix of the ledger's
+ * file order, so a file's hunks are contiguous, but grouping by path keeps
+ * that a property of the output rather than an assumption about the input.
+ */
+function coveragePassContext(chunk: CoveragePassChunk, index: number, fileStatus: ReadonlyMap<string, string>): CoveragePassContext {
+  const files = new Map<string, { path: string; status: string; hunks: Array<CoveragePassContext["files"][number]["hunks"][number]> }>();
+  for (const { path, hunkIndex, header, lines, remainingLines, offset, newStart, newLineCount } of chunk.hunks) {
+    let file = files.get(path);
+    if (!file) {
+      file = { path, status: fileStatus.get(path) ?? "modified", hunks: [] };
+      files.set(path, file);
+    }
+    file.hunks.push({ hunkIndex, header, lines, remainingLines, offset, newStart, newLineCount });
+  }
+  return { index, hunksDelivered: chunk.hunks.length, hunksTotal: chunk.hunksTotal, unreadBefore: chunk.unreadBefore, unreadAfter: chunk.unreadAfter, files: [...files.values()] };
+}
+
 export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
   const options = deps.options ?? {};
   const maxRounds = positiveInteger(options.maxRounds ?? DEFAULT_MAX_ROUNDS, "maxRounds");
@@ -593,6 +613,9 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
     });
   }
   let needsReview = true;
+  // ADR 0025: coverage passes scheduled so far — each pass's 1-based number.
+  let coveragePasses = 0;
+  const fileStatus = new Map(changeSet.files.map((file) => [file.path, file.status]));
   const errors = { verificationErrors: 0, uncertaintyReasons: {} as Partial<Record<UncertaintyReason, number>> };
 
   try {
@@ -601,31 +624,47 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
         state.stoppedBecause = `max findings reached (${maxFindings})`;
         break;
       }
-      if (!needsReview && state.pending.length === 0) {
-        state.stoppedBecause = "reviewer signaled completion";
-        break;
-      }
-      const stop = shouldStop(state, budget);
-      if (stop.stop) {
-        // Every remaining ceiling is hard (explicit --max-tokens, wall clock;
-        // ADR 0006 amendment), so a stop is a stop: nothing defers it to
-        // drain a backlog, because the drain refuses admissions under the
-        // same ceilings and the queue could never shrink.
-        state.stoppedBecause = stop.reason!;
-        break;
+      // The exit reason keeps its precedence and wording: reviewer completion
+      // outranks every shouldStop condition and is decided without asking it.
+      const completion = !needsReview && state.pending.length === 0;
+      const verdict = completion ? null : shouldStop(state, budget);
+      const reason = completion ? "reviewer signaled completion" : verdict?.stop ? verdict.reason! : null;
+      // ADR 0025: a coverage pass is scheduled at every non-budget exit. It
+      // bypasses only the round limit and the convergence stop — the two
+      // reasons that mean "discovery has nothing more", not "the run must
+      // stop". Budgets stay final: every remaining ceiling is hard (explicit
+      // --max-tokens, wall clock; ADR 0006 amendment), so a stop is a stop —
+      // nothing defers it to drain a backlog, because the drain refuses
+      // admissions under the same ceilings and the queue could never shrink
+      // — and it refuses a pass too. The findings cap (checked above) and a
+      // non-empty verification queue end the loop exactly as before.
+      let coveragePass: CoveragePassContext | undefined;
+      if (reason !== null) {
+        const chunk = state.pending.length === 0 && budget.exhausted() === null
+          ? changeCoverage.nextCoveragePass({ maxChars: COVERAGE_PASS_MAX_CHARS, maxHunks: COVERAGE_PASS_MAX_HUNKS })
+          : null;
+        if (!chunk) {
+          state.stoppedBecause = reason;
+          break;
+        }
+        coveragePasses += 1;
+        coveragePass = coveragePassContext(chunk, coveragePasses, fileStatus);
+        onProgress({ type: "info", message: `coverage pass ${coveragePasses}: delivering ${chunk.hunks.length} unread diff hunk(s) across ${coveragePass.files.length} file(s) (${chunk.unreadBefore} of ${chunk.hunksTotal} unread)` });
       }
       state.round += 1;
-      onProgress({ type: "round-start", round: state.round, message: `review round ${state.round}${state.pending.length ? " (pending verification)" : ""}` });
+      onProgress({ type: "round-start", round: state.round, message: `review round ${state.round}${coveragePass ? ` (coverage pass ${coveragePasses})` : state.pending.length ? " (pending verification)" : ""}` });
 
       let result: ReviewerRoundResult | undefined;
       let freshCount = 0;
-      // Drain existing work before paying for another discovery session.
-      if (state.pending.length === 0 && needsReview) {
+      // Drain existing work before paying for another discovery session. A
+      // scheduled pass is the one exception to the needsReview gate: it runs
+      // precisely because discovery stopped, with an empty queue (ADR 0025).
+      if (coveragePass || (state.pending.length === 0 && needsReview)) {
         // Angle fan-out: round 1 with --angles fans out one specialized reviewer session
         // per angle instead of one general session (every budget-affordable
         // angle runs, at most MAX_FANOUT_CONCURRENCY at a time; later rounds
         // stay general with the merged focus).
-        const roundAngles = state.round === 1 && angles.length > 0
+        const roundAngles = !coveragePass && state.round === 1 && angles.length > 0
           ? angles.slice(0, angleFanoutCount(angles.length, budget, options))
           : [];
         if (roundAngles.length > 0 && roundAngles.length < angles.length) {
@@ -751,8 +790,10 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
             blockers: oks.flatMap(({ ok }) => ok.blockers ?? []),
           };
         } else {
-        const reviewerFile = `reviewer-r${state.round}.json`;
-        if (transcriptDir) sessionFiles.push({ file: reviewerFile, transcriptFile: reviewerFile, sessionKind: "reviewer", round: state.round });
+        // ADR 0025: a pass is always this single general session — angle fan-out is discovery's — with its own transcript name so it never collides with a discovery round of the same number.
+        const pass = coveragePass;
+        const reviewerFile = pass ? `reviewer-r${state.round}-coverage.json` : `reviewer-r${state.round}.json`;
+        if (transcriptDir) sessionFiles.push({ file: reviewerFile, transcriptFile: reviewerFile, sessionKind: "reviewer", round: state.round, ...(pass ? { coveragePass: true as const } : {}) });
         result = await runReviewerRound({
           factory: deps.factory, ctx: toolCtx, memoryPack: memoryPack.text, round: state.round,
           maxRounds, maxFindings, findingsRemaining: maxFindings === null ? null : maxFindings - reportedCount(state),
@@ -762,6 +803,7 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
           languageGuidance: reviewerLanguageGuidance,
           projectRules: projectRuleApplication.section || undefined,
           ...(background ? { userBackground: background } : {}),
+          ...(pass ? { coveragePass: pass } : {}),
           transcriptFile: transcriptDir ? path.join(transcriptDir, reviewerFile) : undefined,
           onSessionEvent: sink.session({ sessionKind: "reviewer", role: "code reviewer", model: options.model, round: state.round,
             ...(transcriptDir ? { transcriptFile: reviewerFile } : {}) }),
@@ -769,16 +811,18 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
         // Replay the round's coverage evidence the moment it exists: anything
         // throwing later in the round (drain, budget, persistence) must not
         // discard the reviewer's deliberate reads from the ledger (F-122).
-        for (const hunk of result.coverageEvidence?.hunks ?? []) changeCoverage.recordHunk(hunk.path, hunk.hunkIndex);
+        for (const hunk of result.coverageEvidence?.hunks ?? []) changeCoverage.recordHunk(hunk.path, hunk.hunkIndex, hunk.lines);
         for (const read of result.coverageEvidence?.reads ?? []) changeCoverage.recordRead(read.path, read.range);
-        budget.chargeSession(result.usage, "reviewer", memoryPack.text, reviewerLanguageGuidance, background?.text, projectRuleApplication.section, result.assistantText, result.summary);
+        // ADR 0025: the delivered diff is prompt content too, so a usage-less pass session's fallback estimate charges its rendered section (F-7/F-9, the PROJECT RULES precedent).
+        budget.chargeSession(result.usage, "reviewer", memoryPack.text, reviewerLanguageGuidance, background?.text, projectRuleApplication.section, pass ? coveragePassLines(pass).join("\n\n") : undefined, result.assistantText, result.summary);
         if (!result.submitted) throw new Error("reviewer did not call finish_round");
         const dedup = deduplicateCandidates(result.candidates, state.known);
         freshCount = dedup.fresh.length;
         state.known.push(...dedup.fresh);
         state.pending.push(...dedup.fresh);
         state.pending.sort((a, b) => SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity]);
-        needsReview = result.needsMoreRounds;
+        // ADR 0025: a pass never clears needsReview — whether discovery has more to investigate is discovery's verdict, and a pass can only add an open question of its own.
+        needsReview = pass ? (needsReview || result.needsMoreRounds) : result.needsMoreRounds;
         state.priorSummary = [
           result.summary,
           ...(result.coverage ?? []).map((s) => `Covered: ${s}`),
@@ -802,6 +846,7 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
         pending: state.pending.length,
         reviewerRan: result !== undefined, summary: result?.summary ?? "Verified queued candidates",
         coverage: changeCoverage.counts(),
+        ...(coveragePass ? { coveragePass: true } : {}),
       });
       deps.memory.findings.touchRun(run.id);
       if (result) expandFrontier(state, result, drained.feedbackVerdicts);
@@ -812,32 +857,6 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
       // includes rejections, which are dry by definition.
       calculateInformationGain(state, freshCount, drained.confirmed + drained.uncertain + drained.suppressed);
       onProgress({ type: "round-end", round: state.round, message: `round ${state.round}: ${freshCount} new, ${drained.confirmed} confirmed, ${drained.rejected} rejected, ${drained.uncertain} uncertain, ${state.pending.length} pending` });
-      // coverage follow-up (interventional, once per run): the reviewer signaled
-      // completion while diff hunks remain unread — spend one forced
-      // follow-up round pointing at them. needsReview=false means a reviewer
-      // completed somewhere this run, so this also evaluates at the end of
-      // the drain-only rounds that empty a completion round's backlog (the
-      // trigger must not die with the round that produced it, F-125). Only
-      // when the next iteration would actually run a reviewer: no pending
-      // queue (F-124) and no shouldStop condition — rounds, budget,
-      // convergence, evaluated after this round's information gain — about
-      // to end the run, so the event and the once-per-run flag are never
-      // spent on a round that cannot happen (F-123). A reviewer that still
-      // refuses cannot loop; the audit loop is untouched.
-      if (
-        !needsReview && !state.forcedCoverageRoundUsed &&
-        state.pending.length === 0 &&
-        (maxFindings === null || reportedCount(state) < maxFindings) &&
-        !shouldStop(state, budget).stop
-      ) {
-        const unread = changeCoverage.unreadHunks(12);
-        if (unread.length > 0) {
-          state.forcedCoverageRoundUsed = true;
-          state.focus = [`Unread diff hunks: ${unread.map((u) => `${u.path}:${u.hunkIndex}`).join(", ")}`, ...state.focus].slice(0, 16);
-          needsReview = true;
-          onProgress({ type: "info", message: `forced coverage round: reviewer signaled completion with ${unread.length} unread diff hunk(s)` });
-        }
-      }
     }
   } catch (error) {
     if (error instanceof ReviewerRoundError) {
@@ -849,7 +868,7 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
       state.pending.push(...recovered);
       budget.chargeSession(error.usage, "reviewer", error.message);
       // The failed round's deliberate reads still count toward the ledger.
-      for (const hunk of error.coverageEvidence?.hunks ?? []) changeCoverage.recordHunk(hunk.path, hunk.hunkIndex);
+      for (const hunk of error.coverageEvidence?.hunks ?? []) changeCoverage.recordHunk(hunk.path, hunk.hunkIndex, hunk.lines);
       for (const read of error.coverageEvidence?.reads ?? []) changeCoverage.recordRead(read.path, read.range);
     }
     const failureRows = [

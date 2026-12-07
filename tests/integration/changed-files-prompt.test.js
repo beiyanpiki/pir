@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
-import { createTempGitRepo } from "../fixtures/helpers.js";
+import { createTempGitRepo, readWholeDiff } from "../fixtures/helpers.js";
 import { createAppContext } from "../../dist/app/context.js";
 import { CHANGED_FILES_LIMIT } from "../../dist/agents/prompts.js";
 import { findIssues } from "../../dist/core/supervisor.js";
@@ -20,7 +20,12 @@ function capturingFactory(prompts) {
       return {
         async prompt(text) {
           prompts.push(text);
-          const finish = config.tools.find((tool) => tool.name === "finish_round");
+          const tool = (name) => config.tools.find((entry) => entry.name === name);
+          // ADR 0025: a reviewer that completes over an unread diff now gets a
+          // coverage pass. This fixture only captures prompts, so it reads the
+          // diff first and no pass is scheduled.
+          await readWholeDiff(tool);
+          const finish = tool("finish_round");
           assert.ok(finish, "finish_round tool is present");
           const result = await finish.execute({ summary: "inspected the change", nextFocus: [], needsMoreRounds: false });
           assert.ok(!result.text.startsWith("ERROR"), result.text);

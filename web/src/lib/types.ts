@@ -106,6 +106,8 @@ export interface SessionRef {
   /** F1: collector-id → supervisor-reassigned runtime id, for parallel angle sessions. */
   idMap?: Array<{ from: string; to: string }>;
   findingIdMap?: Array<{ from: string; to: string }>;
+  /** ADR 0025: this reviewer session was a coverage pass, delivering still-unread diff hunks inline. */
+  coveragePass?: boolean;
 }
 
 export interface RoundInfo {
@@ -118,6 +120,8 @@ export interface RoundInfo {
   suppressed?: number;
   pending?: number;
   reviewerRan?: boolean;
+  /** ADR 0025: this round was a coverage pass. */
+  coveragePass?: boolean;
   summary: string;
 }
 

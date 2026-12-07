@@ -15,6 +15,8 @@ export interface RoundInfo {
   reviewerRan?: boolean;
   /** coverage ledger: cumulative change-mode diff coverage snapshot at round end. */
   coverage?: ChangeCoverageCounts;
+  /** ADR 0025: this round was a coverage pass — it delivered still-unread diff hunks inline instead of discovering freely. */
+  coveragePass?: boolean;
   summary: string;
 }
 
@@ -34,8 +36,6 @@ export interface ReviewState {
   dryRounds: number;
   estimatedTokens: number;
   stoppedBecause: string | null;
-  /** coverage follow-up: the single forced coverage round has been spent. */
-  forcedCoverageRoundUsed: boolean;
 }
 
 export function createReviewState(base: string, head: string, maxRounds: number): ReviewState {
@@ -53,7 +53,6 @@ export function createReviewState(base: string, head: string, maxRounds: number)
     dryRounds: 0,
     estimatedTokens: 0,
     stoppedBecause: null,
-    forcedCoverageRoundUsed: false,
   };
 }
 
