@@ -262,8 +262,8 @@ export class ChangeCoverage {
   }
 }
 
-/** Characters one delivered part occupies in the prompt: the hunk's header and each raw line, one newline each. */
-function hunkChars(header: string, lines: readonly string[]): number {
+/** Characters one delivered part occupies in the prompt: the hunk's header and each raw line, one newline each. The slice planner measures a file's diff with the same rule (ADR 0027), so its thresholds mean exactly what an inlined block would carry. */
+export function hunkChars(header: string, lines: readonly string[]): number {
   return header.length + lines.reduce((sum, line) => sum + line.length + 1, 0);
 }
 
