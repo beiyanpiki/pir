@@ -9,6 +9,13 @@ export interface CodeSymbol {
   signature?: string;
   language?: string;
   score?: number;
+  /**
+   * Line tying this row to the definition a relation was walked from: for a
+   * caller, where it calls that definition; for a callee, where that
+   * definition calls it. Only relation results carry it, and only the first
+   * site is reported when a row references the other on several lines.
+   */
+  callLine?: number;
 }
 
 /** One definition listed by a file's symbol map. */
@@ -70,10 +77,15 @@ export interface CodeMapProvider {
   status(): Promise<IndexStatus>;
   /** Sync the index if one exists; never initializes a new index. */
   ensureSynced(): Promise<IndexStatus>;
-  searchSymbols(query: string, opts?: { kind?: string; limit?: number }): Promise<CodeSymbol[]>;
-  callers(symbol: string, opts?: { limit?: number }): Promise<CodeSymbol[]>;
-  callees(symbol: string, opts?: { limit?: number }): Promise<CodeSymbol[]>;
-  dependents(symbol: string, opts?: { depth?: number }): Promise<CodeSymbol[]>;
+  /**
+   * `file` (repository-relative) narrows the definitions a name resolves to
+   * before anything is walked or filtered: the way to pin a common name such
+   * as `constructor` to the one definition in that file.
+   */
+  searchSymbols(query: string, opts?: { kind?: string; limit?: number; file?: string }): Promise<CodeSymbol[]>;
+  callers(symbol: string, opts?: { limit?: number; file?: string }): Promise<CodeSymbol[]>;
+  callees(symbol: string, opts?: { limit?: number; file?: string }): Promise<CodeSymbol[]>;
+  dependents(symbol: string, opts?: { depth?: number; file?: string }): Promise<CodeSymbol[]>;
   affectedTests(files: string[]): Promise<AffectedTests>;
   fileOverview(): Promise<FileSummary[]>;
   /**

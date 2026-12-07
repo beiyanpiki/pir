@@ -17,6 +17,10 @@ const INIT_TIMEOUT_MS = 300_000;
 /** Same as CODEGRAPH_SYNC_TIMEOUT_MS: bounds how long an activation can hold
  *  the per-project seed lock when it has to build the initial index. */
 export const CODEGRAPH_INIT_TIMEOUT_MS = INIT_TIMEOUT_MS;
+// `codegraph query` ranks by name score and has no file filter, so a search
+// narrowed by file has to read past the default 10-row page to find that
+// file's definitions of a common name.
+const FILE_NARROW_SCAN_LIMIT = 200;
 
 export class CodeMapError extends Error {
   constructor(
@@ -93,7 +97,17 @@ async function runJson<T>(args: string[], options: { stdin?: string; timeoutMs?:
   }
 }
 
-// ---- recorded CLI payload shapes (codegraph 1.6.0) ----
+// ---- recorded CLI payload shapes ----
+// The image pins codegraph 1.6.4 (Dockerfile). The flag surface this adapter
+// uses was re-verified against 1.6.4's published CLI — `node [name]` takes
+// -p/-f/--offset/--limit/--symbols-only and has no JSON mode, callers/callees/
+// impact take `-f/--file <path>` to narrow definitions, `query` has no file
+// filter — and the payloads below were recorded from the real 1.6.2 CLI, whose
+// envelope is the same: 1.6.4 only adds optional fields (`lines`, `recursive`,
+// `changedOnDisk`, impact's `truncated`). This adapter relies on nothing
+// beyond the fields named here. 1.6.0 rejects the relation `-f`, so on it a
+// file-narrowed query fails with `unknown option` (classified `failed`) while
+// un-narrowed queries are unaffected.
 
 interface QueryHit {
   node: {
@@ -111,16 +125,40 @@ interface QueryHit {
 
 interface RelationPayload {
   symbol: string;
+  /** Union across every definition the name resolved to; the same rows as `definitions`, without ids. */
   callers?: RelationEntry[];
   callees?: RelationEntry[];
   affected?: RelationEntry[];
+  /** Several definitions share the bare name and no file narrowed them. */
+  ambiguous?: boolean;
+  /** The file filter matched no definition; the rows describe other ones. */
+  filteredOut?: boolean;
+  /** One entry per definition resolved (≥1.6.2), holding its rows with ids and the edges they were reached through. */
+  definitions?: RelationDefinition[];
 }
 
 interface RelationEntry {
+  /** Node id; present on the per-definition rows only. */
+  id?: string;
   name: string;
   kind?: string;
   filePath?: string;
   startLine?: number;
+}
+
+interface RelationEdge {
+  source: string;
+  target: string;
+  kind?: string;
+  /** 1-based line of the call site. */
+  line?: number;
+}
+
+interface RelationDefinition {
+  callers?: RelationEntry[];
+  callees?: RelationEntry[];
+  affected?: RelationEntry[];
+  edges?: RelationEdge[];
 }
 
 interface StatusPayload {
@@ -141,6 +179,71 @@ function toSymbol(entry: RelationEntry): CodeSymbol {
     filePath: entry.filePath ?? "",
     startLine: entry.startLine ?? 0,
   };
+}
+
+/**
+ * Same match codegraph applies to a relation `--file` (its groupDefinitions):
+ * a leading `./` is ignored, then the whole path or any path suffix qualifies.
+ */
+function fileMatches(filePath: string, file: string): boolean {
+  const wanted = file.replace(/^\.\//, "");
+  return filePath === wanted || filePath.endsWith(wanted);
+}
+
+type RelationKey = "callers" | "callees" | "affected";
+
+/**
+ * Rows of one relation walk, each carrying the line of the edge that ties it
+ * to the definition the walk started from. Callers — and impact's affected
+ * rows — are the `source` of that edge and callees its `target`. `callLine` is
+ * the lowest such line, whatever the relationship kind (codegraph counts
+ * imports and type references as call sites too): 1.6.2 reports one edge per
+ * (source, target, kind) and 1.6.4 one per call site, so a row that references
+ * the other on several lines still gets a single first site.
+ */
+function toRelationSymbols(payload: RelationPayload, direction: RelationKey, limit?: number): CodeSymbol[] {
+  // Neither outcome answers "who uses this definition": with several
+  // same-named definitions and no file the rows are a union across all of
+  // them, and a file that matched no definition leaves the other definitions'
+  // rows in place, flagged only by `note`/`filteredOut`. Both come back empty;
+  // the caller can pin the definition with a file or a qualified name.
+  if (payload.filteredOut === true || payload.ambiguous === true) return [];
+  const definitions = payload.definitions ?? [];
+  // No per-definition rows (the pre-1.6.2 envelope): ids are absent, so the
+  // top-level rows are all there is and no call site can be joined.
+  if (definitions.length === 0) {
+    const rows = payload[direction] ?? [];
+    return (limit === undefined ? rows : rows.slice(0, limit)).map(toSymbol);
+  }
+  const rows = definitions.flatMap((definition) => definition[direction] ?? []);
+  const edges = definitions.flatMap((definition) => definition.edges ?? []);
+  const callLineOf = (row: RelationEntry): number | undefined => {
+    if (!row.id) return undefined;
+    let line: number | undefined;
+    for (const edge of edges) {
+      if ((direction === "callees" ? edge.target : edge.source) !== row.id) continue;
+      if (typeof edge.line === "number" && edge.line > 0 && (line === undefined || edge.line < line)) line = edge.line;
+    }
+    return line;
+  };
+  return (limit === undefined ? rows : rows.slice(0, limit)).map((row) => {
+    const symbol = toSymbol(row);
+    const callLine = callLineOf(row);
+    return callLine === undefined ? symbol : { ...symbol, callLine };
+  });
+}
+
+/** Shared envelope of callers/callees/impact: same JSON shape, same definition narrowing. */
+async function runRelation(
+  command: "callers" | "callees" | "impact",
+  symbol: string,
+  repoRoot: string,
+  opts: { file?: string },
+  extra: string[] = [],
+): Promise<RelationPayload> {
+  const args = [command, symbol, "-p", repoRoot, ...extra];
+  if (opts.file) args.push("-f", opts.file);
+  return runJson<RelationPayload>([...args, "-j"]);
 }
 
 function pendingCount(pending: number | Record<string, number> | undefined): number {
@@ -335,60 +438,44 @@ export class CodeGraphCliAdapter implements CodeMapProvider {
     return current;
   }
 
-  async searchSymbols(query: string, opts: { kind?: string; limit?: number } = {}): Promise<CodeSymbol[]> {
-    const args = ["query", query, "-p", this.repoRoot, "-l", String(opts.limit ?? 10), "-j"];
+  async searchSymbols(query: string, opts: { kind?: string; limit?: number; file?: string } = {}): Promise<CodeSymbol[]> {
+    const limit = opts.limit ?? 10;
+    // `query` has no file filter, so a narrowed search scans a wider page and keeps one file's hits (see FILE_NARROW_SCAN_LIMIT).
+    const args = ["query", query, "-p", this.repoRoot, "-l", String(opts.file ? Math.max(limit, FILE_NARROW_SCAN_LIMIT) : limit), "-j"];
     if (opts.kind) args.push("-k", opts.kind);
     const hits = await runJson<QueryHit[]>(args);
-    return hits.map((hit) => ({
-      name: hit.node.name,
-      qualifiedName: hit.node.qualifiedName,
-      kind: hit.node.kind,
-      filePath: hit.node.filePath,
-      startLine: hit.node.startLine,
-      endLine: hit.node.endLine,
-      signature: hit.node.signature,
-      language: hit.node.language,
-      score: hit.score,
-    }));
+    return hits
+      .filter((hit) => !opts.file || fileMatches(hit.node.filePath, opts.file))
+      .slice(0, limit)
+      .map((hit) => ({
+        name: hit.node.name,
+        qualifiedName: hit.node.qualifiedName,
+        kind: hit.node.kind,
+        filePath: hit.node.filePath,
+        startLine: hit.node.startLine,
+        endLine: hit.node.endLine,
+        signature: hit.node.signature,
+        language: hit.node.language,
+        score: hit.score,
+      }));
   }
 
-  async callers(symbol: string, opts: { limit?: number } = {}): Promise<CodeSymbol[]> {
-    const payload = await runJson<RelationPayload>([
-      "callers",
-      symbol,
-      "-p",
-      this.repoRoot,
-      "-l",
-      String(opts.limit ?? 20),
-      "-j",
-    ]);
-    return (payload.callers ?? []).map(toSymbol);
+  async callers(symbol: string, opts: { limit?: number; file?: string } = {}): Promise<CodeSymbol[]> {
+    const limit = opts.limit ?? 20;
+    const payload = await runRelation("callers", symbol, this.repoRoot, opts, ["-l", String(limit)]);
+    return toRelationSymbols(payload, "callers", limit);
   }
 
-  async callees(symbol: string, opts: { limit?: number } = {}): Promise<CodeSymbol[]> {
-    const payload = await runJson<RelationPayload>([
-      "callees",
-      symbol,
-      "-p",
-      this.repoRoot,
-      "-l",
-      String(opts.limit ?? 20),
-      "-j",
-    ]);
-    return (payload.callees ?? []).map(toSymbol);
+  async callees(symbol: string, opts: { limit?: number; file?: string } = {}): Promise<CodeSymbol[]> {
+    const limit = opts.limit ?? 20;
+    const payload = await runRelation("callees", symbol, this.repoRoot, opts, ["-l", String(limit)]);
+    return toRelationSymbols(payload, "callees", limit);
   }
 
-  async dependents(symbol: string, opts: { depth?: number } = {}): Promise<CodeSymbol[]> {
-    const payload = await runJson<RelationPayload>([
-      "impact",
-      symbol,
-      "-p",
-      this.repoRoot,
-      "-d",
-      String(opts.depth ?? 2),
-      "-j",
-    ]);
-    return (payload.affected ?? []).map(toSymbol);
+  async dependents(symbol: string, opts: { depth?: number; file?: string } = {}): Promise<CodeSymbol[]> {
+    // `impact` takes no row limit; depth is its bound.
+    const payload = await runRelation("impact", symbol, this.repoRoot, opts, ["-d", String(opts.depth ?? 2)]);
+    return toRelationSymbols(payload, "affected");
   }
 
   async affectedTests(files: string[]): Promise<AffectedTests> {

@@ -26,9 +26,9 @@ const CLI_SPEC = {
   sync: { value: [], bool: ["-q", "--quiet"], positional: "path?" },
   status: { value: [], bool: ["-j", "--json"], positional: "path?" },
   query: { value: ["-p", "--path", "-l", "--limit", "-k", "--kind"], bool: ["-j", "--json"], positional: "search!" },
-  callers: { value: ["-p", "--path", "-l", "--limit"], bool: ["-j", "--json"], positional: "symbol!" },
-  callees: { value: ["-p", "--path", "-l", "--limit"], bool: ["-j", "--json"], positional: "symbol!" },
-  impact: { value: ["-p", "--path", "-d", "--depth"], bool: ["-j", "--json"], positional: "symbol!" },
+  callers: { value: ["-p", "--path", "-l", "--limit", "-f", "--file"], bool: ["-j", "--json"], positional: "symbol!" },
+  callees: { value: ["-p", "--path", "-l", "--limit", "-f", "--file"], bool: ["-j", "--json"], positional: "symbol!" },
+  impact: { value: ["-p", "--path", "-d", "--depth", "-f", "--file"], bool: ["-j", "--json"], positional: "symbol!" },
   node: { value: ["-p", "--path", "-f", "--file", "--offset", "--limit"], bool: ["--symbols-only"], positional: "name?" },
   affected: { value: ["-p", "--path", "-d", "--depth", "-f", "--filter"], bool: ["--stdin", "-j", "--json", "-q", "--quiet"], positional: "files*" },
   files: { value: ["-p", "--path", "--filter", "--pattern", "--format", "--max-depth"], bool: ["-j", "--json", "--no-metadata"], positional: null },
@@ -305,13 +305,14 @@ test("the fake CLI enforces positional arity like commander (regression guard fo
   });
 });
 
-// ---- file symbol maps (the 1.6.4 surface) ----
+// ---- file symbol maps and file-narrowed relations (the 1.6.4 surface) ----
 //
-// Text below was recorded from the real 1.6.2 CLI on this repository (the
-// pinned 1.6.4 emits the same grammar) and shortened to the lines each case
-// needs. `node` is the one subcommand that decorates stdout: whenever its cwd
-// is a different git worktree than the indexed root it prefixes a one-line
-// notice, whose closing advice differs between versions.
+// Text and payloads below were recorded from the real 1.6.2 CLI on this
+// repository (the pinned 1.6.4 emits the same grammar and envelope) and
+// shortened to the lines each case needs. `node` is the one subcommand that
+// decorates stdout: whenever its cwd is a different git worktree than the
+// indexed root it prefixes a one-line notice, whose closing advice differs
+// between versions.
 const NOTICE_162 = '⚠ CodeGraph results below come from a different git worktree (/repo), not where you\'re working (/wt) — they may reflect another branch, and symbols changed only here are missing. Run "codegraph init -i" here for a worktree-local index.';
 const NOTICE_164 = '⚠ CodeGraph results below come from a different git worktree (/repo), not where you\'re working (/wt) — they may reflect another branch, and symbols changed only here are missing. The user can run "codegraph init" in this worktree for a worktree-local index.';
 const SYMBOLS_FOOTER = "> Drop `symbolsOnly` (or pass `offset`/`limit`) to read the source, like Read.";
@@ -494,4 +495,151 @@ test("DegradedCodeMap.fileSymbols reports structural queries unavailable like it
     () => new DegradedCodeMap("/tmp/repo", "codegraph CLI not available").fileSymbols("src/a.ts"),
     (err) => err instanceof CodeMapError && err.kind === "not_initialized" && err.message === "structural queries unavailable (codegraph CLI not available)",
   );
+});
+
+// Relation envelopes, recorded from the real CLI: the rows that carry ids live under `definitions[]` next to the edges they were reached through, and the top-level list repeats them without ids.
+const RECORD_READ = "method:603895202d0ab29b72e2772f60a060d9";
+const FIND_ISSUES = "function:be0fac620ddc1b032e064dc7411c2fce";
+const RECORD_HUNK = "method:1e9eaa26f2f0e6a26f2d3e3b3a0a1b2c";
+const RECORD_READ_DEFINITION = { name: "recordRead", kind: "method", filePath: "src/core/change-coverage.ts", startLine: 79, id: RECORD_READ, qualifiedName: "ChangeCoverage::recordRead", language: "typescript" };
+const supervisorRow = (id, name, startLine) => ({ id, name, kind: "function", filePath: "src/core/supervisor.ts", startLine, relationships: ["calls"] });
+const callEdge = (source, target, line) => ({ source, target, kind: "calls", metadata: { confidence: 0.9, resolvedBy: "instance-method", refName: "changeCoverage.recordRead" }, line, column: 62, provenance: null });
+const relationEnvelope = (direction, rows, edges, extra = {}) => ({
+  symbol: "recordRead",
+  targets: [RECORD_READ_DEFINITION],
+  ambiguous: false,
+  aggregation: "definition",
+  file: "src/core/change-coverage.ts",
+  filteredOut: false,
+  ...extra,
+  definitions: [{ definition: RECORD_READ_DEFINITION, roots: [RECORD_READ], [direction]: rows, edges, total: rows.length, limit: 20, truncated: false }],
+  [direction]: rows.map(({ id, ...row }) => row),
+  total: rows.length,
+  limit: 20,
+  truncated: false,
+});
+const findIssues = { name: "findIssues", qualifiedName: "findIssues", kind: "function", filePath: "src/core/supervisor.ts", startLine: 483 };
+
+test("relations narrowed by file join call-site lines from edges and drop unions that answer a different question", async () => {
+  const argvLog = argvLogPath();
+  const { binDir } = makeFakeCodegraph({
+    callers: { json: relationEnvelope("callers", [supervisorRow(FIND_ISSUES, "findIssues", 483)], [callEdge(FIND_ISSUES, RECORD_READ, 689)]), argvLog },
+  });
+  await withPath(binDir, async () => {
+    const adapter = new CodeGraphCliAdapter("/tmp/repo");
+    assert.deepStrictEqual(await adapter.callers("recordRead", { file: "src/core/change-coverage.ts" }), [{ ...findIssues, callLine: 689 }]);
+    assert.deepStrictEqual(loggedArgv(argvLog), { sub: "callers", rest: ["recordRead", "-p", "/tmp/repo", "-l", "20", "-f", "src/core/change-coverage.ts", "-j"] });
+    // Without a file the flag set is the one every supported version accepts.
+    assert.deepStrictEqual(await adapter.callers("recordRead"), [{ ...findIssues, callLine: 689 }]);
+    assert.deepStrictEqual(loggedArgv(argvLog), { sub: "callers", rest: ["recordRead", "-p", "/tmp/repo", "-l", "20", "-j"] });
+  });
+
+  // A row reached through several edges gets the lowest line; a row whose edge carries no located line gets none.
+  const sites = makeFakeCodegraph({
+    callers: { json: relationEnvelope("callers", [supervisorRow(FIND_ISSUES, "findIssues", 483), supervisorRow(RECORD_HUNK, "recordHunk", 72)], [callEdge(FIND_ISSUES, RECORD_READ, 700), callEdge(FIND_ISSUES, RECORD_READ, 689), { source: RECORD_HUNK, target: RECORD_READ, kind: "calls", metadata: { confidence: 0.9, resolvedBy: "instance-method", refName: "changeCoverage.recordHunk" }, column: 62, provenance: null }]) },
+  });
+  await withPath(sites.binDir, async () => {
+    assert.deepStrictEqual(await new CodeGraphCliAdapter("/tmp/repo").callers("recordRead"), [
+      { ...findIssues, callLine: 689 },
+      { ...findIssues, name: "recordHunk", qualifiedName: "recordHunk", startLine: 72 },
+    ]);
+  });
+
+  // Callees are the target side of the edge: the line is where the queried definition calls them.
+  const callees = makeFakeCodegraph({
+    callees: { json: relationEnvelope("callees", [{ id: RECORD_HUNK, name: "recordHunk", kind: "method", filePath: "src/core/change-coverage.ts", startLine: 72 }], [callEdge(RECORD_READ, RECORD_HUNK, 66)]) },
+  });
+  await withPath(callees.binDir, async () => {
+    assert.deepStrictEqual(await new CodeGraphCliAdapter("/tmp/repo").callees("recordRead", { file: "src/core/change-coverage.ts" }), [
+      { name: "recordHunk", qualifiedName: "recordHunk", kind: "method", filePath: "src/core/change-coverage.ts", startLine: 72, callLine: 66 },
+    ]);
+  });
+
+  // `filteredOut`: the file matched no definition, so the rows describe a different one (recorded: callers recordRead -f src/core/supervisor.ts).
+  const filteredOut = makeFakeCodegraph({
+    callers: { json: relationEnvelope("callers", [supervisorRow(FIND_ISSUES, "findIssues", 483)], [callEdge(FIND_ISSUES, RECORD_READ, 689)], { file: "src/core/supervisor.ts", filteredOut: true, note: 'no definition of "recordRead" matches file "src/core/supervisor.ts" — showing all definitions instead.' }) },
+  });
+  await withPath(filteredOut.binDir, async () => {
+    assert.deepStrictEqual(await new CodeGraphCliAdapter("/tmp/repo").callers("recordRead", { file: "src/core/supervisor.ts" }), []);
+  });
+
+  // `ambiguous`: a bare name with several definitions walks all of them (recorded: callers constructor -l 3).
+  const constructorDefinition = (owner, filePath) => ({ name: "constructor", kind: "method", filePath, startLine: 9, id: `method:${owner}`, qualifiedName: `${owner}::constructor`, language: "typescript" });
+  const ambiguous = makeFakeCodegraph({
+    callers: { json: {
+      symbol: "constructor", targets: [constructorDefinition("Budget", "src/core/budget.ts"), constructorDefinition("ApiError", "src/core/errors.ts")],
+      ambiguous: true, aggregation: "union", file: undefined, filteredOut: false,
+      definitions: [constructorDefinition("Budget", "src/core/budget.ts"), constructorDefinition("ApiError", "src/core/errors.ts")].map((definition) => ({ definition, roots: [definition.id], callers: [supervisorRow(FIND_ISSUES, "findIssues", 483)], edges: [callEdge(FIND_ISSUES, definition.id, 483)], total: 1, limit: 3, truncated: false })),
+      callers: [{ name: "findIssues", kind: "function", filePath: "src/core/supervisor.ts", startLine: 483 }], total: 1, limit: 3, truncated: false,
+    } },
+  });
+  await withPath(ambiguous.binDir, async () => {
+    assert.deepStrictEqual(await new CodeGraphCliAdapter("/tmp/repo").callers("constructor"), []);
+  });
+
+  // The limit caps the rows an adapter returns, as it caps the CLI's.
+  const capped = makeFakeCodegraph({
+    callers: { json: relationEnvelope("callers", [supervisorRow("a", "a", 1), supervisorRow("b", "b", 2), supervisorRow("c", "c", 3)], [callEdge("a", RECORD_READ, 11), callEdge("b", RECORD_READ, 22), callEdge("c", RECORD_READ, 33)]) },
+  });
+  await withPath(capped.binDir, async () => {
+    assert.deepStrictEqual(await new CodeGraphCliAdapter("/tmp/repo").callers("recordRead", { limit: 2 }), [
+      { ...findIssues, name: "a", qualifiedName: "a", startLine: 1, callLine: 11 },
+      { ...findIssues, name: "b", qualifiedName: "b", startLine: 2, callLine: 22 },
+    ]);
+  });
+
+  // The pre-1.6.2 envelope has no per-definition rows: still a usable list, just without call sites.
+  const legacy = makeFakeCodegraph({ callers: { json: { symbol: "recordRead", callers: [{ name: "findIssues", kind: "function", filePath: "src/core/supervisor.ts", startLine: 483 }] } } });
+  await withPath(legacy.binDir, async () => {
+    assert.deepStrictEqual(await new CodeGraphCliAdapter("/tmp/repo").callers("recordRead", { file: "src/core/change-coverage.ts" }), [findIssues]);
+  });
+});
+
+test("dependents narrowed by file walk one definition and carry the referencing line", async () => {
+  // Recorded: impact createCodeMap -f src/codemap/provider.ts -d 1. Affected rows are the sources of the listed edges; the definition itself is affected without an edge.
+  const createCodeMap = { name: "createCodeMap", kind: "function", filePath: "src/codemap/provider.ts", startLine: 134, id: "function:5ffc9249df1be637fca5e4efadc556ed", qualifiedName: "createCodeMap", language: "typescript" };
+  const contextTs = { id: "file:src/app/context.ts", name: "context.ts", kind: "file", filePath: "src/app/context.ts", startLine: 1 };
+  const argvLog = argvLogPath();
+  const { binDir } = makeFakeCodegraph({
+    impact: { json: {
+      symbol: "createCodeMap", depth: 1, targets: [createCodeMap], ambiguous: false, aggregation: "definition", file: "src/codemap/provider.ts", filteredOut: false,
+      definitions: [{ definition: createCodeMap, roots: [createCodeMap.id], nodeCount: 2, edgeCount: 1, affected: [{ id: createCodeMap.id, name: "createCodeMap", kind: "function", filePath: "src/codemap/provider.ts", startLine: 134 }, contextTs], edges: [{ source: contextTs.id, target: createCodeMap.id, kind: "imports", line: 2, column: 1 }] }],
+      nodeCount: 2, edgeCount: 1, affected: [{ name: "createCodeMap", kind: "function", filePath: "src/codemap/provider.ts", startLine: 134 }, { name: "context.ts", kind: "file", filePath: "src/app/context.ts", startLine: 1 }],
+    }, argvLog },
+  });
+  await withPath(binDir, async () => {
+    assert.deepStrictEqual(await new CodeGraphCliAdapter("/tmp/repo").dependents("createCodeMap", { depth: 1, file: "src/codemap/provider.ts" }), [
+      { name: "createCodeMap", qualifiedName: "createCodeMap", kind: "function", filePath: "src/codemap/provider.ts", startLine: 134 },
+      { name: "context.ts", qualifiedName: "context.ts", kind: "file", filePath: "src/app/context.ts", startLine: 1, callLine: 2 },
+    ]);
+    assert.deepStrictEqual(loggedArgv(argvLog), { sub: "impact", rest: ["createCodeMap", "-p", "/tmp/repo", "-d", "1", "-f", "src/codemap/provider.ts", "-j"] });
+  });
+});
+
+test("searchSymbols narrowed by file keeps only that file's hits out of a wider page", async () => {
+  const argvLog = argvLogPath();
+  const hit = (name, qualifiedName, filePath, startLine) => ({ node: { kind: "method", name, qualifiedName, filePath, startLine, language: "typescript" }, score: 101 });
+  const { binDir } = makeFakeCodegraph({
+    query: {
+      argvLog,
+      json: [hit("constructor", "ChangeCoverage::constructor", "src/core/change-coverage.ts", 57), hit("constructor", "UserBackgroundError::constructor", "src/core/user-background.ts", 9), hit("constructor", "AuditScopeError::constructor", "src/core/supervisor.ts", 1016)],
+    },
+  });
+  await withPath(binDir, async () => {
+    const adapter = new CodeGraphCliAdapter("/tmp/repo");
+    assert.deepStrictEqual((await adapter.searchSymbols("constructor", { file: "src/core/change-coverage.ts" })).map((symbol) => symbol.qualifiedName), ["ChangeCoverage::constructor"]);
+    // `query` has no file flag (the fake rejects -f like commander would): the narrowing is a wider page filtered by the adapter.
+    assert.deepStrictEqual(loggedArgv(argvLog), { sub: "query", rest: ["constructor", "-p", "/tmp/repo", "-l", "200", "-j"] });
+    // Same match as a relation --file: a leading ./ and a path suffix both resolve.
+    assert.equal((await adapter.searchSymbols("constructor", { file: "./change-coverage.ts" })).length, 1);
+    assert.equal((await adapter.searchSymbols("constructor", { file: "core/change-coverage.ts" })).length, 1);
+    // A file that defines none of the name is an empty answer, never the unfiltered page.
+    assert.deepStrictEqual(await adapter.searchSymbols("constructor", { file: "src/codemap/provider.ts" }), []);
+    // Un-narrowed searches keep the caller's own limit.
+    assert.equal((await adapter.searchSymbols("constructor", { limit: 2 })).length, 2);
+    assert.deepStrictEqual(loggedArgv(argvLog), { sub: "query", rest: ["constructor", "-p", "/tmp/repo", "-l", "2", "-j"] });
+    // A caller asking for more than the scan page still gets at least that page.
+    await adapter.searchSymbols("constructor", { file: "src/core/change-coverage.ts", limit: 500 });
+    assert.deepStrictEqual(loggedArgv(argvLog).rest, ["constructor", "-p", "/tmp/repo", "-l", "500", "-j"]);
+  });
 });
