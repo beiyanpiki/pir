@@ -17,7 +17,7 @@ import { loadBuiltInPacks, resolveLanguagePacks, type ActivePack } from "../plug
 import { applyProjectRules, loadProjectRules, type ProjectRulesSummary } from "../rules/project-rules.js";
 import type { ToolContext } from "../tools/context.js";
 import { planAuditUnits, PLANNER_VERSION, type ReviewWorkUnit } from "./audit-planner.js";
-import { Budget, DEFAULT_FIND_REVIEWER_INPUT_TOKENS, DEFAULT_FIND_VERIFIER_INPUT_TOKENS, type BudgetCeilingKind } from "./budget.js";
+import { Budget, type BudgetCeilingKind } from "./budget.js";
 import { CoverageLedger, type CoverageSummary } from "./coverage.js";
 import { calculateInformationGain, shouldStop } from "./convergence.js";
 import { expandFrontier } from "./frontier.js";
@@ -44,9 +44,9 @@ export interface FindOptions {
   maxRounds?: number;
   /**
    * Explicit whole-run token ceiling (`--max-tokens`), measured on total
-   * tokens. `null` is the explicit "unlimited" opt-out: it disables every
-   * token ceiling, including the budget's default ones. When unset, find applies its
-   * default reviewer/verifier prompt-side input ceilings (ADR 0006).
+   * tokens. Find has no default token ceiling (ADR 0006, amended
+   * 2026-12-07): `null` ("unlimited") is accepted and equivalent to unset —
+   * rounds, the findings cap and the wall clock bound the run instead.
    */
   maxTokens?: number | null;
   maxWallClockMs?: number;
@@ -490,18 +490,14 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
   const minConfidence = minConfidenceOption(options.minConfidence, "minConfidence");
   // Unknown angle ids are a hard error, never a silent drop (angle fan-out).
   const angles = options.angles === undefined ? [] : resolveAngleIds(options.angles);
-  // ADR 0006 (default budget): find defaults to per-role prompt-side input-token
-  // ceilings. An explicit --max-tokens replaces them — a positive integer
-  // keeps that ceiling's hard, whole-run semantics, while "unlimited" (null)
-  // is the explicit opt-out from every token ceiling.
-  const explicitMaxTokens = options.maxTokens === undefined
-    ? undefined
-    : options.maxTokens === null ? null : positiveInteger(options.maxTokens, "maxTokens");
+  // Token ceilings are opt-in (ADR 0006, amended 2026-12-07): find has no
+  // default ceiling — the same budget shape as audit — so an absent flag and
+  // "unlimited" (null) both build an unbounded budget, and only a positive
+  // integer sets the hard, whole-run --max-tokens ceiling. Rounds, the
+  // findings cap and the wall clock still bound the run.
   const budget = new Budget({
     maxRounds,
-    ...(explicitMaxTokens === undefined
-      ? { reviewerTokens: DEFAULT_FIND_REVIEWER_INPUT_TOKENS, verifierTokens: DEFAULT_FIND_VERIFIER_INPUT_TOKENS }
-      : explicitMaxTokens === null ? {} : { maxTokens: explicitMaxTokens }),
+    maxTokens: options.maxTokens == null ? undefined : positiveInteger(options.maxTokens, "maxTokens"),
     maxWallClockMs: options.maxWallClockMs === undefined ? undefined : positiveInteger(options.maxWallClockMs, "maxWallClockMs"),
   });
 
@@ -609,19 +605,12 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
       }
       const stop = shouldStop(state, budget);
       if (stop.stop) {
-        // ADR 0006 (default budget) grace: a default-ceiling hit ends discovery, not the
-        // verification of work discovery already found. The drain has its own
-        // per-round cap, so a backlog larger than one drain keeps the loop
-        // alive in drain-only rounds (a non-empty queue skips the reviewer
-        // session below) until the queue is empty — which is also why the
-        // ceiling, not "max rounds", is the reason reported at the end. Only
-        // the graceful ceilings defer: a hard ceiling refuses verifier
-        // admissions, so the queue could never shrink.
-        const graceful = budget.gracefulExhausted();
-        if (!(graceful !== null && state.pending.length > 0)) {
-          state.stoppedBecause = graceful ?? stop.reason!;
-          break;
-        }
+        // Every remaining ceiling is hard (explicit --max-tokens, wall clock;
+        // ADR 0006 amendment), so a stop is a stop: nothing defers it to
+        // drain a backlog, because the drain refuses admissions under the
+        // same ceilings and the queue could never shrink.
+        state.stoppedBecause = stop.reason!;
+        break;
       }
       state.round += 1;
       onProgress({ type: "round-start", round: state.round, message: `review round ${state.round}${state.pending.length ? " (pending verification)" : ""}` });

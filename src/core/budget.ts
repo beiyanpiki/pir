@@ -1,23 +1,30 @@
 import type { SessionUsage } from "../agents/types.js";
 
 /**
- * ADR 0006 (default budget) default ceilings for `find`, measured on prompt-side input
- * tokens (uncached input + cache reads + cache writes; see `inputTokensOf`).
- * Audit deliberately has no default ceiling: it keeps the pre-budget semantics
- * (unlimited unless `--max-tokens` is set), so a future refactor cannot
- * silently cap a multi-day sweep.
+ * Ceilings are opt-in (ADR 0006, amended 2026-12-07). `find` and `audit`
+ * build the same budget shape: nothing is capped unless the caller asks for
+ * it — `maxTokens` for an explicit `--max-tokens N`, `maxWallClockMs` for a
+ * wall clock. Rounds and the findings cap are what bound a run by default.
  *
- * Tightening either constant requires checking the end-to-end-benchmark per-PR token
- * distribution first (ADR 0006) and recording the result as an
- * ADR 0006 amendment here — not a drive-by edit.
+ * ADR 0006 gave `find` two default prompt-side ceilings (1.2M reviewer +
+ * 0.8M verifier input tokens). In production a large reviewer session's
+ * prompt tokens are ~94% re-reads of its own accumulated context (median
+ * over 60 large real sessions: 63 tool calls, 2.5M prompt tokens), so a
+ * thorough review of a medium or large change crossed them before the diff
+ * had been read and was truncated with hunks unread, failing downstream
+ * merge gates. The maintainer chose thoroughness by default; cost stays
+ * bounded by rounds, the findings cap and a wall clock where one is set,
+ * and — when an operator wants a hard token bound — `--max-tokens N`.
+ *
+ * The per-role accounting survives the ceilings that used to read it: it is
+ * what made that truncation measurable, and what any future ceiling decision
+ * has to be checked against (ADR 0006's tightening protocol).
  */
-export const DEFAULT_FIND_REVIEWER_INPUT_TOKENS = 1_200_000;
-export const DEFAULT_FIND_VERIFIER_INPUT_TOKENS = 800_000;
 
-/** The session kind a charge belongs to; the default ceilings are per-role. */
+/** The session kind a charge belongs to; per-role attribution is accounting only — no ceiling reads it. */
 export type BudgetRole = "reviewer" | "verifier";
 
-export type BudgetCeilingKind = "tokens" | "reviewer-tokens" | "verifier-tokens" | "wall-clock";
+export type BudgetCeilingKind = "tokens" | "wall-clock";
 
 export interface BudgetCeilingHit {
   kind: BudgetCeilingKind;
@@ -30,25 +37,17 @@ export interface BudgetOptions {
   /**
    * Explicit whole-run ceiling over measured total tokens (`--max-tokens`).
    * Checked between sessions; an in-flight model turn may exceed the limit.
-   * Undefined means no explicit ceiling. Hard: it also refuses new verifier
-   * admissions mid-drain, unlike the role ceilings below.
+   * Undefined means no ceiling. Hard: it also refuses new verifier
+   * admissions mid-drain.
    */
   maxTokens?: number;
-  /**
-   * The default (`find` only): prompt-side input-token ceiling for reviewer
-   * sessions. Reaching it starts no new reviewer round but does not cut a
-   * pending verification drain short — that is ADR 0006's grace.
-   */
-  reviewerTokens?: number;
-  /** The default (`find` only): prompt-side input-token ceiling for verifier sessions. */
-  verifierTokens?: number;
   maxWallClockMs?: number;
 }
 
 /**
  * Prompt-side tokens: everything the model had to read. The four SDK buckets
  * are disjoint (session-factory.ts), so `inputTokens` alone is uncached input
- * only — a caching provider would otherwise move tokens out of the ceiling's
+ * only — a caching provider would otherwise move tokens out of the per-role
  * accounting without changing the prompt volume. Missing buckets (partial
  * injected usage) count as zero rather than poisoning the sum with NaN.
  */
@@ -84,9 +83,9 @@ export class Budget {
   }
 
   /**
-   * Charge one session's usage. `role` attributes the prompt-side spend to a
-   * default ceiling; unset means the charge counts only toward the whole-run
-   * totals (audit, and estimates that cannot be attributed).
+   * Charge one session's usage. `role` attributes the prompt-side spend to
+   * that role's accounting counter; unset means the charge counts only toward
+   * the whole-run totals (audit, and estimates that cannot be attributed).
    */
   chargeSession(usage: SessionUsage | undefined, role?: BudgetRole, ...fallback: Array<string | undefined>): void {
     if (!usage) {
@@ -114,29 +113,21 @@ export class Budget {
 
   /**
    * Any ceiling that stops the next session from starting: the explicit
-   * whole-run token ceiling, the wall clock, then the default budget role ceilings.
+   * whole-run token ceiling, then the wall clock.
    */
   ceilingHit(): BudgetCeilingHit | null {
-    return this.hardCeilingHit() ?? this.gracefulCeilingHit();
+    return this.hardCeilingHit();
   }
 
   /**
    * Ceilings that must also stop *verifier admissions mid-drain*: the explicit
-   * `--max-tokens` ceiling and the wall clock. The default role ceilings are
-   * deliberately excluded — ADR 0006's grace finishes verifying what was
-   * already found, however far that overshoots the verifier ceiling.
+   * `--max-tokens` ceiling and the wall clock. The default role ceilings and
+   * their grace are gone (ADR 0006 amendment), so every remaining ceiling is
+   * hard and this equals `exhausted()`; it stays as the drain's named gate so
+   * a future graceful ceiling has exactly one place to be excluded.
    */
   hardExhausted(): string | null {
     return this.hardCeilingHit()?.reason ?? null;
-  }
-
-  /**
-   * The default role ceilings (the budget's grace), which stop new discovery but never
-   * abandon a pending verification backlog. Null when neither is configured or
-   * reached, or when a hard ceiling is also hit (the hard one reports first).
-   */
-  gracefulExhausted(): string | null {
-    return this.hardCeilingHit() === null ? this.gracefulCeilingHit()?.reason ?? null : null;
   }
 
   exhausted(): string | null {
@@ -149,24 +140,6 @@ export class Budget {
     }
     if (this.options.maxWallClockMs && this.elapsedMs >= this.options.maxWallClockMs) {
       return { kind: "wall-clock", reason: `wall-clock budget exhausted (${Math.round(this.elapsedMs / 1000)}s)` };
-    }
-    return null;
-  }
-
-  private gracefulCeilingHit(): BudgetCeilingHit | null {
-    const approximate = this.missingUsage ? "~" : "";
-    const { reviewerTokens, verifierTokens } = this.options;
-    if (reviewerTokens !== undefined && this.spentReviewerInput >= reviewerTokens) {
-      return {
-        kind: "reviewer-tokens",
-        reason: `reviewer token budget exhausted (${approximate}${this.spentReviewerInput} of ${reviewerTokens} input tokens)`,
-      };
-    }
-    if (verifierTokens !== undefined && this.spentVerifierInput >= verifierTokens) {
-      return {
-        kind: "verifier-tokens",
-        reason: `verifier token budget exhausted (${approximate}${this.spentVerifierInput} of ${verifierTokens} input tokens)`,
-      };
     }
     return null;
   }

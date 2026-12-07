@@ -5,14 +5,19 @@ import path from "node:path";
 import { auditIssues, findIssues } from "../../dist/core/supervisor.js";
 import { createAppContext } from "../../dist/app/context.js";
 import { findExitCode } from "../../dist/app/output.js";
-import { DEFAULT_FIND_REVIEWER_INPUT_TOKENS, DEFAULT_FIND_VERIFIER_INPUT_TOKENS } from "../../dist/core/budget.js";
 import { createTempGitRepo, submitVerdictWithEvidence } from "../fixtures/helpers.js";
 
 /**
- * Default-budget behavior (ADR 0006), driven by scripted sessions with injected
- * usage — no model, no network. A scripted session reports whatever usage the
- * scenario needs, so crossing a 1.2M/0.8M ceiling costs nothing.
+ * Token ceilings are opt-in (ADR 0006, amended 2026-12-07), driven by scripted
+ * sessions with injected usage — no model, no network. `find` has no default
+ * token ceiling: a scripted session reports whatever usage a scenario needs,
+ * so a reviewer or verifier spend far above the removed 1.2M/0.8M defaults
+ * costs nothing and proves that only an explicit `--max-tokens N` stops a run.
  */
+
+/** The role ceilings ADR 0006 gave `find` until the 2026-12-07 amendment; every "no ceiling" scenario spends past them. */
+const REMOVED_REVIEWER_DEFAULT = 1_200_000;
+const REMOVED_VERIFIER_DEFAULT = 800_000;
 
 const CANDIDATE = {
   title: "retry quota consumed without remote attempt",
@@ -24,7 +29,7 @@ const CANDIDATE = {
   featureKey: "payment-retry",
 };
 
-/** Role-addressed injected usage: every bucket explicit, input symmetric with the ceiling's unit. */
+/** Role-addressed injected usage: every bucket explicit, input in the prompt-side unit the removed ceilings were measured on. */
 function roleUsage(inputTokens) {
   return {
     inputTokens, outputTokens: 25_000, cacheReadTokens: 0, cacheWriteTokens: 0,
@@ -111,17 +116,32 @@ async function withRepo(fn) {
   }
 }
 
-test("findIssues: the default reviewer ceiling starts no new round but verifies the pending backlog (default budget)", async () => {
+/**
+ * A reviewer that reads the changed hunk every round (an unread diff would
+ * schedule the forced coverage round and confound "one more round" with "the
+ * coverage follow-up"), records `firstRound` candidates in round 1 and asks
+ * for exactly `rounds` rounds in total.
+ */
+function reviewingReviewer(rounds, firstRound) {
+  let seen = 0;
+  return async (tool) => {
+    seen += 1;
+    await tool("get_change").execute({ path: "src/pay.ts", hunkIndex: 0 });
+    await recordCandidates(tool, seen === 1 ? firstRound : 0, seen < rounds, ` r${seen}`);
+  };
+}
+
+test("findIssues: no ceiling by default — a reviewer spend above the removed 1.2M default keeps reviewing and the run ends on reviewer completion", async () => {
   const savedTranscripts = process.env.PIR_TRANSCRIPTS;
   process.env.PIR_TRANSCRIPTS = "1";
   try {
     await withRepo(async (repo, ctx) => {
       const factory = scriptedFactory({
         usage: {
-          reviewer: roleUsage(DEFAULT_FIND_REVIEWER_INPUT_TOKENS + 50_000),
+          reviewer: roleUsage(REMOVED_REVIEWER_DEFAULT + 50_000),
           verifier: roleUsage(10_000),
         },
-        reviewer: async (tool) => { await recordCandidates(tool, 2, true); },
+        reviewer: reviewingReviewer(2, 2),
         verifier: confirm,
       });
       const outcome = await findIssues({
@@ -129,38 +149,37 @@ test("findIssues: the default reviewer ceiling starts no new round but verifies 
         options: { maxRounds: 3 },
       });
 
-      // (a) The budget stop starts no new reviewer round, although the
-      // reviewer asked for one and maxRounds would allow two more.
-      assert.equal(factory.reviewerSessions, 1);
-      // (b) Grace: every already-pending candidate still goes through the drain.
+      // The round-1 spend is what used to end the run; it now buys round 2,
+      // which the reviewer asked for and maxRounds allows.
+      assert.equal(factory.reviewerSessions, 2);
       assert.equal(factory.verifierSessions, 2);
       assert.equal(outcome.pendingCandidates, 0);
       assert.equal(outcome.findings.length, 2);
       assert.ok(outcome.findings.every((row) => row.status === "confirmed"));
+      assert.ok(outcome.usage.inputTokens >= REMOVED_REVIEWER_DEFAULT * 2, "both heavy reviewer sessions were charged");
 
-      // The stop names the ceiling that was hit, not a generic round limit.
-      assert.match(outcome.stoppedBecause, /reviewer token budget exhausted/);
-      assert.deepEqual(outcome.budgetStop, { kind: "reviewer-tokens", reason: outcome.stoppedBecause });
-      assert.ok(outcome.usage.inputTokens >= DEFAULT_FIND_REVIEWER_INPUT_TOKENS);
+      // No ceiling was hit, so nothing is reported as a budget stop and the
+      // run is a complete one.
+      assert.equal(outcome.stoppedBecause, "reviewer signaled completion");
+      assert.equal(outcome.budgetStop, null);
+      assert.equal(outcome.incomplete, false);
 
-      // Un-reviewed work still reports incomplete and the exit-code
-      // contract is untouched (0 without --fail-on, 1 on a reported P1, 3 for
-      // incomplete work under a gate).
-      assert.equal(outcome.incomplete, true);
+      // The exit-code contract is untouched: 0 without --fail-on, 1 on a
+      // reported P1, and never 3 — the run is complete.
       assert.equal(findExitCode(outcome.findings, "none", outcome.incomplete), 0);
       assert.equal(findExitCode(outcome.findings, "P1", outcome.incomplete), 1);
-      assert.equal(findExitCode([], "P1", outcome.incomplete), 3);
+      assert.equal(findExitCode([], "P1", outcome.incomplete), 0);
 
-      // (c) The persisted run record and the run manifest both record the stop.
+      // The persisted run record and the run manifest agree.
       const run = ctx.memory.findings.runById(outcome.runId);
-      assert.equal(run.status, "incomplete");
-      assert.match(run.notes, /reviewer token budget exhausted/);
+      assert.equal(run.status, "completed");
+      assert.doesNotMatch(run.notes, /token budget exhausted/);
       const manifest = JSON.parse(readFileSync(path.join(outcome.transcriptDir, "run.json"), "utf8"));
-      assert.equal(manifest.status, "incomplete");
-      assert.equal(manifest.incomplete, true);
-      assert.match(manifest.stoppedBecause, /reviewer token budget exhausted/);
-      assert.deepEqual(manifest.budgetStop, { kind: "reviewer-tokens", reason: outcome.stoppedBecause });
-      assert.ok(manifest.usage.inputTokens >= DEFAULT_FIND_REVIEWER_INPUT_TOKENS);
+      assert.equal(manifest.status, "completed");
+      assert.equal(manifest.incomplete, false);
+      assert.equal(manifest.stoppedBecause, "reviewer signaled completion");
+      assert.equal(manifest.budgetStop, null);
+      assert.ok(manifest.usage.inputTokens >= REMOVED_REVIEWER_DEFAULT * 2);
     });
   } finally {
     if (savedTranscripts === undefined) delete process.env.PIR_TRANSCRIPTS;
@@ -168,14 +187,14 @@ test("findIssues: the default reviewer ceiling starts no new round but verifies 
   }
 });
 
-test("findIssues: the verifier ceiling does not cut the pending backlog short (default budget; grace)", async () => {
+test("findIssues: no ceiling by default — a verifier spend above the removed 0.8M default neither stops the run nor leaves the backlog unverified", async () => {
   await withRepo(async (repo, ctx) => {
     const factory = scriptedFactory({
       usage: {
         reviewer: roleUsage(50_000),
-        verifier: roleUsage(DEFAULT_FIND_VERIFIER_INPUT_TOKENS + 100_000),
+        verifier: roleUsage(REMOVED_VERIFIER_DEFAULT + 100_000),
       },
-      reviewer: async (tool) => { await recordCandidates(tool, 3, true); },
+      reviewer: reviewingReviewer(2, 3),
       verifier: confirm,
     });
     const outcome = await findIssues({
@@ -183,22 +202,148 @@ test("findIssues: the verifier ceiling does not cut the pending backlog short (d
       options: { maxRounds: 3 },
     });
 
-    // The first verdict already crosses the verifier ceiling; the grace still
-    // drains the two candidates behind it before the run stops.
+    // Every verdict already crosses the removed verifier ceiling; all three
+    // candidates are still verified and the reviewer still gets round 2.
     assert.equal(factory.verifierSessions, 3);
     assert.equal(outcome.pendingCandidates, 0);
-    assert.equal(factory.reviewerSessions, 1, "no new reviewer round after the verifier ceiling");
-    assert.match(outcome.stoppedBecause, /verifier token budget exhausted/);
-    assert.equal(outcome.budgetStop.kind, "verifier-tokens");
-    assert.equal(outcome.incomplete, true);
+    assert.equal(outcome.findings.length, 3);
+    assert.equal(factory.reviewerSessions, 2);
+    assert.ok(outcome.usage.inputTokens >= (REMOVED_VERIFIER_DEFAULT + 100_000) * 3);
+    assert.equal(outcome.stoppedBecause, "reviewer signaled completion");
+    assert.equal(outcome.budgetStop, null);
+    assert.equal(outcome.incomplete, false);
   });
 });
 
-test("findIssues: a backlog larger than one drain cap is still fully verified (default budget; dogfood F-178)", async () => {
+test("findIssues: --max-tokens unlimited is equivalent to omitting the flag (no ceiling by default)", async () => {
+  const shapes = [
+    ["an absent flag", undefined],
+    ["the unlimited opt-out", null],
+    ["an explicit ceiling the spend never reaches", 10_000_000],
+  ];
+  for (const [label, maxTokens] of shapes) {
+    await withRepo(async (repo, ctx) => {
+      const factory = scriptedFactory({
+        usage: {
+          reviewer: roleUsage(REMOVED_REVIEWER_DEFAULT + 50_000),
+          verifier: roleUsage(10_000),
+        },
+        reviewer: reviewingReviewer(2, 1),
+        verifier: confirm,
+      });
+      const outcome = await findIssues({
+        repoRoot: repo.dir, memory: ctx.memory, codeMap: ctx.codeMap, factory,
+        options: { maxRounds: 3, ...(maxTokens === undefined ? {} : { maxTokens }) },
+      });
+
+      assert.equal(factory.reviewerSessions, 2, `${label}: no default ceiling may apply`);
+      assert.equal(factory.verifierSessions, 1, `${label}: the round-1 candidate is verified`);
+      assert.equal(outcome.pendingCandidates, 0, `${label}`);
+      assert.equal(outcome.stoppedBecause, "reviewer signaled completion", `${label}`);
+      assert.equal(outcome.budgetStop, null, `${label}`);
+      assert.equal(outcome.incomplete, false, `${label}`);
+    });
+  }
+});
+
+test("findIssues: an explicit --max-tokens N below the spend still stops the run hard — the pending backlog stays unverified", async () => {
+  const savedTranscripts = process.env.PIR_TRANSCRIPTS;
+  process.env.PIR_TRANSCRIPTS = "1";
+  try {
+    await withRepo(async (repo, ctx) => {
+      const factory = scriptedFactory({
+        usage: {
+          reviewer: roleUsage(REMOVED_REVIEWER_DEFAULT + 50_000),
+          verifier: roleUsage(10_000),
+        },
+        reviewer: reviewingReviewer(2, 2),
+        verifier: confirm,
+      });
+      const outcome = await findIssues({
+        repoRoot: repo.dir, memory: ctx.memory, codeMap: ctx.codeMap, factory,
+        options: { maxRounds: 3, maxTokens: 1_000_000 },
+      });
+
+      // (a) The round-1 reviewer session alone crosses the explicit ceiling,
+      // so the drain admits nothing and the loop starts no new round.
+      assert.equal(factory.reviewerSessions, 1);
+      assert.equal(factory.verifierSessions, 0);
+      assert.equal(outcome.pendingCandidates, 2);
+      assert.equal(outcome.findings.length, 0);
+
+      // The stop names the explicit ceiling on measured total tokens — not a
+      // role ceiling, not a generic round limit.
+      assert.equal(outcome.stoppedBecause, `token budget exhausted (${REMOVED_REVIEWER_DEFAULT + 50_000 + 25_000} tokens)`);
+      assert.deepEqual(outcome.budgetStop, { kind: "tokens", reason: outcome.stoppedBecause });
+
+      // Un-reviewed, un-verified work still reports incomplete and the
+      // exit-code contract is untouched (0 without --fail-on, 3 for
+      // incomplete work under a gate).
+      assert.equal(outcome.incomplete, true);
+      assert.equal(findExitCode(outcome.findings, "none", outcome.incomplete), 0);
+      assert.equal(findExitCode(outcome.findings, "P1", outcome.incomplete), 3);
+
+      // (b) The persisted run record and the run manifest both record the stop.
+      const run = ctx.memory.findings.runById(outcome.runId);
+      assert.equal(run.status, "incomplete");
+      assert.match(run.notes, /token budget exhausted/);
+      const manifest = JSON.parse(readFileSync(path.join(outcome.transcriptDir, "run.json"), "utf8"));
+      assert.equal(manifest.status, "incomplete");
+      assert.equal(manifest.incomplete, true);
+      assert.equal(manifest.stoppedBecause, outcome.stoppedBecause);
+      assert.deepEqual(manifest.budgetStop, { kind: "tokens", reason: outcome.stoppedBecause });
+    });
+  } finally {
+    if (savedTranscripts === undefined) delete process.env.PIR_TRANSCRIPTS;
+    else process.env.PIR_TRANSCRIPTS = savedTranscripts;
+  }
+});
+
+test("findIssues: an explicit wall-clock ceiling still stops the run hard — budgetStop names the wall clock", async () => {
+  await withRepo(async (repo, ctx) => {
+    // The clock is moved by hand so the ceiling expires mid-discovery on every
+    // machine: a real 1ms ceiling is already spent on the setup before round 1
+    // (the run then stops before any session), and a larger real one races the
+    // runner's load.
+    const realNow = Date.now;
+    let offsetMs = 0;
+    Date.now = () => realNow() + offsetMs;
+    try {
+      const factory = scriptedFactory({
+        usage: { reviewer: roleUsage(50_000), verifier: roleUsage(10_000) },
+        reviewer: async (tool) => {
+          await recordCandidates(tool, 2, true);
+          offsetMs = 120_000; // the 60s ceiling runs out after discovery, before any admission
+        },
+        verifier: confirm,
+      });
+      const outcome = await findIssues({
+        repoRoot: repo.dir, memory: ctx.memory, codeMap: ctx.codeMap, factory,
+        options: { maxRounds: 3, maxWallClockMs: 60_000 },
+      });
+
+      // The wall clock is a hard ceiling exactly like --max-tokens: the drain
+      // admits nothing, the loop starts no new round, and the stop is reported.
+      assert.equal(factory.reviewerSessions, 1);
+      assert.equal(factory.verifierSessions, 0);
+      assert.equal(outcome.pendingCandidates, 2);
+      assert.match(outcome.stoppedBecause, /^wall-clock budget exhausted \((\d+)s\)$/);
+      assert.ok(Number(/\((\d+)s\)$/.exec(outcome.stoppedBecause)[1]) >= 120, "the reason carries the elapsed time");
+      assert.deepEqual(outcome.budgetStop, { kind: "wall-clock", reason: outcome.stoppedBecause });
+      assert.equal(outcome.incomplete, true);
+      assert.equal(findExitCode(outcome.findings, "none", outcome.incomplete), 0);
+      assert.equal(findExitCode(outcome.findings, "P1", outcome.incomplete), 3);
+    } finally {
+      Date.now = realNow;
+    }
+  });
+});
+
+test("findIssues: with no ceiling nothing defers a stop — a backlog that outlives maxRounds stays pending and the reason is the round limit", async () => {
   await withRepo(async (repo, ctx) => {
     const factory = scriptedFactory({
       usage: {
-        reviewer: roleUsage(DEFAULT_FIND_REVIEWER_INPUT_TOKENS + 50_000),
+        reviewer: roleUsage(REMOVED_REVIEWER_DEFAULT + 50_000),
         verifier: roleUsage(10_000),
       },
       reviewer: async (tool) => { await recordCandidates(tool, 5, true); },
@@ -209,49 +354,20 @@ test("findIssues: a backlog larger than one drain cap is still fully verified (d
       options: { maxRounds: 2, maxVerificationsPerRound: 2 },
     });
 
-    // The ceiling is hit in round 1; the drain's per-round cap leaves 3 of the
-    // 5 candidates queued. The graceful stop must defer and keep draining
-    // (rounds grow past maxRounds) until every candidate is verified, then
-    // report the ceiling — not the round limit — as the reason.
-    assert.equal(factory.reviewerSessions, 1, "no new reviewer round");
-    assert.equal(factory.verifierSessions, 5, "every pending candidate reached a verifier");
-    assert.equal(outcome.pendingCandidates, 0);
-    assert.equal(outcome.findings.length, 5);
-    assert.ok(outcome.rounds.length > 2, "drain-only rounds continued past maxRounds");
-    assert.match(outcome.stoppedBecause, /reviewer token budget exhausted/);
-    assert.equal(outcome.budgetStop.kind, "reviewer-tokens");
+    // The spend above the removed default stops nothing, so the round limit is
+    // what binds: two drains of two leave one candidate pending. No budget
+    // stop defers past maxRounds any more — that deferral was the grace of the
+    // removed role ceilings (dogfood F-178) and left with them.
+    assert.equal(factory.reviewerSessions, 1, "drain-only rounds run no reviewer");
+    assert.equal(factory.verifierSessions, 4);
+    assert.equal(outcome.findings.length, 4);
+    assert.equal(outcome.pendingCandidates, 1);
+    assert.equal(outcome.pendingFindings.length, 1);
+    assert.equal(outcome.rounds.length, 2, "the loop stops at maxRounds");
+    assert.equal(outcome.stoppedBecause, "max rounds reached (2)");
+    assert.equal(outcome.budgetStop, null, "the round limit is not a budget ceiling");
     assert.equal(outcome.incomplete, true);
   });
-});
-
-test("findIssues: an explicit --max-tokens replaces the default ceilings; unlimited removes them (default budget)", async () => {
-  for (const [label, maxTokens] of [["an explicit whole-run ceiling", 10_000_000], ["the unlimited opt-out", null]]) {
-    await withRepo(async (repo, ctx) => {
-      let rounds = 0;
-      const factory = scriptedFactory({
-        usage: {
-          reviewer: roleUsage(DEFAULT_FIND_REVIEWER_INPUT_TOKENS + 50_000),
-          verifier: roleUsage(10_000),
-        },
-        reviewer: async (tool) => {
-          rounds += 1;
-          // Read the changed hunk: an unread diff would schedule the forced
-          // coverage round and confound "no new round" with "one more round".
-          await tool("get_change").execute({ path: "src/pay.ts", hunkIndex: 0 });
-          await recordCandidates(tool, 1, rounds < 2, ` r${rounds}`);
-        },
-        verifier: confirm,
-      });
-      const outcome = await findIssues({
-        repoRoot: repo.dir, memory: ctx.memory, codeMap: ctx.codeMap, factory,
-        options: { maxRounds: 3, maxTokens },
-      });
-
-      assert.equal(factory.reviewerSessions, 2, `${label}: the default reviewer ceiling must not apply`);
-      assert.equal(outcome.budgetStop, null);
-      assert.equal(outcome.stoppedBecause, "reviewer signaled completion");
-    });
-  }
 });
 
 test("auditIssues: audit keeps the pre-budget semantics — no default token ceiling", async () => {
@@ -260,10 +376,10 @@ test("auditIssues: audit keeps the pre-budget semantics — no default token cei
   repo.write("src/b/calc.ts", "export const add = (a, b) => a + b;\n");
   repo.commit("code");
   const ctx = await createAppContext(repo.dir, { noSyncIndex: true, dbPath: path.join(repo.dir, "memory.sqlite") });
-  // Same shape as the find scenario: a reviewer session far above the find
-  // default must not stop or truncate an audit.
+  // Same shape as the find scenarios: a reviewer session far above the
+  // removed 1.2M find default must not stop or truncate an audit.
   const factory = scriptedFactory({
-    usage: { reviewer: roleUsage(DEFAULT_FIND_REVIEWER_INPUT_TOKENS * 2 + 1), verifier: roleUsage(10_000) },
+    usage: { reviewer: roleUsage(REMOVED_REVIEWER_DEFAULT * 2 + 1), verifier: roleUsage(10_000) },
     reviewer: async (tool, prompt) => {
       const owned = [...prompt.matchAll(/^- (\S+) \((?:from line \d+ to end|lines \d+-\d+)\)$/gm)].map((match) => match[1]);
       for (const file of owned) await tool("read_code").execute({ path: file });

@@ -1,26 +1,25 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import {
-  Budget,
-  DEFAULT_FIND_REVIEWER_INPUT_TOKENS,
-  DEFAULT_FIND_VERIFIER_INPUT_TOKENS,
-  inputTokensOf,
-} from "../../dist/core/budget.js";
+import { Budget, inputTokensOf } from "../../dist/core/budget.js";
 
 const usage = (over = {}) => ({
   inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0,
   cost: 0, durationMs: 1, toolCalls: 0, repeatedToolCalls: 0, ...over,
 });
 
-test("Default budget: the documented find ceilings are 1.2M reviewer + 0.8M verifier input tokens", () => {
-  // Pinned on purpose: these constants may only be tightened after checking
-  // the end-to-end benchmark's per-PR token distribution, recorded as an ADR 0006
-  // amendment — not by an incidental edit.
-  assert.equal(DEFAULT_FIND_REVIEWER_INPUT_TOKENS, 1_200_000);
-  assert.equal(DEFAULT_FIND_VERIFIER_INPUT_TOKENS, 800_000);
+test("Opt-in ceilings: budget.ts exports no role ceilings and Budget has no graceful stop", async () => {
+  // ADR 0006's default 1.2M reviewer + 0.8M verifier input-token ceilings were
+  // removed on 2026-12-07 (amendment): they truncated a thorough review of a
+  // medium or large change before the diff had been read. Pinned on purpose —
+  // a default ceiling may only come back as another recorded ADR 0006
+  // amendment, not by an incidental edit.
+  const module = await import("../../dist/core/budget.js");
+  assert.equal("DEFAULT_FIND_REVIEWER_INPUT_TOKENS" in module, false);
+  assert.equal("DEFAULT_FIND_VERIFIER_INPUT_TOKENS" in module, false);
+  assert.equal("gracefulExhausted" in Budget.prototype, false, "the grace left with the ceilings it applied to");
 });
 
-test("Default budget accounting: prompt-side spend sums uncached input + cache reads + cache writes, per role", () => {
+test("Opt-in ceilings: prompt-side spend sums uncached input + cache reads + cache writes, attributed per role", () => {
   assert.equal(inputTokensOf(usage({ inputTokens: 10, cacheReadTokens: 20, cacheWriteTokens: 30 })), 60);
   assert.equal(inputTokensOf(usage({ inputTokens: 5 })), 5, "partial usage must not poison the sum with NaN");
 
@@ -32,78 +31,65 @@ test("Default budget accounting: prompt-side spend sums uncached input + cache r
   assert.equal(budget.tokenEstimate, 560, "the whole-run counter keeps the measured-total semantics");
 });
 
-test("Default budget: the reviewer ceiling is graceful — exhausted() names it, hardExhausted() ignores it", () => {
-  const budget = new Budget({ maxRounds: 3, reviewerTokens: DEFAULT_FIND_REVIEWER_INPUT_TOKENS, verifierTokens: DEFAULT_FIND_VERIFIER_INPUT_TOKENS });
-  budget.chargeSession(usage({ inputTokens: DEFAULT_FIND_REVIEWER_INPUT_TOKENS + 50_000, totalTokens: DEFAULT_FIND_REVIEWER_INPUT_TOKENS + 50_000 }), "reviewer");
-
-  const hit = budget.ceilingHit();
-  assert.equal(hit.kind, "reviewer-tokens");
-  assert.equal(hit.reason, `reviewer token budget exhausted (${DEFAULT_FIND_REVIEWER_INPUT_TOKENS + 50_000} of ${DEFAULT_FIND_REVIEWER_INPUT_TOKENS} input tokens)`);
-  assert.equal(budget.exhausted(), hit.reason);
-  assert.equal(budget.hardExhausted(), null, "the pending verification drain must not stop on a default ceiling");
+test("Opt-in ceilings: a budget with no ceilings is unlimited — spend alone never exhausts it (find's and audit's shape)", () => {
+  const budget = new Budget({ maxRounds: 2 });
+  // Each role spends far past its removed default (1.2M reviewer, 0.8M verifier).
+  budget.chargeSession(usage({ inputTokens: 2_500_000, outputTokens: 50_000, totalTokens: 2_550_000 }), "reviewer");
+  budget.chargeSession(usage({ inputTokens: 50_000_000, totalTokens: 50_000_000 }), "verifier");
+  assert.equal(budget.reviewerInputTokens, 2_500_000, "role attribution is still tracked for accounting");
+  assert.equal(budget.verifierInputTokens, 50_000_000);
+  assert.equal(budget.inputTokenEstimate, 52_500_000);
+  assert.equal(budget.ceilingHit(), null);
+  assert.equal(budget.exhausted(), null);
+  assert.equal(budget.hardExhausted(), null, "the drain's admission gate stays open");
 });
 
-test("Default budget: the verifier ceiling is named distinctly and is equally graceful", () => {
-  const budget = new Budget({ maxRounds: 3, reviewerTokens: DEFAULT_FIND_REVIEWER_INPUT_TOKENS, verifierTokens: DEFAULT_FIND_VERIFIER_INPUT_TOKENS });
-  budget.chargeSession(usage({ inputTokens: DEFAULT_FIND_VERIFIER_INPUT_TOKENS + 1, totalTokens: DEFAULT_FIND_VERIFIER_INPUT_TOKENS + 1 }), "verifier");
+test("Opt-in ceilings: an explicit maxTokens ceiling stays hard and keeps the measured-total accounting", () => {
+  const under = new Budget({ maxRounds: 3, maxTokens: 100 });
+  under.chargeSession(usage({ inputTokens: 80, outputTokens: 19, totalTokens: 99 }), "reviewer");
+  assert.equal(under.exhausted(), null, "one token below the ceiling is not a hit");
 
-  assert.equal(budget.ceilingHit().kind, "verifier-tokens");
-  assert.match(budget.exhausted(), /verifier token budget exhausted \(800001 of 800000 input tokens\)/);
-  assert.equal(budget.hardExhausted(), null);
-});
-
-test("Default budget: gracefulExhausted() reports the default ceilings only, never a hard one", () => {
-  const grace = new Budget({ maxRounds: 3, reviewerTokens: 100 });
-  grace.chargeSession(usage({ inputTokens: 120, totalTokens: 120 }), "reviewer");
-  assert.match(grace.gracefulExhausted(), /reviewer token budget exhausted/);
-  assert.equal(grace.hardExhausted(), null);
-
-  const hard = new Budget({ maxRounds: 3, maxTokens: 100, reviewerTokens: 100_000 });
-  hard.chargeSession(usage({ inputTokens: 150, totalTokens: 150 }), "reviewer");
-  assert.equal(hard.gracefulExhausted(), null, "a hard ceiling reports first and never defers");
-  assert.match(hard.hardExhausted(), /token budget exhausted/);
-
-  const none = new Budget({ maxRounds: 3, verifierTokens: 100 });
-  assert.equal(none.gracefulExhausted(), null, "configured but unreached is not exhausted");
-});
-
-test("Default budget: an explicit maxTokens ceiling stays hard and keeps the measured-total accounting", () => {
   const budget = new Budget({ maxRounds: 3, maxTokens: 100 });
   budget.chargeSession(usage({ inputTokens: 90, outputTokens: 20, totalTokens: 110 }), "verifier");
 
-  assert.equal(budget.verifierInputTokens, 90);
-  assert.equal(budget.ceilingHit().kind, "tokens");
-  assert.match(budget.hardExhausted(), /token budget exhausted \(110 tokens\)/, "an explicit ceiling still refuses new verifier admissions");
+  assert.equal(budget.verifierInputTokens, 90, "role attribution is still tracked under an explicit ceiling");
+  const hit = budget.ceilingHit();
+  assert.equal(hit.kind, "tokens");
+  assert.equal(hit.reason, "token budget exhausted (110 tokens)");
+  assert.equal(budget.exhausted(), hit.reason);
+  assert.equal(budget.hardExhausted(), hit.reason, "an explicit ceiling still refuses new verifier admissions");
 });
 
-test("Default budget: a budget with no ceilings is unlimited — spend alone never exhausts it (audit's shape)", () => {
-  const budget = new Budget({ maxRounds: Number.MAX_SAFE_INTEGER });
-  budget.chargeSession(usage({ inputTokens: 50_000_000, totalTokens: 50_000_000 }), "reviewer");
-  budget.chargeSession(usage({ inputTokens: 50_000_000, totalTokens: 50_000_000 }), "verifier");
-  assert.equal(budget.exhausted(), null);
-  assert.equal(budget.hardExhausted(), null);
-});
-
-test("Default budget: role-less charges count toward the whole-run totals only", () => {
-  const budget = new Budget({ maxRounds: 2, reviewerTokens: 100, verifierTokens: 100 });
+test("Opt-in ceilings: role-less charges count toward the whole-run totals only", () => {
+  const budget = new Budget({ maxRounds: 2, maxTokens: 100 });
   budget.chargeSession(usage({ inputTokens: 200, totalTokens: 200 }));
   assert.equal(budget.reviewerInputTokens, 0);
   assert.equal(budget.verifierInputTokens, 0);
   assert.equal(budget.inputTokenEstimate, 200);
-  assert.equal(budget.exhausted(), null);
+  assert.equal(budget.ceilingHit().kind, "tokens", "the whole-run ceiling sees it even though no role does");
 });
 
-test("Default budget: estimated fallback spend is attributed to the charging role and marks usage incomplete", () => {
-  const budget = new Budget({ maxRounds: 2, reviewerTokens: 100 });
+test("Opt-in ceilings: estimated fallback spend is attributed to the charging role and marks usage incomplete", () => {
+  const budget = new Budget({ maxRounds: 2 });
   budget.chargeSession(undefined, "reviewer", "x".repeat(400)); // 4 chars/token -> 100 estimated tokens
   assert.equal(budget.reviewerInputTokens, 100);
+  assert.equal(budget.tokenEstimate, 100);
+  assert.equal(budget.usage, undefined);
   assert.equal(budget.usageComplete, false);
-  assert.equal(budget.ceilingHit().kind, "reviewer-tokens");
+  assert.equal(budget.ceilingHit(), null, "no ceiling is configured, so the estimate is accounting only");
+
+  // Under an explicit ceiling the same estimate counts, reported as approximate.
+  const capped = new Budget({ maxRounds: 2, maxTokens: 100 });
+  capped.chargeSession(undefined, "verifier", "x".repeat(400));
+  assert.equal(capped.verifierInputTokens, 100);
+  assert.equal(capped.usageComplete, false);
+  assert.equal(capped.hardExhausted(), "token budget exhausted (~100 tokens)");
 });
 
-test("Default budget: the wall clock stays a hard ceiling (the grace covers token ceilings only)", async () => {
+test("Opt-in ceilings: the wall clock stays a hard ceiling", async () => {
   const budget = new Budget({ maxRounds: 3, maxWallClockMs: 1 });
   await new Promise((resolve) => setTimeout(resolve, 5));
   assert.equal(budget.ceilingHit().kind, "wall-clock");
+  assert.equal(budget.exhausted(), budget.ceilingHit().reason);
   assert.match(budget.hardExhausted(), /wall-clock budget exhausted/);
 });
