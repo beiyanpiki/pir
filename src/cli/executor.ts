@@ -149,7 +149,8 @@ ${MODEL_TIMEOUT_HELP}
                       slice of the diff — files that belong together stay
                       together — each with its slice delivered in the prompt,
                       at most 4 at a time; --angles is then skipped, and a
-                      slice that fails twice is reported, not thrown.
+                      slice that fails twice is reported, not thrown (only a
+                      round in which every slice fails fails the run).
                       auto (default) or off; find only
   --plugins <list>    language packs injecting language-specific review
                       directions (frontend, golang and typescript ship
