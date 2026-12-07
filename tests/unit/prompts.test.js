@@ -1119,7 +1119,8 @@ test("reviewer prompt: a slice swaps the opening PROCESS line and narrows the fi
   // Every process rule after the opening line is still there, unchanged.
   for (const line of ["Use read_code at head and merge-base (base only when needed), search_text and relevant find_* queries to prove change attribution. Actively seek counter-evidence: guards, callers, tests, contracts or alternate paths that would disprove the claim.",
     "For each distinct defect, record_candidate only after grounding its trigger, impact and changed cause in code you read."]) {
-    assert.ok(blocks.some((line) => line.startsWith(line)), line.slice(0, 50));
+    // The parameter is named `block`: with `line` it shadows this loop's variable and the predicate compares each block with itself.
+    assert.ok(blocks.some((block) => block.startsWith(line)), line.slice(0, 50));
   }
   // The shared reporting cap is named when there is a cap, and not when the run is unlimited.
   const unlimited = reviewerPrompt(sliceInput(SLICE, { changedFiles: CHANGED_FILES, maxFindings: null, findingsRemaining: null }));

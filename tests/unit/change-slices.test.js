@@ -212,19 +212,21 @@ test("planSlices: a structural coupling shares a slice — a definition and the 
 });
 
 test("planSlices: only a changed call site in another reviewed file couples two files", () => {
-  const files = [file("src/a.ts", 10_000), file("src/b.ts", 10_000)];
-  // An unchanged caller is context, not a file to review together; a site inside the same file couples nothing.
-  assert.deepEqual(paths(plan(files, map(entry("src/a.ts", [site("run", "src/b.ts", false), site("self", "src/a.ts")])))), [["src/a.ts", "src/b.ts"]]);
-  // A site in a file the change filter withheld, a deleted file, or any file outside the reviewed set is not a slice file.
-  assert.deepEqual(paths(plan(files, map(entry("src/a.ts", [site("run", "docs/readme.md"), site("run", "src/gone.ts")]), entry("src/unreviewed.ts", [site("run", "src/b.ts")])))), [
-    ["src/a.ts", "src/b.ts"],
-  ]);
-  // The pairing shows the coupling was the only thing that could have merged them: with it, the pair is one group and the odd file is pushed out.
+  // Three files of half a slice each (dogfood F-251): plain packing takes the first two together and leaves the third alone, so a coupling of the first with the third — behind the second — is the one thing that would change the plan.
   const three = [file("src/a.ts", PAIR), file("src/mid.ts", PAIR), file("src/b.ts", PAIR)];
-  assert.deepEqual(paths(plan(three, map(entry("src/a.ts", [site("run", "src/mid.ts", false), site("self", "src/a.ts")])))), [
-    ["src/a.ts", "src/mid.ts"],
-    ["src/b.ts"],
-  ]);
+  const packed = [["src/a.ts", "src/mid.ts"], ["src/b.ts"]];
+  const coupled = [["src/a.ts", "src/b.ts"], ["src/mid.ts"]];
+  // A changed site couples: the pair is one group, placed where its first file comes, and the file between them is pushed out.
+  assert.deepEqual(paths(plan(three, map(entry("src/a.ts", [site("run", "src/b.ts")])))), coupled);
+  // An unchanged caller is context, not a file to review together: the same map with the site unchanged leaves the plan as packing alone makes it. A site inside the same file couples nothing either.
+  assert.deepEqual(paths(plan(three, map(entry("src/a.ts", [site("run", "src/b.ts", false), site("self", "src/a.ts")])))), packed);
+  // A site in a file the change filter withheld, a deleted file, or any other file outside the reviewed set couples nothing — not even through it: `run` of src/a.ts is called from the unreviewed src/x.ts, and x's own site would have reached src/b.ts.
+  const outside = map(
+    entry("src/a.ts", [site("run", "docs/readme.md"), site("run", "src/gone.ts"), site("run", "src/x.ts")]),
+    entry("src/x.ts", [site("call", "src/b.ts")]),
+    entry("src/unreviewed.ts", [site("call", "src/b.ts")]),
+  );
+  assert.deepEqual(paths(plan(three, outside)), packed);
 });
 
 test("planSlices: under contention a changed symbol stays with its changed call sites and its test goes to another slice", () => {
