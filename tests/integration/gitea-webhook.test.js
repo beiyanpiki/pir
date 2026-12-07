@@ -241,6 +241,7 @@ function defaultConfig() {
       wipPrefixes: ["WIP:", "[WIP]", "Draft:"],
       skipLabels: ["skip-review"],
       maxFindings: 10,
+      maxTokens: null,
       model: null,
     },
     repos: {},
@@ -410,7 +411,11 @@ test("gitea webhook: happy path posts started status, inline review, done status
     runnerCalls.push({ worktree, args });
     return { findEnvelope: findEnvelopeFor(findings), summarizeEnvelope };
   };
-  const { base, configDir, gitea, root } = await withGiteaServer(t, { runner });
+  // A policy-level token bound must reach the runner: `find` has no default
+  // token ceiling, so `maxTokens` is the webhook lane's only one (dogfood F-230).
+  const config = defaultConfig();
+  config.defaults.maxTokens = 1_500_000;
+  const { base, configDir, gitea, root } = await withGiteaServer(t, { runner, config });
   const fixture = originFixture();
   t.after(() => fixture.origin.cleanup());
   await addRepo(fixture.origin.dir);
@@ -432,6 +437,7 @@ test("gitea webhook: happy path posts started status, inline review, done status
   assert.equal(runnerCalls[0].args.base, fixture.baseSha);
   assert.equal(runnerCalls[0].args.head, fixture.headSha);
   assert.equal(runnerCalls[0].args.policy.maxFindings, 10);
+  assert.equal(runnerCalls[0].args.policy.maxTokens, 1_500_000);
   assert.match(runnerCalls[0].args.dbPath, /memory\.sqlite$/);
   assert.equal(existsSync(runnerCalls[0].worktree), false);
 
@@ -487,7 +493,11 @@ test("gitea webhook: happy path posts started status, inline review, done status
 
 test("gitea webhook: re-review with identical findings reposts nothing and notes the unchanged count", async (t) => {
   const findings = findingFixtures();
-  const runner = async () => ({ findEnvelope: findEnvelopeFor(findings), summarizeEnvelope });
+  const runnerPolicies = [];
+  const runner = async (_worktree, args) => {
+    runnerPolicies.push(args.policy);
+    return { findEnvelope: findEnvelopeFor(findings), summarizeEnvelope };
+  };
   const { base, configDir, gitea } = await withGiteaServer(t, { runner });
   const fixture = originFixture();
   t.after(() => fixture.origin.cleanup());
@@ -496,6 +506,9 @@ test("gitea webhook: re-review with identical findings reposts nothing and notes
   const first = await postWebhook(base, prPayload({ baseSha: fixture.baseSha, headSha: fixture.headSha, cloneUrl: fixture.origin.dir }));
   assert.equal(first.status, 202);
   await waitForJob(base, first.body.jobId);
+  // The default policy carries no token bound: webhook reviews have no token
+  // ceiling unless the policy sets `maxTokens` (dogfood F-230).
+  assert.equal(runnerPolicies[0].maxTokens, null);
   assert.equal(gitea.state.reviews.length, 1);
   const firstReviewId = gitea.state.reviews[0].id;
 

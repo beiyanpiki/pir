@@ -34,6 +34,15 @@ export interface GiteaTriggerPolicy {
   skipLabels: string[];
   /** Cap passed to the review run's --max-findings. */
   maxFindings: number;
+  /**
+   * Whole-run token ceiling passed to the review run's --max-tokens; null =
+   * no ceiling. `find` has no default token ceiling (ADR 0006, amended
+   * 2026-12-07), and a webhook review has no command line an operator could
+   * add the flag to, so this is the lane's only token bound. A repo override
+   * inherits it like any scalar: to leave one repo unbounded, set the bound
+   * per repo instead of in `defaults`.
+   */
+  maxTokens: number | null;
   /** Model override for this policy level; null = inherit the pir-level default. */
   model: string | null;
 }
@@ -62,13 +71,14 @@ export const DEFAULT_GITEA_TRIGGER_POLICY: GiteaTriggerPolicy = {
   wipPrefixes: ["WIP:", "[WIP]", "Draft:"],
   skipLabels: ["skip-review"],
   maxFindings: 10,
+  maxTokens: null,
   model: null,
 };
 
 const DEFAULT_COMMENT_LANGUAGE: GiteaIntegrationConfig["commentLanguage"] = "en";
 const DEFAULT_STATUS_ON_FINDINGS: GiteaIntegrationConfig["statusOnFindings"] = "success";
 
-const POLICY_KEYS = ["baseBranches", "wipPrefixes", "skipLabels", "maxFindings", "model"] as const;
+const POLICY_KEYS = ["baseBranches", "wipPrefixes", "skipLabels", "maxFindings", "maxTokens", "model"] as const;
 const TOP_LEVEL_KEYS = [
   "url",
   "token",
@@ -128,6 +138,19 @@ function parsePolicyOverride(value: unknown, context: string): Partial<GiteaTrig
       throw new GiteaConfigError(`${context}.maxFindings: expected a positive integer`);
     }
     out.maxFindings = value.maxFindings;
+  }
+  if (value.maxTokens !== undefined) {
+    // Same rule and wording as maxFindings. Deliberately no "unlimited" and no
+    // null: absent already means no ceiling (dogfood F-230), so any other
+    // value is a typo or a wrong type and must refuse startup.
+    if (
+      typeof value.maxTokens !== "number" ||
+      !Number.isSafeInteger(value.maxTokens) ||
+      value.maxTokens < 1
+    ) {
+      throw new GiteaConfigError(`${context}.maxTokens: expected a positive integer`);
+    }
+    out.maxTokens = value.maxTokens;
   }
   if (value.model !== undefined) {
     // Explicit null = "no override, inherit"; a string pins the model.
@@ -250,6 +273,7 @@ export function resolveTriggerPolicy(
     wipPrefixes: override.wipPrefixes ?? defaults.wipPrefixes,
     skipLabels: override.skipLabels ?? defaults.skipLabels,
     maxFindings: override.maxFindings ?? defaults.maxFindings,
+    maxTokens: override.maxTokens ?? defaults.maxTokens,
     model: override.model ?? defaults.model,
   };
 }
