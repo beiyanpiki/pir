@@ -860,6 +860,8 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
         const last = target.attempts.at(-1);
         return last && "err" in last.outcome ? last.outcome.err : undefined;
       };
+      /** The prompt-side texts a session of `target` carried beyond what it produced itself: the fallback strings a general round passes, and the two sections this prompt carries that a general one does not — its slice diff and the structural map. A session that reports no measured usage is estimated from them, whether it completed or failed after it ran (dogfood F-246). */
+      const promptTextsOf = (target: FanoutSlice): Array<string | undefined> => [memoryPack.text, reviewerLanguageGuidance, background?.text, projectRuleApplication.section, target.section, structureSection];
       /** One session for one slice. Its transcript ref and its outcome are recorded with the slice, and it is settled — charged, and replayed for what the ledger keeps — before it returns. */
       const attempt = async (target: FanoutSlice, retry: boolean): Promise<FanoutOutcome<ReviewerRoundResult>> => {
         const { slice, context } = target;
@@ -885,12 +887,12 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
               ...(retry ? { sliceRetry: true as const } : {}),
               ...(transcriptDir ? { transcriptFile: name } : {}) }),
           });
-          // The fallback strings a general round passes, and the two sections this prompt carries that a general one does not: its slice diff and the structural map.
-          settleFanoutSession(ok, budget, changeCoverage, memoryPack.text, reviewerLanguageGuidance, background?.text, projectRuleApplication.section, target.section, structureSection);
+          settleFanoutSession(ok, budget, changeCoverage, ...promptTextsOf(target));
           outcome = { id: idOf(slice), ok };
         } catch (err) {
           // A failed attempt is settled here too — its head reads and its own get_change pages stand, and its measured usage is charged (dogfood F-122, F-242) — but not the diff it delivered: that review did not complete, and the retry or a coverage pass delivers the same hunks again.
-          settleFailedFanoutSession(err, budget, changeCoverage, sliceErrorText(err));
+          // Without measured usage, a session that ran is estimated from what its prompt carried, as a completed one is; one that was never created carried nothing but its error, and is estimated from that alone (dogfood F-246).
+          settleFailedFanoutSession(err, budget, changeCoverage, ...(err instanceof ReviewerRoundError ? promptTextsOf(target) : [sliceErrorText(err)]));
           outcome = { id: idOf(slice), err };
         }
         target.attempts.push({ ref, outcome });

@@ -105,14 +105,15 @@ const confirmAll = async (tool, prompt) => {
 };
 
 /**
- * Scripted session factory. `reviewer(tool, prompt)` plays the reviewer and `verifier(tool, prompt)` the verifier, both optional; `usage` gives every session that fixed measured usage. Every prompt is recorded. With `writeTranscripts`, a session writes a file where the real session factory writes its transcript — only a real session writes one, so this is what makes a transcript's path and name observable here.
+ * Scripted session factory. `reviewer(tool, prompt)` plays the reviewer and `verifier(tool, prompt)` the verifier, both optional; `usage` gives every session that fixed measured usage; `assistantText` is what a session reports as its last assistant text, which a test that measures a prompt's estimate alone sets to the empty string. Every prompt is recorded. With `writeTranscripts`, a session writes a file where the real session factory writes its transcript — only a real session writes one, so this is what makes a transcript's path and name observable here.
  */
 class FakeSessionFactory {
-  constructor({ reviewer, verifier, usage, writeTranscripts = false } = {}) {
+  constructor({ reviewer, verifier, usage, writeTranscripts = false, assistantText = "fake assistant text" } = {}) {
     this.reviewer = reviewer;
     this.verifier = verifier;
     this.usage = usage;
     this.writeTranscripts = writeTranscripts;
+    this.assistantText = assistantText;
     this.sessions = [];
   }
   async createSession(config) {
@@ -130,7 +131,7 @@ class FakeSessionFactory {
         if (config.systemRole === "code reviewer" && factory.reviewer) await factory.reviewer(tool, text);
         else if (config.systemRole === "finding verifier" && factory.verifier) await factory.verifier(tool, text);
       },
-      getLastAssistantText: () => "fake assistant text",
+      getLastAssistantText: () => factory.assistantText,
       getLastAssistantError: () => undefined,
       ...(factory.usage ? { getUsage: () => ({ inputTokens: factory.usage - 10, outputTokens: 10, totalTokens: factory.usage }) } : {}),
       dispose() {},
@@ -425,33 +426,34 @@ test("slice fan-out: only a large file's remainder goes to a pass; the small fil
 
 test("slice fan-out: files that belong together share a slice — a definition with its changed call sites, a test with its source", async () => {
   const repo = createTempGitRepo("pir-slice-fanout-groups-");
-  // Six files of 13,500 to 14,900 characters: the change is large, a pair fills most of a slice and a third file never fits beside one.
+  // Six files of 13,500 to 15,000 characters: the change is large, a pair fills most of a slice and a third file never fits beside one.
   const pack = (name) => Array.from({ length: 270 }, (_, index) => `export const ${name}_${String(index).padStart(4, "0")} = "${"v".repeat(24)}";\n`).join("");
-  // Path order — the change's, and so the planner's: src/a.ts, src/b.ts, src/c1.ts, src/c2.ts, src/mid.ts, tests/mid.test.ts. The test is of src/mid.ts.
-  for (const file of ["src/a.ts", "src/b.ts", "src/c1.ts", "src/c2.ts", "src/mid.ts", "tests/mid.test.ts"]) repo.write(file, "// base\n");
+  // Path order — the change's, and so the planner's: src/a.ts, src/c1.ts, src/c2.ts, src/d.ts, src/e.ts, tests/d.test.ts. Neither pair is adjacent (dogfood F-250): packing the files in that order alone, two to a slice, would give [a, c1], [c2, d], [e, tests/d.test.ts] — the plan this test must not see.
+  for (const file of ["src/a.ts", "src/c1.ts", "src/c2.ts", "src/d.ts", "src/e.ts", "tests/d.test.ts"]) repo.write(file, "// base\n");
   repo.commit("init");
   repo.write("src/a.ts", `// base\nexport function run(): void {}\n${pack("a")}`);
-  repo.write("src/b.ts", `// base\n${pack("b")}run();\n`);
   repo.write("src/c1.ts", `// base\n${pack("c1")}`);
   repo.write("src/c2.ts", `// base\n${pack("c2")}`);
-  repo.write("src/mid.ts", `// base\n${pack("mid")}`);
-  repo.write("tests/mid.test.ts", `// base\n${pack("midTest")}`);
+  repo.write("src/d.ts", `// base\n${pack("d")}`);
+  repo.write("src/e.ts", `// base\n${pack("e")}run();\n`);
+  repo.write("tests/d.test.ts", `// base\n${pack("dTest")}`);
   repo.commit("coupled change");
-  // A structural index: `run` is defined in src/a.ts, and its call site in the changed src/b.ts is a changed one.
+  // A structural index: `run` is defined in src/a.ts, and its call site in the changed src/e.ts is a changed one.
   const codeMap = {
     kind: "codegraph", structuralQueries: true,
     async searchSymbols() { return []; }, async callees() { return []; }, async dependents() { return []; },
     async fileSymbols(file) { return { path: file, indexed: true, symbols: file === "src/a.ts" ? [{ name: "run", kind: "function", startLine: 2 }] : [], usedBy: [] }; },
-    async callers(symbol, options) { return symbol === "run" && options.file === "src/a.ts" ? [{ name: "<module>", qualifiedName: "<module>", kind: "function", filePath: "src/b.ts", startLine: 168, callLine: 168 }] : []; },
+    async callers(symbol, options) { return symbol === "run" && options.file === "src/a.ts" ? [{ name: "<module>", qualifiedName: "<module>", kind: "function", filePath: "src/e.ts", startLine: 168, callLine: 168 }] : []; },
   };
   const factory = new FakeSessionFactory({ reviewer: cooperative });
   const outcome = await run(repo, factory, { maxRounds: 1 }, [], { codeMap });
   assert.deepEqual(factory.reviewerPrompts.map(sliceOf).filter(Boolean).map((slice) => slice.files), [
-    ["src/a.ts", "src/b.ts"],
+    ["src/a.ts", "src/e.ts"],
     ["src/c1.ts", "src/c2.ts"],
-    ["src/mid.ts", "tests/mid.test.ts"],
-  ], "a stays with its call site b, the test with the source it tests, each group placed where its first file comes in the change; the two unrelated files between them make a slice of their own");
+    ["src/d.ts", "tests/d.test.ts"],
+  ], "a stays with its call site e and d with the test of it, each group placed where its first file comes in the change; the two unrelated files between them make a slice of their own — a plan packing alone could not give, since it pairs neighbours");
   assert.match(deliveredBlock(factory.reviewerPrompts[0]), /^=== SLICE DIFF[^\n]*\n## "src\/a\.ts" \[modified\]/);
+  assert.deepEqual(blockFiles(deliveredBlock(factory.reviewerPrompts[0])), ["src/a.ts", "src/e.ts"], "the slice's prompt delivers both coupled files and only those");
   assert.deepEqual(outcome.rounds[0].coverage, coverage(6, 6));
   assert.deepEqual(outcome.rounds[0].slices, { total: 3, failed: [] });
 });
@@ -837,6 +839,36 @@ test("slice fan-out: each slice's prompt is charged to the budget — the shared
   assert.equal(measuredOutcome.usage.totalTokens, 500);
   assert.equal(measuredOutcome.estimatedTokens, 500);
   assert.equal(measuredOutcome.usageComplete, true);
+});
+
+test("slice fan-out: a session that fails without measured usage is estimated from what its prompt carried, as a completed one is — not from its error message (dogfood F-246)", async () => {
+  // Six files, three slices. Reviewed to completion by sessions that report no usage and no assistant text, a slice's estimate is what its prompt carried — the shared texts and its own slice section — plus its summary, the one text a completed session adds that a failed one cannot.
+  const finish = { summary: "nothing to report", nextFocus: [], needsMoreRounds: false };
+  const summaryTokens = Math.ceil(finish.summary.length / 4);
+  const sayNothing = async (tool, prompt) => {
+    await readOwned(tool, prompt);
+    await tool("finish_round").execute(finish);
+  };
+  const completed = await run(setupSliceRepo(Array(6).fill(null)), new FakeSessionFactory({ reviewer: sayNothing, assistantText: "" }), { maxRounds: 1 });
+  assert.equal(completed.usageComplete, false, "nothing was measured");
+  const promptTokens = completed.estimatedTokens - 3 * summaryTokens;
+  const savedEnv = process.env.PIR_TRANSCRIPTS;
+  process.env.PIR_TRANSCRIPTS = "1";
+  // The same change, where every session ends without finish_round and reports no usage: each slice runs twice.
+  const repo = setupSliceRepo(Array(6).fill(null));
+  const factory = new FakeSessionFactory({ reviewer: async () => {} });
+  const review = await start(repo, factory, { maxRounds: 1 });
+  try {
+    await assert.rejects(review.done, (error) => error instanceof ReviewerRoundError);
+    assert.equal(factory.reviewerPrompts.length, 6);
+    // Two attempts a slice, each estimated from the texts its completed twin's prompt carried: a session that ran did receive its prompt. Six error messages would have come to 78 tokens.
+    assert.equal(manifestOf(repo).estimatedTokens, 2 * promptTokens);
+    assert.ok(2 * promptTokens > 1_000, "an estimate from prompts, not from error messages");
+    assert.equal(manifestOf(repo).usage, undefined, "an estimate is not a measurement");
+  } finally {
+    review.cleanup();
+    process.env.PIR_TRANSCRIPTS = savedEnv;
+  }
 });
 
 // ---------------------------------------------------------------------------
