@@ -15,7 +15,7 @@ and [`docs/for-llm.md`](../for-llm.md).
 | [0003](0003-findings-quality-roadmap.md) | Findings-quality roadmap — evidence-gated verification, deterministic parallelism, ReviewBench | accepted; roadmap, amended with results |
 | [0004](0004-change-mode-review-pipeline.md) | Change-mode review pipeline — selection, coverage, duplicate feedback and per-file attention | accepted |
 | [0005](0005-snippet-anchored-location-correction.md) | Snippet-anchored location correction | accepted |
-| [0006](0006-default-token-budget-with-grace.md) | Default token budget with graceful truncation | accepted |
+| [0006](0006-default-token-budget-with-grace.md) | Default token budget with graceful truncation | accepted; default ceilings removed 2026-12-07 |
 | [0007](0007-aacr-benchmarks-and-verifier-calibration.md) | AACR benchmarks and verifier calibration | accepted; the field-order experiment not adopted |
 | [0008](0008-structured-verifier-rejection-grounds.md) | Structured verifier rejection grounds | accepted |
 | [0010](0010-project-rules-and-introspection.md) | Layered project rule file and rule introspection | accepted |
