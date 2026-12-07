@@ -390,7 +390,7 @@ test("a failed fan-out charges its completed sessions exactly once and merges on
   assert.deepEqual(error.candidates.map((it) => it.displayId), ["F-101"], "the failed session's recovered candidate rides along");
 });
 
-test("settleFailedFanoutSession replays a failed session's head reads but never its delivered hunks, and charges its measured usage once (ADR 0027, dogfood F-122)", () => {
+test("settleFailedFanoutSession replays a failed session's head reads and the hunks it paged itself, never the hunks its prompt delivered, and charges its measured usage once (ADR 0027, dogfood F-122, F-242)", () => {
   const replayed = { hunks: [], reads: [] };
   const coverage = {
     recordHunk: (path, hunkIndex, lines) => replayed.hunks.push([path, hunkIndex, lines]),
@@ -402,13 +402,14 @@ test("settleFailedFanoutSession replays a failed session's head reads but never 
     [candidate("P1", "F-101")],
     usage({ inputTokens: 300, totalTokens: 300, toolCalls: 4 }),
     {
-      hunks: [{ path: "owned.ts", hunkIndex: 0 }, { path: "owned.ts", hunkIndex: 1, lines: 120 }],
+      // Entries without `lines` are hunks the session paged with get_change — one of its own, and another slice's read as context; entries with `lines` are the ones its prompt delivered, a part of one and a whole one of no lines at all.
+      hunks: [{ path: "owned.ts", hunkIndex: 1, lines: 120 }, { path: "owned.ts", hunkIndex: 0 }, { path: "context.ts", hunkIndex: 3 }, { path: "empty.ts", hunkIndex: 0, lines: 0 }],
       reads: [{ path: "owned.ts", range: { startLine: 1, endLine: 40 } }, { path: "context.ts", range: { startLine: 10, endLine: null } }],
     },
   );
   settleFailedFanoutSession(failed, budget, coverage, "memory pack", "slice section", "reviewer did not call finish_round; round incomplete");
-  // The diff a slice delivered in its prompt is not replayed — delivered whole or in part — because that review did not complete; a retry or a pass delivers those hunks again.
-  assert.deepEqual(replayed.hunks, []);
+  // The diff a slice delivered in its prompt is not replayed — in part, whole, or with no line to its name — because that review did not complete; a retry or a pass delivers those hunks again. What the session paged itself is its own deliberate work, and nothing delivers it again on its behalf: it stands, whole, as any page does.
+  assert.deepEqual(replayed.hunks, [["owned.ts", 0, undefined], ["context.ts", 3, undefined]]);
   assert.deepEqual(replayed.reads, [["owned.ts", 1, 40], ["context.ts", 10, null]], "the session's own reads stand, in its order");
   assert.equal(budget.usage.totalTokens, 300, "measured usage is charged, exactly once");
   assert.equal(budget.usage.toolCalls, 4);

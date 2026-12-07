@@ -169,8 +169,8 @@ export interface RunManifest {
   changeCoverage?: ChangeCoverageSummaryView;
   coverage?: AuditCoverageSummaryView;
   units?: Array<{ id: string; module: string; state: string; reason?: string; files: number; attempts: number }>;
-  /** ADR 0027: the slices of the fan-out whose review did not complete — present only when a slice failed. */
-  sliceFailures?: Array<{ slice: number; files: string[]; error: string }>;
+  /** ADR 0027: the slices of the fan-out whose review did not complete — present only when a slice failed. `unreadHunks` is how many of the slice's hunks no session had received when the run ended (zero once coverage passes delivered them). */
+  sliceFailures?: Array<{ slice: number; files: string[]; error: string; unreadHunks: number }>;
 }
 
 export interface FeedbackEventView {

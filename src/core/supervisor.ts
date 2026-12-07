@@ -153,9 +153,12 @@ export interface FindOutcome {
   transcriptDir?: string;
   /**
    * ADR 0027: the slices of the fan-out whose review did not complete — both
-   * of a slice's sessions failed, or its retry was not started under an
-   * exhausted budget. Empty when the change did not fan out or every slice
-   * completed; a non-empty list makes the run `incomplete`.
+   * of a slice's sessions failed, its spec threw before a session was
+   * recorded, or its retry was not started under an exhausted budget. Empty
+   * when the change did not fan out or every slice completed; a non-empty
+   * list makes the run `incomplete`. Each entry says how many of its hunks no
+   * session received by the end (`unreadHunks`): a coverage pass delivers
+   * them when the run's ceilings let one run, and nothing does otherwise.
    */
   sliceFailures: SliceFailure[];
 }
@@ -611,6 +614,11 @@ function sliceErrorText(error: unknown, max = 200): string {
   return (error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").trim().slice(0, max);
 }
 
+/** Hunks of `paths` that no session has received so far — what became of a failed slice's diff is the ledger's to say (ADR 0027, dogfood F-241). */
+function unreadHunksIn(coverage: Pick<ChangeCoverage, "unreadHunks">, paths: ReadonlySet<string>): number {
+  return coverage.unreadHunks(Number.POSITIVE_INFINITY).filter((hunk) => paths.has(hunk.path)).length;
+}
+
 /** One slice of the fan-out with everything its sessions need, and the record of every session run for it. */
 interface FanoutSlice {
   slice: Slice;
@@ -620,7 +628,7 @@ interface FanoutSlice {
   deliveredChars: number;
   /** The rendered slice section: prompt content, charged to a session without measured usage (F-7/F-9). */
   section: string;
-  /** Every session run for this slice, in attempt order — the first, then the retry when there was one. A slice not started under an exhausted budget has one entry and no ref. */
+  /** Every session run for this slice, in attempt order — the first, then the retry when there was one. A slice not started under an exhausted budget has one entry and no ref; so has a slice whose turn threw before it recorded anything (dogfood F-243). */
   attempts: Array<{ ref?: RunSessionRef; outcome: FanoutOutcome<ReviewerRoundResult> }>;
 }
 
@@ -822,6 +830,12 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
   // ADR 0027: a large change fans round 1 out over the slices of its diff. The plan and every slice's delivery are fixed here, before any session exists, so no session's prompt depends on another's timing.
   const sliceFanout = prepareSliceFanout(changeSet, changeCoverage, structure?.context ?? null, options.slices);
   const sliceFailures: SliceFailure[] = [];
+  /**
+   * What became of a failed slice's diff is known only once the run is over: a coverage pass may have delivered it, or a budget or the cap may have ended the run first. The ledger's count is taken when the slice fails and again wherever the run ends (dogfood F-241).
+   */
+  const accountSliceFailures = (): void => {
+    for (const failure of sliceFailures) failure.unreadHunks = unreadHunksIn(changeCoverage, new Set(failure.files));
+  };
   /** The fan-out's two progress lines, said once — when round 1 actually fans out, not when a ceiling already spent ends the run before it. */
   const announceSliceFanout = (): void => {
     if (!sliceFanout) return;
@@ -841,9 +855,10 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
       const { slices: targets } = sliceFanout;
       const total = targets.length;
       const idOf = (slice: Slice): string => `slice ${slice.index}`;
+      /** The error a slice ended on, or undefined when its last recorded attempt completed. A slice with no recorded attempt is not decided here: it is given one right after the pool (dogfood F-243). */
       const lastError = (target: FanoutSlice): unknown => {
-        const last = target.attempts.at(-1)!.outcome;
-        return "err" in last ? last.err : undefined;
+        const last = target.attempts.at(-1);
+        return last && "err" in last.outcome ? last.outcome.err : undefined;
       };
       /** One session for one slice. Its transcript ref and its outcome are recorded with the slice, and it is settled — charged, and replayed for what the ledger keeps — before it returns. */
       const attempt = async (target: FanoutSlice, retry: boolean): Promise<FanoutOutcome<ReviewerRoundResult>> => {
@@ -874,14 +889,14 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
           settleFanoutSession(ok, budget, changeCoverage, memoryPack.text, reviewerLanguageGuidance, background?.text, projectRuleApplication.section, target.section, structureSection);
           outcome = { id: idOf(slice), ok };
         } catch (err) {
-          // A failed attempt is settled here too — its head reads stand and its measured usage is charged (dogfood F-122) — but not the diff it delivered: that review did not complete, and the retry or a coverage pass delivers the same hunks again.
+          // A failed attempt is settled here too — its head reads and its own get_change pages stand, and its measured usage is charged (dogfood F-122, F-242) — but not the diff it delivered: that review did not complete, and the retry or a coverage pass delivers the same hunks again.
           settleFailedFanoutSession(err, budget, changeCoverage, sliceErrorText(err));
           outcome = { id: idOf(slice), err };
         }
         target.attempts.push({ ref, outcome });
         return outcome;
       };
-      await runFanoutRound(targets.map((target) => ({
+      const settled = await runFanoutRound(targets.map((target) => ({
         id: idOf(target.slice),
         run: async (): Promise<ReviewerRoundResult> => {
           // Budgets are checked between sessions, as everywhere else: an exhausted ceiling starts no further slice, and no retry. Such a slice counts as failed — nothing investigated it.
@@ -907,11 +922,19 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
         },
         // The slice pool's width is the provider account's limit before it is this module's choice: the angle fan-out's cap, after eight was measured and lost to rate limits (ADR 0027).
       })), SLICE_FANOUT_CONCURRENCY);
+      // A spec that threw before its slice recorded an attempt — today a progress callback that throws, or a failed attempt's own settlement; the pool settles such a throw like any other — left a slice with no session and no verdict. It is a failed slice like the others, with the error the pool caught: reported, and the run incomplete. Counted as it stood, it would crash the round and take every completed slice's candidates with it (dogfood F-243). A spec that resolved always recorded its attempt, so the pool's entry for such a slice is a failure.
+      targets.forEach((target, index) => {
+        if (target.attempts.length > 0) return;
+        const outcome = settled[index];
+        const err = outcome && "err" in outcome ? outcome.err : new Error("not started: the slice's session was never run");
+        target.attempts.push({ outcome: { id: idOf(target.slice), err } });
+      });
       const attempts = targets.flatMap((target) => target.attempts);
       for (const { ref } of attempts) if (ref && transcriptDir) sessionFiles.push(ref);
       const failed = targets.filter((target) => lastError(target) !== undefined);
       for (const target of failed) {
-        sliceFailures.push({ slice: target.slice.index, files: target.slice.files.map((file) => file.path), error: sliceErrorText(lastError(target)) });
+        const files = target.slice.files.map((file) => file.path);
+        sliceFailures.push({ slice: target.slice.index, files, error: sliceErrorText(lastError(target)), unreadHunks: unreadHunksIn(changeCoverage, new Set(files)) });
       }
       return {
         // Every attempt takes part — a retried slice's failed first session included: its recorded candidates are validated evidence like any session's, and its transcript keeps its id map.
@@ -1159,6 +1182,7 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
       ...(budget.usage ? { usage: budget.usage } : {}),
       counts: runCounts(state), findings: summarizeFindings([...state.verified, ...state.pending]),
     });
+    accountSliceFailures();
     writeRunManifest(transcriptDir, {
       schemaVersion: 1, runId: run.id, projectId: deps.memory.identity.projectId, mode: "change", status: "failed",
       base, head, model: options.model ?? null, verifierModel: options.verifierModel ?? null, startedAt: startedAtMs, finishedAt: Date.now(),
@@ -1182,7 +1206,8 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
   // (completion, max findings) is never misreported as the cause.
   const ceiling = budget.ceilingHit();
   const budgetStop = ceiling && ceiling.reason === state.stoppedBecause ? { kind: ceiling.kind, reason: ceiling.reason } : null;
-  // ADR 0027: a slice whose review did not complete makes the run incomplete — its diff was delivered by coverage passes, but no session investigated it.
+  // ADR 0027: a slice whose review did not complete makes the run incomplete — no session investigated its files as their own, whatever a coverage pass made of their diff afterwards (each failure's `unreadHunks` says how much of it no session received).
+  accountSliceFailures();
   const incomplete = state.pending.length > 0 || errors.verificationErrors > 0 ||
     (needsReview && state.stoppedBecause !== "reviewer signaled completion") || sliceFailures.length > 0;
   const persisted = state.verified.map((f) => deps.memory.findings.insert(f, run.id));

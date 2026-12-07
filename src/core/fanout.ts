@@ -81,19 +81,22 @@ export function settleFanoutSession(
 }
 
 /**
- * Charge one FAILED fan-out session to the budget and replay only its head reads into the run's ledger.
+ * Charge one FAILED fan-out session to the budget and replay into the run's ledger what the session did itself: its head reads and the hunks it paged.
  *
  * The slice fan-out tolerates failure (ADR 0027): a slice that failed is retried, and one that failed twice is recorded while the review goes on. Its account therefore lands the moment it fails — nothing throws later on its behalf — and `fallback` is what a failed session leaves to estimate from, its error message, as the run-failure path estimates any session without usage.
  *
- * What is deliberately not replayed is the diff a slice delivered in its prompt. The review of those hunks did not complete: the retry or a coverage pass delivers them again, so a replay would count one delivery twice, or count a part as the whole hunk. Reads are the session's own deliberate work and stand (dogfood F-122). A failure that is not a reviewer round's — a session that was never created — carries neither and charges only its message.
+ * What is deliberately not replayed is the diff a slice delivered in its prompt. The review of those hunks did not complete: the retry or a coverage pass delivers them again, so a replay would count one delivery twice, or count a part as the whole hunk. The session's own work stands (dogfood F-122): its reads, and the hunks it chose to page with `get_change` — another slice's diff read as context, or one of its own the inline cap left out — which nothing delivers again on its behalf (dogfood F-242). The two kinds are told apart by `lines`: a prompt-delivered entry always carries one, the count of the lines its prompt delivered (see `runReviewerRound`), and a paged or inlined one never does. A paged entry covers its hunk whole, as it always did. A failure that is not a reviewer round's — a session that was never created — carries neither and charges only its message.
  */
 export function settleFailedFanoutSession(
   error: unknown,
   budget: Budget,
-  coverage: Pick<ChangeCoverage, "recordRead">,
+  coverage: Pick<ChangeCoverage, "recordHunk" | "recordRead">,
   ...fallback: Array<string | undefined>
 ): void {
   const failed = error instanceof ReviewerRoundError ? error : undefined;
+  for (const hunk of failed?.coverageEvidence?.hunks ?? []) {
+    if (hunk.lines === undefined) coverage.recordHunk(hunk.path, hunk.hunkIndex);
+  }
   for (const read of failed?.coverageEvidence?.reads ?? []) coverage.recordRead(read.path, read.range);
   budget.chargeSession(failed?.usage, "reviewer", ...fallback);
 }

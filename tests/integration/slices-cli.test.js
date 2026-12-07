@@ -78,7 +78,7 @@ test("--slices is a find-only flag: audit, find --preview and summarize reject i
   }
 });
 
-test("the text report names every slice whose review did not complete, under the incomplete line; a run without one prints nothing about slices", () => {
+test("the text report names every slice whose review did not complete, under the incomplete line, saying what became of its diff; a run without one prints nothing about slices", () => {
   const base = { degraded: false, rounds: [{ round: 1, fresh: 0, confirmed: 0, rejected: 0, uncertain: 0 }, { round: 2, fresh: 0, confirmed: 0, rejected: 0, uncertain: 0 }], findings: [], stoppedBecause: "reviewer signaled completion" };
   const plain = renderFindResultText(base);
   assert.equal(plain.includes("slice"), false);
@@ -86,16 +86,18 @@ test("the text report names every slice whose review did not complete, under the
     ...base,
     incomplete: true,
     sliceFailures: [
-      { slice: 2, files: ["src/f02.ts", "src/f03.ts"], error: "reviewer did not call finish_round; round incomplete" },
-      { slice: 5, files: ["src/f08.ts"], error: "not started: token budget exhausted (max tokens)" },
+      // A coverage pass delivered the first slice's diff; a budget ended the run before one could run for the second.
+      { slice: 2, files: ["src/f02.ts", "src/f03.ts"], error: "reviewer did not call finish_round; round incomplete", unreadHunks: 0 },
+      { slice: 5, files: ["src/f08.ts"], error: "not started: token budget exhausted (max tokens)", unreadHunks: 3 },
     ],
   });
   const lines = report.split("\n");
   const incompleteAt = lines.indexOf("review incomplete: remaining work or verification errors; this is not a clean review");
   assert.ok(incompleteAt !== -1);
+  // The line is true in both cases (dogfood F-241): it never promises a pass for a diff that reached nobody.
   assert.deepEqual(lines.slice(incompleteAt + 1, incompleteAt + 3), [
-    "slice 2 not reviewed (src/f02.ts, src/f03.ts): reviewer did not call finish_round; round incomplete — its diff reached coverage passes only",
-    "slice 5 not reviewed (src/f08.ts): not started: token budget exhausted (max tokens) — its diff reached coverage passes only",
+    "slice 2 not reviewed (src/f02.ts, src/f03.ts): reviewer did not call finish_round; round incomplete — its diff reached coverage passes or other sessions' reads only; no session reviewed it as its own",
+    "slice 5 not reviewed (src/f08.ts): not started: token budget exhausted (max tokens) — 3 hunk(s) of its diff reached no session",
   ]);
   assert.equal(lines.filter((line) => line.startsWith("slice ")).length, 2, "one line a failed slice");
 });

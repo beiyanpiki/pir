@@ -108,8 +108,10 @@ export function renderFindResultText(input: {
   /** Q4: effective --min-confidence threshold with `lowConfidenceFindings`. */
   minConfidence?: number;
   lowConfidenceFindings?: FindingView[];
-  /** ADR 0027: the slices of the fan-out whose review did not complete — named one line each, since their diff was covered by coverage passes but no session investigated it. */
-  sliceFailures?: ReadonlyArray<{ slice: number; files: readonly string[]; error: string }>;
+  /**
+   * ADR 0027: the slices of the fan-out whose review did not complete — named one line each. No session reviewed the slice as its own; `unreadHunks` says what became of its diff, since a coverage pass delivers it only when the run's ceilings let one run (dogfood F-241).
+   */
+  sliceFailures?: ReadonlyArray<{ slice: number; files: readonly string[]; error: string; unreadHunks: number }>;
 }): string {
   const lines: string[] = [];
   if (input.degraded) {
@@ -127,7 +129,11 @@ export function renderFindResultText(input: {
   if (input.runVerdict) lines.push(`run verdict: ${input.runVerdict}`);
   if (input.incomplete) lines.push("review incomplete: remaining work or verification errors; this is not a clean review");
   for (const failure of input.sliceFailures ?? []) {
-    lines.push(`slice ${failure.slice} not reviewed (${failure.files.join(", ")}): ${failure.error} — its diff reached coverage passes only`);
+    // True in both of a failed slice's outcomes: a pass (or another session's read) delivered its diff, or a budget or the cap ended the run first and part of it reached nobody.
+    const tail = failure.unreadHunks > 0
+      ? `${failure.unreadHunks} hunk(s) of its diff reached no session`
+      : "its diff reached coverage passes or other sessions' reads only; no session reviewed it as its own";
+    lines.push(`slice ${failure.slice} not reviewed (${failure.files.join(", ")}): ${failure.error} — ${tail}`);
   }
   if (input.pendingCandidates) {
     lines.push(`pending: ${input.pendingCandidates} candidates were not verified; inspect with findings list --status candidate`);

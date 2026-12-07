@@ -40,11 +40,14 @@ export const SLICE_FANOUT_MIN_FILES_CHARS = 12_000;
  * (ADR 0025), the largest inline diff a reviewer prompt had carried before
  * slices: a slice session reads its diff once, in its prompt, and spends the
  * rest of its budget on head code. The first parameter set (24,000
- * characters, 12 files) cut a 66-file, 343,000-character change into 13
+ * characters, 12 files) cut a 66-file, 330,000-character change into 13
  * sessions that ran four waves deep and together cost 1.8× one general
  * session's tokens; a third more per slice is fewer sessions over the same
- * diff. `SLICE_MAX_FILES` keeps a session's file list short enough that the
- * read check's demand — every owned hunk's region at head — stays one sitting.
+ * diff. (The size is this module's own measure, a hunk's header and raw
+ * lines; `git diff` for the same change prints 343,000 characters with its
+ * file headers.) `SLICE_MAX_FILES` keeps a session's file list short enough
+ * that the read check's demand — every delivered hunk's region at head —
+ * stays one sitting.
  */
 export const SLICE_TARGET_CHARS = 32_000;
 export const SLICE_MAX_FILES = 16;
@@ -117,7 +120,9 @@ export interface SlicePlanInput {
   structure?: StructureContext | null;
 }
 
-/** A slice of the fan-out whose review did not complete: both of its sessions failed, or its retry was not started under an exhausted budget. Coverage passes still deliver its diff, but no session investigated it. */
+/**
+ * A slice of the fan-out whose review did not complete: both of its sessions failed, its turn threw before one was recorded, or its retry was not started under an exhausted budget. No session investigated it as its own; what became of its diff is `unreadHunks` to say.
+ */
 export interface SliceFailure {
   /** 1-based position of the slice in the plan. */
   slice: number;
@@ -125,6 +130,15 @@ export interface SliceFailure {
   files: string[];
   /** The failure's message on one line, bounded. */
   error: string;
+  /**
+   * Hunks of these files that no session had received when the run ended
+   * (dogfood F-241). Zero once coverage passes — or other sessions' reads —
+   * delivered them all. Positive when a budget or the findings cap ended the
+   * run before a pass could: then that part of the diff was reviewed by
+   * nobody, and the text report says so rather than promising a pass that
+   * never ran.
+   */
+  unreadHunks: number;
 }
 
 /** The files a slice plan is built from: every file the coverage ledger accounts for — not excluded, with hunks — each with the size of its diff as the ledger inlines it. */

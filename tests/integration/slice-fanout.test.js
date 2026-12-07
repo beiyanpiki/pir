@@ -694,7 +694,8 @@ test("slice fan-out: a slice that fails twice is recorded, not thrown — the ru
     assert.deepEqual(blockFiles(deliveredBlock(factory.reviewerPrompts.at(-1))), [F(2), F(3)]);
     // The outcome names the slice, its files and why; the stop reason is still the reviewer's.
     assert.equal(outcome.incomplete, true);
-    assert.deepEqual(outcome.sliceFailures, [{ slice: 2, files: [F(2), F(3)], error: "reviewer did not call finish_round; round incomplete" }]);
+    // The count is the ledger's at the end of the run (dogfood F-241): the pass delivered both hunks, so none is left that no session received.
+    assert.deepEqual(outcome.sliceFailures, [{ slice: 2, files: [F(2), F(3)], error: "reviewer did not call finish_round; round incomplete", unreadHunks: 0 }]);
     assert.deepEqual(outcome.rounds.map((round) => round.slices), [{ total: 3, failed: [2] }, undefined]);
     assert.equal(outcome.stoppedBecause, "reviewer signaled completion");
     assert.equal(outcome.findings.length, 1, "a candidate a failed session recorded before failing is still verified");
@@ -719,9 +720,11 @@ test("slice fan-out: when every slice fails twice the round fails the run naming
   process.env.PIR_TRANSCRIPTS = "1";
   const repo = setupSliceRepo(Array(6).fill(null));
   const factory = new FakeSessionFactory({
-    // Slice 1's sessions read their files at head before failing; the other slices' read nothing. No session calls finish_round.
+    // Slice 1's sessions read their files at head before failing; slice 2's page the hunk of their first file with get_change; slice 3's read nothing. No session calls finish_round.
     reviewer: async (tool, prompt) => {
-      if (sliceOf(prompt).index === 1) await readOwned(tool, prompt);
+      const index = sliceOf(prompt).index;
+      if (index === 1) await readOwned(tool, prompt);
+      if (index === 2) await tool("get_change").execute({ path: F(2), hunkIndex: 0 });
     },
     usage: 100,
   });
@@ -736,12 +739,17 @@ test("slice fan-out: when every slice fails twice the round fails the run naming
     assert.equal(factory.reviewerPrompts.length, 6, "every slice ran twice");
     const manifest = manifestOf(repo);
     assert.equal(manifest.status, "failed");
-    // A failed slice's delivered diff is not replayed: only slice 1's deliberate head reads covered anything.
-    assert.deepEqual([manifest.changeCoverage.hunksTotal, manifest.changeCoverage.hunksCovered], [6, 2]);
+    // A failed slice's delivered diff is not replayed, and what its sessions did themselves is: slice 1's deliberate head reads cover its two hunks, slice 2's own get_change page covers the one hunk it paged, and the hunk its prompt delivered without a page stays unread (dogfood F-242).
+    assert.deepEqual([manifest.changeCoverage.hunksTotal, manifest.changeCoverage.hunksCovered], [6, 3]);
     // Six sessions of 100 measured tokens, each charged exactly once — and nothing estimated on top of what was measured.
     assert.equal(manifest.usage.totalTokens, 600);
     assert.equal(manifest.estimatedTokens, 600);
-    assert.deepEqual(manifest.sliceFailures, [1, 2, 3].map((slice) => ({ slice, files: [F(2 * slice - 2), F(2 * slice - 1)], error: incomplete })));
+    // No pass follows a failed run, so each slice's count is what its sessions left: nothing unread for the slice that read its files, the one hunk delivered but never paged for slice 2, both for slice 3 (dogfood F-241).
+    assert.deepEqual(manifest.sliceFailures, [
+      { slice: 1, files: [F(0), F(1)], error: incomplete, unreadHunks: 0 },
+      { slice: 2, files: [F(2), F(3)], error: incomplete, unreadHunks: 1 },
+      { slice: 3, files: [F(4), F(5)], error: incomplete, unreadHunks: 2 },
+    ]);
     assert.deepEqual(manifest.sessions.filter((session) => session.sessionKind === "reviewer").map((session) => session.file), [1, 2, 3].flatMap((slice) => [`reviewer-r1-slice-${slice}.json`, `reviewer-r1-slice-${slice}-retry.json`]), "both attempts of every slice are on the record, in slice order");
   } finally {
     review.cleanup();
@@ -787,6 +795,8 @@ test("slice fan-out: an exhausted budget starts no further slice; such a slice c
   assert.deepEqual(outcome.rounds[0].slices, { total: 10, failed: [5, 6, 7, 8, 9, 10] }, "the slices that could not start are the ones after the first wave, whatever the timing");
   assert.deepEqual(outcome.sliceFailures.map((failure) => [failure.slice, failure.files.length]), [[5, 2], [6, 2], [7, 2], [8, 2], [9, 2], [10, 1]]);
   assert.match(outcome.sliceFailures[0].error, /^not started: token budget exhausted \(/);
+  // Every hunk of a slice that never started reached no session — one a file — and the record says so instead of promising a pass (dogfood F-241).
+  assert.deepEqual(outcome.sliceFailures.map((failure) => failure.unreadHunks), [2, 2, 2, 2, 2, 1]);
   // The ceiling is final: the slices that ran completed, the rest's diff is left unread, and the budget refuses the pass that would deliver it.
   assert.deepEqual(outcome.rounds[0].coverage, coverage(19, 8));
   assert.deepEqual(passEvents(events), []);
@@ -869,22 +879,64 @@ test("slice fan-out: a small change keeps the angle fan-out exactly as it was", 
 test("slice fan-out: audit mode is untouched by the switch", async () => {
   // A neutral prefix: the temp dir's name reaches the audit's transcript line, and must not be mistaken for a slice's.
   const repo = setupSliceRepo(Array(9).fill(null), "pir-audit-switch-");
-  const runAudit = async (name, options) => {
-    const ctx = await createAppContext(repo.dir, { noSyncIndex: true, dbPath: path.join(repo.dir, `m-${name}.sqlite`) });
-    try {
-      const events = [];
-      const outcome = await auditIssues({ repoRoot: repo.dir, memory: ctx.memory, codeMap: ctx.codeMap, factory: new FakeSessionFactory(), options, onProgress: (event) => events.push(event) });
-      return { outcome, messages: messages(events) };
-    } finally {
-      ctx.memory.close();
-    }
-  };
-  // The switch is a find option. Handed to an audit it changes nothing: the same units, the same sessions, no slice anywhere.
-  const plain = await runAudit("plain", {});
-  const withSwitch = await runAudit("switch", { slices: "auto" });
-  assert.deepEqual(withSwitch.messages.filter((message) => !/^transcripts:/.test(message)), plain.messages.filter((message) => !/^transcripts:/.test(message)));
-  assert.deepEqual(withSwitch.outcome.coverage, plain.outcome.coverage);
-  assert.equal(withSwitch.outcome.rounds.length, plain.outcome.rounds.length);
-  assert.equal(withSwitch.messages.some((message) => message.includes("slice")), false);
-  assert.equal("sliceFailures" in withSwitch.outcome, false);
+  try {
+    const runAudit = async (name, options) => {
+      const ctx = await createAppContext(repo.dir, { noSyncIndex: true, dbPath: path.join(repo.dir, `m-${name}.sqlite`) });
+      try {
+        const events = [];
+        const outcome = await auditIssues({ repoRoot: repo.dir, memory: ctx.memory, codeMap: ctx.codeMap, factory: new FakeSessionFactory(), options, onProgress: (event) => events.push(event) });
+        return { outcome, messages: messages(events) };
+      } finally {
+        ctx.memory.close();
+      }
+    };
+    // The switch is a find option. Handed to an audit it changes nothing: the same units, the same sessions, no slice anywhere.
+    const plain = await runAudit("plain", {});
+    const withSwitch = await runAudit("switch", { slices: "auto" });
+    assert.deepEqual(withSwitch.messages.filter((message) => !/^transcripts:/.test(message)), plain.messages.filter((message) => !/^transcripts:/.test(message)));
+    assert.deepEqual(withSwitch.outcome.coverage, plain.outcome.coverage);
+    assert.equal(withSwitch.outcome.rounds.length, plain.outcome.rounds.length);
+    assert.equal(withSwitch.messages.some((message) => message.includes("slice")), false);
+    assert.equal("sliceFailures" in withSwitch.outcome, false);
+  } finally {
+    // The fixture outlives both audits' contexts, so it is this test's to remove (dogfood F-244).
+    repo.cleanup();
+  }
+});
+
+test("slice fan-out: a slice whose spec throws before it records a session is a failed slice like any other — not a crash that drops the round's findings (dogfood F-243)", async () => {
+  const repo = setupSliceRepo(Array(6).fill(null));
+  const factory = new FakeSessionFactory({
+    // Every slice session that runs records a candidate of its own, so there are findings to lose; the coverage pass that follows is any other session's.
+    reviewer: async (tool, prompt) => {
+      const slice = sliceOf(prompt);
+      if (!slice) return cooperative(tool, prompt);
+      await readOwned(tool, prompt);
+      await tool("record_candidate").execute(candidate(`slice-${slice.index}`, slice.files[0]));
+      await tool("finish_round").execute(FINISH);
+    },
+    verifier: confirmAll,
+  });
+  const events = [];
+  const ctx = await createAppContext(repo.dir, { noSyncIndex: true, dbPath: path.join(repo.dir, "m.sqlite") });
+  try {
+    const outcome = await findIssues({
+      repoRoot: repo.dir, memory: ctx.memory, codeMap: ctx.codeMap, factory, options: { maxRounds: 1 },
+      // The caller's progress sink throws on slice 2's opening line — after the pool dispatched the slice and before it recorded an attempt.
+      onProgress: (event) => {
+        if (/^slice 2\/\d+:/.test(event.message)) throw new Error("progress sink broke");
+        events.push(event);
+      },
+    });
+    assert.equal(factory.reviewerPrompts.filter((prompt) => sliceOf(prompt) !== null).length, 2, "slices 1 and 3 ran once; slice 2 never started, and a spec that threw is not retried");
+    assert.equal(passEvents(events).length, 1, "the slice's diff, which no session received, is what the coverage pass delivers");
+    assert.deepEqual(outcome.rounds[0].slices, { total: 3, failed: [2] });
+    assert.deepEqual(outcome.sliceFailures, [{ slice: 2, files: [F(2), F(3)], error: "progress sink broke", unreadHunks: 0 }]);
+    assert.equal(outcome.incomplete, true);
+    assert.equal(outcome.stoppedBecause, "reviewer signaled completion");
+    assert.deepEqual(outcome.findings.map((finding) => finding.title).sort(), ["defect slice-1", "defect slice-3"], "the two slices that ran keep their findings");
+  } finally {
+    ctx.memory.close();
+    repo.cleanup();
+  }
 });
