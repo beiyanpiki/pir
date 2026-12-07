@@ -438,7 +438,7 @@ test("find_* descriptions lead with the use case, keep provenance caveats, and c
   }
 });
 
-test("coverage observers: read_code fires with the clamped window; get_change fires only on raw hunk pages (coverage ledger)", async () => {
+test("coverage observers: read_code fires with the clamped window; get_change fires when raw hunk lines reach the session (coverage ledger)", async () => {
   const repo = createTempGitRepo();
   try {
     repo.write("source.ts", "one\nthree\nfive\nseven\n");
@@ -469,16 +469,16 @@ test("coverage observers: read_code fires with the clamped window; get_change fi
     ]);
 
     const change = createGetChangeTool(ctx);
-    // Overview (even when it inlines bodies) and hunk-index listings are
-    // navigation, not reads — they never fire the hunk observer.
+    // The overview and the hunk-index listing both inline this small file's
+    // single hunk, so each is a read of it — the session got the raw lines.
     await change.execute({});
     await change.execute({ path: "source.ts" });
-    assert.deepEqual(hunks, []);
-    // The path+hunkIndex raw-lines page is a deliberate read.
+    assert.deepEqual(hunks, [{ path: "source.ts", hunkIndex: 0 }, { path: "source.ts", hunkIndex: 0 }]);
+    // The path+hunkIndex raw-lines page is the explicit form of the same read.
     await change.execute({ path: "source.ts", hunkIndex: 0 });
-    assert.deepEqual(hunks, [{ path: "source.ts", hunkIndex: 0 }]);
+    assert.deepEqual(hunks, [{ path: "source.ts", hunkIndex: 0 }, { path: "source.ts", hunkIndex: 0 }, { path: "source.ts", hunkIndex: 0 }]);
     await change.execute({ path: "source.ts", hunkIndex: 9 });
-    assert.deepEqual(hunks, [{ path: "source.ts", hunkIndex: 0 }]);
+    assert.deepEqual(hunks, [{ path: "source.ts", hunkIndex: 0 }, { path: "source.ts", hunkIndex: 0 }, { path: "source.ts", hunkIndex: 0 }]);
   } finally {
     repo.cleanup();
   }
@@ -508,6 +508,289 @@ test("coverage observers: read_code credits only the lines actually returned (do
     await read.execute({ path: "big.ts", startLine: 5, charOffset: 999999 });
     await read.execute({ path: "big.ts", startLine: 5000 });
     assert.equal(reads.filter((r) => r.range !== undefined).length, rangedBefore);
+  } finally {
+    repo.cleanup();
+  }
+});
+
+// One file whose diff has one hunk per spec, kept apart by unchanged lines.
+// `removed`/`added` count changed lines and `width` pads every added one —
+// how a fixture reaches a get_change listing's 4,000-character body cap
+// without exceeding its 80-line inline budget, or the reverse.
+function changedFile(specs, tag, gap = 10) {
+  const before = [];
+  const after = [];
+  let n = 0;
+  const context = () => {
+    for (let k = 0; k < gap; k++) {
+      const line = `context line ${++n}`;
+      before.push(line);
+      after.push(line);
+    }
+  };
+  for (const [hunk, { removed = 0, added = 0, width = 0 }] of specs.entries()) {
+    context();
+    for (let k = 0; k < removed; k++) before.push(`removed ${tag} hunk ${hunk} line ${k}`);
+    for (let k = 0; k < added; k++) after.push(`added ${tag} hunk ${hunk} line ${k}${"w".repeat(width)}`);
+  }
+  context();
+  return { before: before.join("\n") + "\n", after: after.join("\n") + "\n" };
+}
+
+/** Commit the `before` side of every file, then its `after` side; a file without `before` is added. */
+function commitHistory(repo, files) {
+  for (const [file, content] of Object.entries(files)) if (content.before) repo.write(file, content.before);
+  repo.commit("base");
+  for (const [file, content] of Object.entries(files)) repo.write(file, content.after);
+  repo.commit("head");
+}
+
+test("coverage observers: the file overview fires once per hunk of every file whose diff it inlines (coverage ledger)", async () => {
+  const repo = createTempGitRepo();
+  try {
+    const a = changedFile([{ removed: 1, added: 1 }, { removed: 1, added: 2 }], "a");
+    const b = changedFile([{ added: 1 }], "b");
+    commitHistory(repo, { "a.ts": a, "b.ts": { after: b.after } });
+    const hunks = [];
+    const ctx = {
+      ...(await context(repo)),
+      hunkObserver: (path, hunkIndex) => hunks.push({ path, hunkIndex }),
+    };
+    const change = createGetChangeTool(ctx);
+    assert.deepEqual(ctx.changeSet.files.map((f) => f.hunks.length), [2, 1]);
+    const overview = (await change.execute({})).text;
+    // Precondition: the raw lines of both files reached the session inside
+    // this one overview — every hunk of a.ts together, then the new file.
+    assert.match(overview, /^-removed a hunk 0 line 0$/m);
+    assert.match(overview, /^\+added a hunk 1 line 1$/m);
+    assert.match(overview, /^\+added b hunk 0 line 0$/m);
+    assert.deepEqual(hunks, [
+      { path: "a.ts", hunkIndex: 0 },
+      { path: "a.ts", hunkIndex: 1 },
+      { path: "b.ts", hunkIndex: 0 },
+    ]);
+    // A paged overview counts a file on the page that carries its body.
+    hunks.length = 0;
+    const first = await change.execute({ limit: 1 });
+    assert.deepEqual(hunks, [{ path: "a.ts", hunkIndex: 0 }, { path: "a.ts", hunkIndex: 1 }]);
+    const second = await change.execute(continuation(first.text));
+    assert.match(second.text, /^\+added b hunk 0 line 0$/m);
+    assert.deepEqual(hunks, [
+      { path: "a.ts", hunkIndex: 0 },
+      { path: "a.ts", hunkIndex: 1 },
+      { path: "b.ts", hunkIndex: 0 },
+    ]);
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test("coverage observers: a file the overview cannot inline never fires (coverage ledger)", async () => {
+  const repo = createTempGitRepo();
+  try {
+    commitHistory(repo, {
+      "a-many.ts": changedFile(Array.from({ length: 11 }, () => ({ added: 1 })), "many"),
+      "b-small.ts": changedFile([{ removed: 1, added: 1 }, { removed: 1, added: 1 }], "small"),
+      "c-fifty.ts": changedFile([{ added: 39 }], "first"),
+      "d-fifty.ts": changedFile([{ added: 39 }], "second"),
+      "e-wide.ts": changedFile([{ added: 2, width: 2100 }], "wide"),
+    });
+    const hunks = [];
+    const ctx = {
+      ...(await context(repo)),
+      hunkObserver: (path, hunkIndex) => hunks.push({ path, hunkIndex }),
+    };
+    const change = createGetChangeTool(ctx);
+    // hunks per file, then diff lines per file.
+    assert.deepEqual(
+      ctx.changeSet.files.map((f) => [f.hunks.length, f.hunks.reduce((sum, h) => sum + h.lines.length, 0)]),
+      [[11, 77], [2, 16], [1, 45], [1, 45], [1, 8]],
+    );
+    const overview = (await change.execute({})).text;
+    assert.match(overview, /^\+added small hunk 1 line 0$/m);
+    assert.match(overview, /^\+added first hunk 0 line 38$/m);
+    assert.match(overview, /Hunk bodies omitted/);
+    // Each omitted file is barred by a different rule, in path order: the
+    // 10-hunk cap, the 80-line inline budget the whole page shares (45 lines
+    // fit alone, but not after b-small and c-fifty spent 61), and the
+    // 4,000-character body cap.
+    for (const raw of ["+added many hunk 0 line 0", "+added second hunk 0 line 0", "+added wide hunk 0 line 0"]) {
+      assert.ok(!overview.includes(raw), `${raw} must not be inlined`);
+    }
+    assert.deepEqual(hunks, [
+      { path: "b-small.ts", hunkIndex: 0 },
+      { path: "b-small.ts", hunkIndex: 1 },
+      { path: "c-fifty.ts", hunkIndex: 0 },
+    ]);
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test("coverage observers: the hunk-index listing fires exactly for the hunks whose body it inlines (coverage ledger)", async () => {
+  const repo = createTempGitRepo();
+  try {
+    commitHistory(repo, {
+      "wide.ts": changedFile([
+        { removed: 1, added: 1 },
+        { removed: 1, added: 2, width: 2100 },
+        { removed: 1, added: 30 },
+        { removed: 1, added: 90 },
+      ], "wide"),
+    });
+    const hunks = [];
+    const ctx = {
+      ...(await context(repo)),
+      hunkObserver: (path, hunkIndex) => hunks.push({ path, hunkIndex }),
+    };
+    const change = createGetChangeTool(ctx);
+    const added = (hunkIndex) => ctx.changeSet.files[0].hunks[hunkIndex].lines.find((line) => line.startsWith("+"));
+    const listing = (await change.execute({ path: "wide.ts" })).text;
+    // Hunk 1 exceeds the 4,000-character body cap and hunk 3 the inline line
+    // budget: both are listed as bare headers, hunks 0 and 2 with their raw lines.
+    assert.ok(listing.includes(added(0)) && listing.includes(added(2)));
+    assert.ok(!listing.includes(added(1)) && !listing.includes(added(3)));
+    assert.match(listing, /Hunk bodies omitted/);
+    assert.deepEqual(hunks, [{ path: "wide.ts", hunkIndex: 0 }, { path: "wide.ts", hunkIndex: 2 }]);
+    // Alone on its own page a hunk gets the full inline budget: hunk 1 stays
+    // body-less (characters), hunk 2 is still inlined, hunk 3 stays body-less
+    // (lines). Only the inlined one fires.
+    for (const [hunkIndex, fires] of [[1, false], [2, true], [3, false]]) {
+      hunks.length = 0;
+      const page = await change.execute({ path: "wide.ts", offset: hunkIndex, limit: 1 });
+      assert.equal(page.text.includes(added(hunkIndex)), fires, `hunk ${hunkIndex} inlined`);
+      assert.deepEqual(hunks, fires ? [{ path: "wide.ts", hunkIndex }] : []);
+    }
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test("coverage observers: explicit path+hunkIndex paging still fires on every page that returns raw lines (coverage ledger)", async () => {
+  const repo = createTempGitRepo();
+  try {
+    commitHistory(repo, { "long.ts": changedFile([{ added: 300 }], "long") });
+    const hunks = [];
+    const ctx = {
+      ...(await context(repo)),
+      hunkObserver: (path, hunkIndex) => hunks.push({ path, hunkIndex }),
+    };
+    const change = createGetChangeTool(ctx);
+    const total = ctx.changeSet.files[0].hunks[0].lines.length;
+    const firedAfterPage = [];
+    let params = { path: "long.ts", hunkIndex: 0, limit: 100 };
+    let pages = 0;
+    do {
+      const result = await change.execute(params);
+      firedAfterPage.push(hunks.length);
+      pages += 1;
+      params = continuation(result.text);
+      assert.ok(pages < 10);
+    } while (params);
+    assert.deepEqual(firedAfterPage, Array.from({ length: Math.ceil(total / 100) }, (_, index) => index + 1));
+    // A page past the end of the hunk throws and fires nothing.
+    assert.match((await change.execute({ path: "long.ts", hunkIndex: 0, offset: total + 1 })).text, /ERROR/);
+    assert.equal(hunks.length, pages);
+    assert.ok(hunks.every((h) => h.path === "long.ts" && h.hunkIndex === 0));
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test("coverage observers: a change-filter-excluded file never fires from any get_change channel (coverage ledger)", async () => {
+  const repo = createTempGitRepo("pir-coverage-secret-");
+  try {
+    repo.write("src/app.ts", "const token = readEnv();\n");
+    repo.write(".env", "API_TOKEN=COVERAGE-SECRET-VALUE\n");
+    repo.commit("base");
+    repo.write("src/app.ts", "const token = readEnv()!;\n");
+    repo.write(".env", "API_TOKEN=COVERAGE-SECRET-VALUE-2\n");
+    repo.commit("head");
+    const base = await context(repo);
+    // The real flow filters the change set in findIssues before the tools see
+    // it; mirror that so the listings face the hunks they would in a run.
+    const filtered = applyChangeFilter(base.changeSet);
+    const secret = filtered.files.find((f) => f.path === ".env");
+    assert.equal(secret.excluded, true);
+    assert.deepEqual(secret.hunks, []);
+    const hunks = [];
+    const ctx = {
+      ...base,
+      changeSet: filtered,
+      hunkObserver: (path, hunkIndex) => hunks.push({ path, hunkIndex }),
+    };
+    const change = createGetChangeTool(ctx);
+    // The overview lists the secret as metadata only; the small source file
+    // beside it is inlined, and it alone is a read.
+    const overview = (await change.execute({})).text;
+    assert.match(overview, /"\.env" \[modified\].*excluded from diff review: secret path/);
+    assert.doesNotMatch(overview, /COVERAGE-SECRET-VALUE/);
+    assert.match(overview, /^\+const token = readEnv\(\)!;$/m);
+    assert.deepEqual(hunks, [{ path: "src/app.ts", hunkIndex: 0 }]);
+    // Its hunk-index listing has no hunk to inline and explicit paging is
+    // refused at the tool boundary: neither fires.
+    assert.match((await change.execute({ path: ".env" })).text, /entries: 0; returned: 0/);
+    assert.match((await change.execute({ path: ".env", hunkIndex: 0 })).text, /was excluded from diff review/);
+    assert.deepEqual(hunks, [{ path: "src/app.ts", hunkIndex: 0 }]);
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test("coverage observers: a listing body the page budget hands to the next page never fires (coverage ledger)", async () => {
+  const repo = createTempGitRepo();
+  try {
+    // Three 20-line hunks of ~3,900 characters — the most the 80-line inline
+    // budget and the 4,000-character body cap admit together — leave the
+    // fourth hunk free to land the listing exactly one character under the
+    // page budget: its body then passes the inline test while the entry
+    // fails the push test, so the session gets three entries, not four.
+    commitHistory(repo, {
+      "wide.ts": changedFile([{ added: 14, width: 250 }, { added: 14, width: 250 }, { added: 14, width: 250 }, { added: 14 }], "wide"),
+    });
+    const hunks = [];
+    const ctx = {
+      ...(await context(repo)),
+      hunkObserver: (path, hunkIndex) => hunks.push({ path, hunkIndex }),
+    };
+    const change = createGetChangeTool(ctx);
+    const hunk = ctx.changeSet.files[0].hunks[3];
+    assert.deepEqual(ctx.changeSet.files[0].hunks.map((h) => h.lines.length), [20, 20, 20, 20]);
+    // The listing's fixed text is measured, not re-derived: `used` is the
+    // listing's own character counter after three pushes — the three-entry
+    // page up to the newline before its footer — and `label` the fourth
+    // entry's two header lines, read off a page that lists that hunk alone.
+    const used = (await change.execute({ path: "wide.ts", limit: 3 })).text.indexOf("\nentries:");
+    assert.deepEqual(hunks, [0, 1, 2].map((hunkIndex) => ({ path: "wide.ts", hunkIndex })));
+    const alone = (await change.execute({ path: "wide.ts", offset: 3 })).text;
+    const entryStart = alone.indexOf("\nhunkIndex: 3; ") + 1;
+    const hintStart = alone.indexOf("\nget_change: ", entryStart) + 1;
+    const label = alone.indexOf("\n", hintStart) - entryStart;
+    hunks.length = 0;
+    // Inline test: used + label + body < 16,000. Push test: used + label +
+    // 1 + body + 1 <= 16,000. Exactly one body length passes the first and
+    // fails the second. The commit fixed every other number the page prints,
+    // so the body is fitted to them in place instead of rebuilding the repo.
+    const body = 16_000 - 1 - used - label;
+    assert.ok(body <= 4000 && hunk.lines.length <= 80 - 3 * 20, "the fourth hunk must be inlinable by its own numbers");
+    const contextChars = hunk.lines.filter((line) => !line.startsWith("+")).join("\n").length + 1;
+    const padding = body - contextChars - 13 - 14;
+    const each = Math.floor(padding / 14);
+    hunk.lines = [
+      ...hunk.lines.filter((line) => !line.startsWith("+")),
+      ...Array.from({ length: 13 }, () => `+${"x".repeat(each)}`),
+      `+${"x".repeat(padding - 13 * each)}`,
+    ];
+    assert.equal(hunk.lines.join("\n").length, body);
+    const page = await change.execute({ path: "wide.ts" });
+    assert.match(page.text, /returned: 3; offset: 0; truncated: true/);
+    assert.deepEqual(continuation(page.text), { path: "wide.ts", offset: 3, limit: 20 });
+    assert.ok(!page.text.includes("+xxxxxxxxxx"), "the dropped body must not reach the session");
+    assert.deepEqual(hunks, [0, 1, 2].map((hunkIndex) => ({ path: "wide.ts", hunkIndex })));
+    // The same body is a read on the page that actually returns it.
+    const next = await change.execute(continuation(page.text));
+    assert.ok(next.text.includes(`+${"x".repeat(each)}`));
+    assert.deepEqual(hunks, [0, 1, 2, 3].map((hunkIndex) => ({ path: "wide.ts", hunkIndex })));
   } finally {
     repo.cleanup();
   }

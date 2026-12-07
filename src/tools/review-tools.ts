@@ -290,7 +290,10 @@ export function createGetChangeTool(ctx: ToolContext): ReviewTool {
           if (!hunk) throw new Error("hunkIndex is beyond the available hunks");
           const page = pageLines(hunk.lines, offset, limit, charOffset);
           // Raw hunk lines were returned to the session — a deliberate read
-          // (coverage ledger). Overview and hunk-index listings never fire the observer.
+          // (coverage ledger). One rule for every get_change channel: a read is
+          // raw hunk lines reaching the session, here by explicit
+          // path+hunkIndex paging and in the listings below by a body inlined
+          // whole. A page that returned no lines is not a read.
           if (page.lines.length > 0) ctx.hunkObserver?.(file.path, hunkIndex);
           const more = page.nextOffset < hunk.lines.length;
           const continuation = more ? { path: file.path, hunkIndex, offset: page.nextOffset, limit, ...(page.charOffset ? { charOffset: page.charOffset } : {}) } : null;
@@ -312,6 +315,11 @@ export function createGetChangeTool(ctx: ToolContext): ReviewTool {
         let inlineLines = 80;
         for (; nextOffset < Math.min(items.length, offset + limit); nextOffset++) {
           let entry: string;
+          // Coverage ledger: the hunks whose raw lines this entry inlines. Only
+          // collected here — an inlined body is a read once its entry is
+          // pushed below, and the page-budget break can discard a body that
+          // was already joined into the entry.
+          let inlined: Array<{ path: string; index: number }> = [];
           if (filter === undefined) {
             const current = files[nextOffset]!;
             entry = `${fileLabel(current)}\nget_change: ${JSON.stringify({ path: current.path })}`;
@@ -321,6 +329,8 @@ export function createGetChangeTool(ctx: ToolContext): ReviewTool {
               if (bodies.length <= 4000 && used + entry.length + bodies.length < MAX_BODY_CHARS) {
                 entry += bodies ? `\n${bodies}` : "";
                 inlineLines -= lineCount;
+                // The complete diff is inlined, so every hunk with raw lines was read; a hunk without lines contributed only its header.
+                inlined = current.hunks.flatMap((h, index) => h.lines.length > 0 ? [{ path: current.path, index }] : []);
               } else omittedHunks ||= current.hunks.length > 0;
             } else omittedHunks ||= current.hunks.length > 0;
           } else {
@@ -331,12 +341,23 @@ export function createGetChangeTool(ctx: ToolContext): ReviewTool {
               if (body.length <= 4000 && used + entry.length + body.length < MAX_BODY_CHARS) {
                 entry += body ? `\n${body}` : "";
                 inlineLines -= hunk.lines.length;
+                inlined = body ? [{ path: file.path, index: nextOffset }] : [];
               } else omittedHunks = true;
             } else omittedHunks = true;
           }
           if (used + entry.length + 1 > MAX_BODY_CHARS && nextOffset > offset) break;
           parts.push(entry);
           used += entry.length + 1;
+          // Raw hunk lines reached the session inside this entry — the same
+          // read as a path+hunkIndex page above (coverage ledger), so the
+          // overview and the hunk-index listing count exactly the hunks whose
+          // body they inlined. Fired after the push: a body-less entry (file
+          // label, bare hunk header, omitted notice) never counts, and neither
+          // does the body the page-budget break just handed to the next page.
+          // bounded() cannot truncate a counted body away: a body-bearing
+          // entry is admitted only below MAX_BODY_CHARS, far under
+          // MAX_OUTPUT_CHARS, so the assembled page always carries it whole.
+          for (const { path, index } of inlined) ctx.hunkObserver?.(path, index);
         }
         const more = nextOffset < items.length;
         const continuation = more ? { ...(filter === undefined ? {} : { path: file.path }), offset: nextOffset, limit } : null;

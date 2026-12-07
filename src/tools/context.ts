@@ -27,8 +27,11 @@ export interface ToolContext {
   readObserver?: (path: string, revision: ReviewRevision, range?: { startLine: number; endLine: number | null }) => void;
   /**
    * Optional per-session observer for raw diff hunks (change-mode coverage
-   * ledger): fired by get_change only when raw hunk lines are returned —
-   * overview and hunk-index listings do not count as reads.
+   * ledger): fired by get_change when raw hunk lines are returned to the
+   * session — by explicit `path`+`hunkIndex` paging, or by a listing (file
+   * overview, hunk-index listing) that inlines the hunk's complete body.
+   * Body-less listing entries (file labels, bare hunk headers, omitted
+   * notices) and mechanically collected candidate evidence never count.
    */
   hunkObserver?: (path: string, hunkIndex: number) => void;
   /**
