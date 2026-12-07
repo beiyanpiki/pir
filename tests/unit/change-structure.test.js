@@ -475,6 +475,7 @@ test("time budget: no relation call starts once the budget has passed, and a han
   const started = Date.now();
   const stalled = await buildChangeStructure(set, hanging, { timeBudgetMs: 20, concurrency: 4, maxSymbolsPerFile: 8 });
   assert.ok(Date.now() - started < 5000, "a hanging provider call does not hold the build");
+  // Exactly one wave: a worker whose call outlived the budget stops there. Re-reading the wall clock instead let the timer's clock and Date.now() disagree by under a millisecond under load, and a fifth call was admitted (seen in a loaded full-suite run).
   assert.ok(hanging.calls.callers.length <= 4);
   assert.equal(stalled.truncated, true);
   assert.deepEqual(stalled.context.files[0].sites, []);

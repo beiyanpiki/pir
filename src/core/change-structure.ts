@@ -128,6 +128,9 @@ export function changedSymbolExtents(
   });
 }
 
+/** What `before` resolves to when the call outlived the deadline: the item counts as failed, and its worker stops. */
+const TIMED_OUT: unique symbol = Symbol("timed out");
+
 /**
  * Run `work` over `items` through at most `concurrency` workers, dispatched in request order while `admit()` allows it. Results land in request order whatever the timing, so the map never depends on the pool. An item whose work threw, or did not settle before `deadline`, comes back `undefined`; `dispatched` is how many items started, so the caller can tell a budget cut from a failure.
  */
@@ -142,12 +145,16 @@ async function pooled<T, R>(
   let next = 0;
   const worker = async (): Promise<void> => {
     while (next < items.length) {
-      // Checked at dispatch only: a call already in flight is left to settle,
-      // and `before` below keeps it from holding the map past the deadline.
       if (Date.now() >= deadline || !admit()) return;
       const index = next++;
       try {
-        results[index] = await before(deadline, work(items[index]!));
+        const settled = await before(deadline, () => work(items[index]!));
+        // A call that outlived the deadline ends this worker's run rather than
+        // falling through to the check above: that check reads the wall clock
+        // and the timer keeps its own, and under load the two can disagree by
+        // less than a millisecond — enough to admit one more call at the edge.
+        if (settled === TIMED_OUT) return;
+        results[index] = settled;
       } catch {
         results[index] = undefined;
       }
@@ -157,13 +164,16 @@ async function pooled<T, R>(
   return { results, dispatched: next };
 }
 
-/** `work`, or `undefined` if it has not settled by `deadline`. A late result or rejection is dropped, never unhandled. */
-function before<T>(deadline: number, work: Promise<T>): Promise<T | undefined> {
+/**
+ * `work()`, or `TIMED_OUT` when it has not settled by `deadline`. The budget is read once, right before the call: once it has passed the provider is never invoked. A late result or rejection is dropped, never unhandled.
+ */
+function before<T>(deadline: number, work: () => Promise<T>): Promise<T | typeof TIMED_OUT | undefined> {
   const remaining = deadline - Date.now();
-  if (remaining <= 0) return Promise.resolve(undefined);
+  if (remaining <= 0) return Promise.resolve(TIMED_OUT);
   return new Promise((resolve) => {
-    const timer = setTimeout(() => resolve(undefined), remaining);
-    work.then(
+    const timer = setTimeout(() => resolve(TIMED_OUT), remaining);
+    // Invoked inside the executor, so a synchronous throw rejects like an async one.
+    work().then(
       (value) => { clearTimeout(timer); resolve(value); },
       () => { clearTimeout(timer); resolve(undefined); },
     );
