@@ -18,7 +18,8 @@ import type { DiffHunk } from "../changes/diff.js";
  *    `recordHunk` the moment that session was prompted — they are the same
  *    lines a `get_change` page would have returned. A hunk larger than one
  *    pass is continued across passes at line granularity and counts as
- *    covered only once its last lines land.
+ *    covered only once its last lines land. A slice session of a large
+ *    change (ADR 0027) receives its files' diff the same way.
  *
  * Body-less listings (file labels, bare hunk headers, omitted notices) and
  * mechanically collected candidate evidence are deliberately not reads: an
@@ -218,8 +219,17 @@ export class ChangeCoverage {
    * further line) and the passes end. Planning touches nothing: delivered
    * lines count only once `recordHunk` replays them from the session that
    * received them. Null when nothing is undelivered.
+   *
+   * `paths` narrows the walk to the given files — the delivery of one slice
+   * of a large change (ADR 0027), which is packed by exactly these rules, only
+   * over the files that slice owns. Every other file's hunks are skipped as if
+   * they were not there: they belong to other slices, and are delivered by
+   * their sessions or by later passes. The chunk's ledger counts
+   * (`hunksTotal`, `filesTotal`, `unreadBefore`, `unreadAfter`) describe the
+   * whole ledger as they do without a filter; a slice's own numbers come from
+   * the chunk's `hunks`.
    */
-  nextCoveragePass(options: { maxChars: number; maxHunks: number }): CoveragePassChunk | null {
+  nextCoveragePass(options: { maxChars: number; maxHunks: number; paths?: ReadonlySet<string> }): CoveragePassChunk | null {
     const counts = this.counts();
     const unreadBefore = counts.hunksTotal - counts.hunksCovered;
     if (unreadBefore === 0) return null;
@@ -232,6 +242,7 @@ export class ChangeCoverage {
       unreadAfter: unreadBefore - hunks.filter((hunk) => hunk.remainingLines === 0).length,
     });
     for (const [path, bodies] of this.bodies) {
+      if (options.paths && !options.paths.has(path)) continue;
       for (let hunkIndex = 0; hunkIndex < bodies.length; hunkIndex++) {
         if (this.isCovered(path, hunkIndex)) continue;
         const hunk = bodies[hunkIndex]!;
