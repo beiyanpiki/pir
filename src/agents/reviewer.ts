@@ -43,10 +43,14 @@ export interface ReviewerRoundResult {
   /**
    * Change mode (coverage ledger): per-session coverage evidence — the hunks
    * whose raw diff lines this session received (paged from get_change,
-   * inlined whole by a listing, or delivered by a coverage pass) and ranged
-   * head read_code windows. `lines` is set only by a pass or a slice
-   * session, for a hunk it delivered only in part. findIssues replays both
-   * into the run's shared ChangeCoverage; reads accumulate across rounds.
+   * inlined whole by a listing, or delivered by a coverage pass or a slice
+   * session) and ranged head read_code windows. `lines`, the count of raw
+   * lines delivered, is set on every hunk a pass or a slice session delivered
+   * in its prompt — whole or in part — and on nothing else: an entry without
+   * it is a page or an inlined listing, and covers its hunk whole. The two
+   * kinds are told apart by exactly that mark (`settleFailedFanoutSession`,
+   * dogfood F-242). findIssues replays both into the run's shared
+   * ChangeCoverage; reads accumulate across rounds.
    */
   coverageEvidence?: {
     hunks: Array<{ path: string; hunkIndex: number; lines?: number }>;
