@@ -16,7 +16,7 @@ import {
 import { ApiError, cachedTranscript, describeError, fetchTranscript } from "../lib/api";
 import type { DerivedSession, LiveItem } from "../lib/live-fold";
 import { fmtCost, fmtCount, fmtDuration, fmtTime, relTime } from "../lib/format";
-import { sessionAnchor, type WorkflowSession } from "../lib/live-projection";
+import { sessionAnchor, sliceLabel, type WorkflowSession } from "../lib/live-projection";
 import type { SessionTranscript as SessionTranscriptData } from "../lib/types";
 import { buildItems } from "../lib/transcript-items";
 import { blocksFromLive, blocksFromTranscript, type TimelineBlock } from "../lib/workflow-timeline";
@@ -289,6 +289,7 @@ export function SessionTimeline({
               {live?.unitId && <><span className="wf-dot">·</span><span>unit {live.unitId}</span></>}
               {live?.attempt !== undefined && <><span className="wf-dot">·</span><span>attempt {live.attempt}</span></>}
               {live?.angle && <><span className="wf-dot">·</span><span>angle {live.angle}</span></>}
+              {sliceLabel(live) && <><span className="wf-dot">·</span><span>{sliceLabel(live)}</span></>}
               {startedAt !== undefined && <><span className="wf-dot">·</span><span>{typeof startedAt === "number" ? `started ${relTime(startedAt)}` : fmtTime(Date.parse(String(startedAt)))}</span></>}
             </div>
           </div>
