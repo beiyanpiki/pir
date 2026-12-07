@@ -168,7 +168,7 @@ verifier 会话可以使用与 reviewer 不同的模型：`--verify-model <id>`�
 
 `--model-timeout <秒>`（例如 `pir find --model-timeout 900`）只调整本次任务的 Pi 模型请求超时，reviewer 和 verifier 会话均适用。它也适用于 `audit`、`summarize`、`verify-fix`、`memory bootstrap` 和 `memory refresh`。值为 `0` 到 `2147483` 的整数；省略时保留 Pi 默认值，`0` 使用 Pi 的禁用空闲超时设置。该设置作用于单次请求尝试，是否生效取决于模型适配器，并不会覆盖 HTTP 传输、模型服务或网关自身的限制。它不是整轮任务的时限，也不同于 CLI 等待服务器的 `--remote-timeout`。远程执行需要服务端也支持此参数。
 
-模型请求因提供商的瞬时错误失败时（限流（HTTP 429）、过载、5xx、连接中断），会重试而不是让评审失败：最多重试 5 次，等待 10、20、40、60、60 秒，一个始终无法恢复的请求最多等待 190 秒。每次重试在 stderr 上打印一行进度（`model request in reviewer session failed; retry 1 of 5 in 10s: <原因>`），重试用尽的会话在像以前一样失败前说明放弃的原因；`--quiet` 和 `--json` 会隐藏这些行。配额、套餐或余额限制从不重试，仍然立即失败。没有对应的开关，Pi 设置也不会改变它（ADR 0028）。
+模型请求因提供商的瞬时错误失败时（限流（HTTP 429）、过载、5xx、连接中断），会重试而不是让评审失败：最多重试 5 次，等待 10、20、40、60、60 秒，一个始终无法恢复的请求最多等待 190 秒。在 `find` 或 `audit` 运行中，每次重试在 stderr 上打印一行进度（`model request in reviewer session failed; retry 1 of 5 in 10s: <原因>`），重试用尽的会话在像以前一样失败前说明放弃的原因；`--quiet` 和 `--json` 会隐藏这些行。`summarize`、`verify-fix`、`memory bootstrap` 和 `memory refresh` 的会话遵循同一重试策略，但不打印任何一行，因此在被限流的账户上它们可能静默地等完这些时间。配额、套餐或余额限制从不重试，仍然立即失败。没有对应的开关，Pi 设置也不会改变它（ADR 0028）。
 
 `--angles <列表|all>`(实验性,仅 find,默认关闭)把第 1 轮拆成每个角度一个专门的 reviewer 会话——`correctness`、`concurrency`、`security`、`contracts`、`performance`——替代单一通用会话。最多 4 个并行,并按剩余 token/墙钟预算收缩;后续轮次保持通用会话并使用合并后的 focus。跨角度的近重复候选(同实体、近似 claim——即使 category 标签不同)在合并时折叠,finding id 重新唯一分配,各角度 transcript 记录其 id 映射。v1 各角度共用同一份 memory pack。
 
