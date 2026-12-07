@@ -9,6 +9,7 @@ phase (#74), the change-mode filter (#76), the quality items (#78, #80, #81,
 angle fan-out (#90), and the filter baseline (#103). Each item of the
 decision was binding for that series; items may be individually reverted
 with evidence from the benchmark, in which case this ADR is amended.
+Amended 2026-12-07: decision 2's stage-2 intervention (one forced follow-up round on unread hunks) is superseded by [ADR 0025](0025-coverage-passes.md), which delivers the unread hunks in coverage passes until the diff is covered.
 
 Acceptance (amended twice — the filter-baseline deferral and the angle
 fan-out A/B waiver of 2026-10-14, both maintainer decisions recorded in

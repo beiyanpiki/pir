@@ -105,6 +105,8 @@ correctness gate.
 - Reopen only when **density and budget** both hold; otherwise use the cheaper
   coverage-ledger lever.
 
+Note (2026-12-07): the **Coverage** condition was met in production — typical two-round reviews ended with a third to a half of the hunks unread — and attention is addressed by [ADR 0025](0025-coverage-passes.md), not by slicing. Slicing is reconsidered separately, on the density and budget conditions above.
+
 ### Consequences
 
 - No new code, configuration or reviewer-contract change.

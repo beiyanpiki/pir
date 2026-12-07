@@ -133,6 +133,7 @@ collector evidence. Part I adds `excluded`/`excludedReason` to the same
 file list. Audit already has its per-file ledger (`reviewed`, `partial`,
 `unreviewed`, `blocked`, `failed`). All of it is exposed by the web
 coverage endpoint, `pir runs status` and `docs/for-llm.md`.
+Amended 2026-12-07 (#180; dogfood F-229): a `get_change` listing counts when it inlines a hunk whole — the file overview and the hunk-index listing do — and only body-less listings and collector evidence never count. [ADR 0025](0025-coverage-passes.md) adds a third channel, the coverage pass.
 
 **2. No consumer asks for the new vocabulary.** The web run detail,
 `pir runs status` and `pir audit coverage` read the current fields. The end-to-end benchmark
@@ -157,6 +158,7 @@ coverage would turn a quality signal into a correctness gate, change the
 `incomplete`/exit-code contract automation depends on (ADR 0001,
 `docs/review-loop.md`), and mark ordinary large reviews incomplete whenever
 a hunk is unreachable. No consumer has asked for it.
+Dated note (2026-12-07): the "one forced follow-up round" named above is superseded by [ADR 0025](0025-coverage-passes.md) — coverage passes deliver the unread hunks inline and repeat until the diff is covered. This decision stands: coverage still never gates `incomplete`.
 
 ### Decision
 
@@ -186,7 +188,7 @@ coverage.
 - No code change; the current fields stay the contract, and the derivation
   rule is recorded so the omission is a decision, not an oversight.
 - The coverage ledger remains the denominator for the forced round;
-  `incomplete` keeps its meaning and exit-code behavior.
+  `incomplete` keeps its meaning and exit-code behavior. (2026-12-07: the ledger is now the coverage passes' planner input, [ADR 0025](0025-coverage-passes.md); `incomplete` is unchanged.)
 - The remaining gap is documentation/discoverability: automation joins two
   documented fields, and the join is now written down.
 
