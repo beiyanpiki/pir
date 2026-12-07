@@ -406,11 +406,27 @@ export function createListSnapshotFilesTool(ctx: ToolContext, snapshot: RepoSnap
 // code map tools: find_symbol / find_callers / find_callees / find_references / code_map
 // ---------------------------------------------------------------------------
 
+// `file` narrows a common name (constructor, run, …) to its definition in one
+// file before the index resolves it: left alone, such a name matches several
+// definitions and the structural tools answer nothing rather than a union.
+const fileParameter = Type.Optional(Type.String({
+  maxLength: 1024,
+  description: "Optional repository-relative file that narrows a common name to the definition in that file",
+}));
+
+/** Validated `file` argument of the find_* tools, as a clean repository-relative path. */
+function symbolFile(ctx: ToolContext, value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string" || value.length > 1024) throw new Error("file must be a repository-relative path of at most 1024 characters");
+  if (!safeResolve(ctx.repoRoot, value)) throw new Error("invalid repository-relative file");
+  return value.split("/").filter((part) => part && part !== ".").join("/");
+}
+
 function renderSymbols(symbols: CodeSymbol[], cap = 20): string {
   if (symbols.length === 0) return "No results.";
   return symbols
     .slice(0, cap)
-    .map((s) => `${s.qualifiedName} [${s.kind}] ${s.filePath}:${s.startLine}${s.signature ? ` — ${s.signature.slice(0, 120)}` : ""}`)
+    .map((s) => `${s.qualifiedName} [${s.kind}] ${s.filePath}:${s.startLine}${s.callLine === undefined ? "" : ` · call site line ${s.callLine}`}${s.signature ? ` — ${s.signature.slice(0, 120)}` : ""}`)
     .join("\n") + (symbols.length > cap ? `\n(... ${symbols.length - cap} more)` : "");
 }
 
@@ -421,16 +437,18 @@ function navigationResult(ctx: ToolContext, symbols: CodeSymbol[]): { text: stri
 export function createFindSymbolTool(ctx: ToolContext): ReviewTool {
   return {
     name: "find_symbol",
-    description: "Locate a symbol's qualified name, kind and definition site across the repository — the entry point for structural queries. Results come from an unpinned structural index: navigation only; verify paths/lines with read_code at the selected review revision.",
+    description: "Locate a symbol's qualified name, kind and definition site across the repository — the entry point for structural queries. Optional `file` narrows a common name to the definitions in that file. Results come from an unpinned structural index: navigation only; verify paths/lines with read_code at the selected review revision.",
     promptSnippet: "find_symbol: locate a symbol's qualified name via the structural index; entry point for find_callers/find_callees/find_references",
     parameters: Type.Object({
       query: Type.String({ description: "Symbol name or fragment" }),
       kind: Type.Optional(Type.String({ description: "Filter by kind, e.g. function/class/method" })),
+      file: fileParameter,
     }),
     async execute(params) {
       try {
         const symbols = await ctx.codeMap.searchSymbols(String(params.query), {
           kind: params.kind ? String(params.kind) : undefined,
+          file: symbolFile(ctx, params.file),
         });
         return navigationResult(ctx, symbols);
       } catch (err) {
@@ -443,12 +461,12 @@ export function createFindSymbolTool(ctx: ToolContext): ReviewTool {
 export function createFindCallersTool(ctx: ToolContext): ReviewTool {
   return {
     name: "find_callers",
-    description: "Enumerate a symbol's approximate call sites — the fastest way to answer who-calls-this, typically cheaper and more complete than repeated search_text. Requires a qualified symbol name from find_symbol. Results come from an unpinned structural index: navigation only; verify each candidate with pinned read_code.",
+    description: "Enumerate a symbol's approximate call sites, with the line of each call site — the fastest way to answer who-calls-this, typically cheaper and more complete than repeated search_text. Requires a qualified symbol name from find_symbol. For a common name, optional `file` narrows the query to the definition in that file; a name that still resolves to several definitions returns no results. Results come from an unpinned structural index: navigation only; verify each candidate with pinned read_code.",
     promptSnippet: "find_callers: enumerate approximate call sites of a qualified symbol (unpinned; confirm with read_code)",
-    parameters: Type.Object({ symbol: Type.String({ description: "Qualified symbol name" }) }),
+    parameters: Type.Object({ symbol: Type.String({ description: "Qualified symbol name" }), file: fileParameter }),
     async execute(params) {
       try {
-        return navigationResult(ctx, await ctx.codeMap.callers(String(params.symbol)));
+        return navigationResult(ctx, await ctx.codeMap.callers(String(params.symbol), { file: symbolFile(ctx, params.file) }));
       } catch (err) {
         return { text: toolError("find_callers", err) };
       }
@@ -459,12 +477,12 @@ export function createFindCallersTool(ctx: ToolContext): ReviewTool {
 export function createFindCalleesTool(ctx: ToolContext): ReviewTool {
   return {
     name: "find_callees",
-    description: "Enumerate a symbol's approximate callees — what it calls. Requires a qualified symbol name from find_symbol. Results come from an unpinned structural index: navigation only; verify each candidate with pinned read_code.",
+    description: "Enumerate a symbol's approximate callees — what it calls, and on which line it calls each. Requires a qualified symbol name from find_symbol. For a common name, optional `file` narrows the query to the definition in that file; a name that still resolves to several definitions returns no results. Results come from an unpinned structural index: navigation only; verify each candidate with pinned read_code.",
     promptSnippet: "find_callees: enumerate approximate callees of a qualified symbol (unpinned; confirm with read_code)",
-    parameters: Type.Object({ symbol: Type.String({ description: "Qualified symbol name" }) }),
+    parameters: Type.Object({ symbol: Type.String({ description: "Qualified symbol name" }), file: fileParameter }),
     async execute(params) {
       try {
-        return navigationResult(ctx, await ctx.codeMap.callees(String(params.symbol)));
+        return navigationResult(ctx, await ctx.codeMap.callees(String(params.symbol), { file: symbolFile(ctx, params.file) }));
       } catch (err) {
         return { text: toolError("find_callees", err) };
       }
@@ -475,15 +493,16 @@ export function createFindCalleesTool(ctx: ToolContext): ReviewTool {
 export function createFindReferencesTool(ctx: ToolContext): ReviewTool {
   return {
     name: "find_references",
-    description: "Enumerate a symbol's approximate references — callers and dependents — for blast-radius and impact questions. Requires a qualified symbol name from find_symbol. Results come from an unpinned structural index: navigation only, not snapshot evidence; verify each candidate with pinned read_code.",
+    description: "Enumerate a symbol's approximate references — callers and dependents — for blast-radius and impact questions. Requires a qualified symbol name from find_symbol. For a common name, optional `file` narrows the query to the definition in that file; a name that still resolves to several definitions returns no results. Results come from an unpinned structural index: navigation only, not snapshot evidence; verify each candidate with pinned read_code.",
     promptSnippet: "find_references: enumerate approximate callers and dependents of a qualified symbol (unpinned; confirm with read_code)",
-    parameters: Type.Object({ symbol: Type.String({ description: "Qualified symbol name" }) }),
+    parameters: Type.Object({ symbol: Type.String({ description: "Qualified symbol name" }), file: fileParameter }),
     async execute(params) {
       try {
         const symbol = String(params.symbol);
+        const file = symbolFile(ctx, params.file);
         const [callers, dependents] = await Promise.all([
-          ctx.codeMap.callers(symbol),
-          ctx.codeMap.dependents(symbol, { depth: 1 }),
+          ctx.codeMap.callers(symbol, { file }),
+          ctx.codeMap.dependents(symbol, { depth: 1, file }),
         ]);
         const seen = new Map<string, CodeSymbol>();
         for (const s of [...callers, ...dependents]) seen.set(s.qualifiedName, s);
