@@ -24,7 +24,7 @@ import { expandFrontier } from "./frontier.js";
 import { applyVerdict, computeRunVerdict, createReviewState, reportedCount, type RoundInfo, type RunVerdict } from "./review-state.js";
 import { ChangeCoverage, COVERAGE_PASS_MAX_CHARS, COVERAGE_PASS_MAX_HUNKS, type CoveragePassChunk } from "./change-coverage.js";
 import { buildChangeStructure, type ChangeStructure } from "./change-structure.js";
-import { buildFanoutIdMap, fanoutSessionCandidates, foldFanoutIdMaps, mergeFanoutFailures, reassignFanoutDisplayIds, runFanoutRound, settleFanoutSession, type FanoutFailure, type FanoutIdMapSession, type FanoutSuccess } from "./fanout.js";
+import { buildFanoutIdMap, fanoutSessionCandidates, foldFanoutIdMaps, mergeFanoutFailures, reassignFanoutDisplayIds, runFanoutRound, settleFanoutSession, type FanoutFailure, type FanoutIdMapSession, type FanoutOutcome, type FanoutSuccess } from "./fanout.js";
 import { userBackgroundRecord, type UserBackground } from "./user-background.js";
 import type { VerifiedFinding } from "../findings/types.js";
 import type { FindingRow } from "../memory/finding-store.js";
@@ -504,6 +504,75 @@ function coveragePassContext(chunk: CoveragePassChunk, index: number, fileStatus
   return { index, hunksDelivered: chunk.hunks.length, hunksTotal: chunk.hunksTotal, unreadBefore: chunk.unreadBefore, unreadAfter: chunk.unreadAfter, files: [...files.values()] };
 }
 
+/** One parallel reviewer round, composed from its settled sessions into what the loop consumes. */
+interface FanoutComposition {
+  /** The round as the loop consumes it: every merged candidate, the labelled summaries and the focus union. */
+  result: ReviewerRoundResult;
+  /** The candidates not known before this round, collapsed across the parallel sessions. */
+  fresh: CandidateFinding[];
+  /** The labelled summaries the next round's prompt carries. */
+  priorSummary: string;
+}
+
+/**
+ * Compose a parallel reviewer round in the order its bookkeeping fixed (dogfood F-122…F-148), so that order lives once and the next supervisor-side fan-out cannot drift from it:
+ *
+ * 1. every merged candidate — the completed sessions' and the failed sessions' recovered ones — is reassigned a unique runtime displayId, before anything can throw or persist one (F-134);
+ * 2. every session's transcript id map is built from the ids its candidates carried before, failed sessions' included (F-138);
+ * 3. a round with a failed session throws here: the merged candidates are collapsed the way recovery will collapse them, the maps are folded onto that collapse (F-137, F-147), and one `ReviewerRoundError` leaves naming every failed unit (F-131);
+ * 4. otherwise the candidates are collapsed across the parallel sessions (F-132, the more severe occurrence surviving, F-135), the maps are folded onto the survivors (F-137, F-139), and the round's result, its fresh candidates and its summaries are returned.
+ *
+ * The caller settles each session as it completes, mutates the run's state from what comes back and drains the verifications.
+ */
+function composeFanoutRound(input: {
+  /** Every session that contributed candidates, with its transcript ref — a failed session's recovered candidates included. */
+  sessions: ReadonlyArray<FanoutIdMapSession>;
+  /** Every settled outcome of the round, in requested order: the order equal severities keep their ids in. */
+  settled: ReadonlyArray<FanoutOutcome<ReviewerRoundResult>>;
+  /** This round's strict dedup baseline: everything accumulated in earlier rounds. */
+  known: CandidateFinding[];
+  round: number;
+}): FanoutComposition {
+  const oks = input.settled.filter((it): it is FanoutSuccess<ReviewerRoundResult> => "ok" in it);
+  const errs = input.settled.filter((it): it is FanoutFailure => "err" in it);
+  const allCandidates = [
+    ...oks.flatMap(({ ok }) => ok.candidates),
+    ...errs.flatMap(({ err }) => (err instanceof ReviewerRoundError ? err.candidates : [])),
+  ];
+  const oldIds = reassignFanoutDisplayIds(allCandidates, input.round);
+  for (const { ref, candidates } of input.sessions) {
+    const idMap = buildFanoutIdMap(candidates, oldIds);
+    if (ref && idMap.length > 0) ref.idMap = idMap;
+  }
+  if (errs.length > 0) {
+    const failureDedup = deduplicateCandidates(allCandidates, input.known, { crossAngle: true });
+    foldFanoutIdMaps(input.sessions, failureDedup.duplicates, allCandidates, oldIds);
+    throw mergeFanoutFailures(errs, failureDedup.fresh);
+  }
+  const dedup = deduplicateCandidates(allCandidates, input.known, { crossAngle: true });
+  foldFanoutIdMaps(input.sessions, dedup.duplicates, allCandidates, oldIds);
+  return {
+    result: {
+      candidates: allCandidates,
+      summary: oks.map(({ id, ok }) => `[${id}] ${ok.summary}`).join("\n"),
+      nextFocus: [...new Set(oks.flatMap(({ ok }) => ok.nextFocus))].slice(0, 16),
+      needsMoreRounds: oks.some(({ ok }) => ok.needsMoreRounds),
+      assistantText: "",
+      submitted: true,
+      coverage: oks.flatMap(({ ok }) => ok.coverage ?? []),
+      unresolvedQuestions: oks.flatMap(({ ok }) => ok.unresolvedQuestions ?? []),
+      blockers: oks.flatMap(({ ok }) => ok.blockers ?? []),
+    },
+    fresh: dedup.fresh,
+    priorSummary: oks
+      .map(({ id, ok }) => [`[${id}] ${ok.summary}`,
+        ...(ok.coverage ?? []).map((line) => `Covered: ${line}`),
+        ...(ok.unresolvedQuestions ?? []).map((line) => `Unresolved: ${line}`),
+        ...(ok.blockers ?? []).map((line) => `Blocked: ${line}`)].join("\n"))
+      .join("\n").slice(0, 6000),
+  };
+}
+
 export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
   const options = deps.options ?? {};
   const maxRounds = positiveInteger(options.maxRounds ?? DEFAULT_MAX_ROUNDS, "maxRounds");
@@ -748,7 +817,6 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
             };
           }), MAX_FANOUT_CONCURRENCY);
           const oks = settled.filter((it): it is FanoutSuccess<ReviewerRoundResult> => "ok" in it);
-          const errs = settled.filter((it): it is FanoutFailure => "err" in it);
           // Charge and replay evidence for completed sessions the moment they
           // exist (F-122 pattern); a sibling angle failing must not discard
           // the reads that already landed. F-7/F-9: the rendered PROJECT RULES
@@ -758,79 +826,20 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
           for (const { ok } of oks) {
             settleFanoutSession(ok, budget, changeCoverage, memoryPack.text, reviewerLanguageGuidance, background?.text, projectRuleApplication.section, structureSection);
           }
-          const allCandidates = [
-            ...oks.flatMap(({ ok }) => ok.candidates),
-            ...errs.flatMap(({ err }) => (err instanceof ReviewerRoundError ? err.candidates : [])),
-          ];
-          // Reassign unique runtime displayIds to EVERY merged candidate
-          // before any failure can throw or any persistence/transcript
-          // reference exists (parallel sessions collide on F-<round><seq> by
-          // construction, and the failure path must not publish colliding
-          // ids either, F-134).
-          const oldIds = reassignFanoutDisplayIds(allCandidates, state.round);
-          // Base id map per session: every candidate maps to its reassigned
-          // id — for FAILED angles too, whose recovered candidates joined the
-          // merge and the reassignment (dogfood F-138). Attached before any
-          // failure can throw, so the failure path publishes complete maps
-          // too (F-137); the survivor fold below then folds duplicate
-          // entries onto the surviving finding.
-          const idMapSessions: FanoutIdMapSession[] = settled.map((it) => ({
-            ref: refs.find((entry) => entry.angle === it.id),
-            candidates: fanoutSessionCandidates(it),
-          }));
-          for (const { ref, candidates } of idMapSessions) {
-            const idMap = buildFanoutIdMap(candidates, oldIds);
-            if (ref && idMap.length > 0) ref.idMap = idMap;
-          }
-          if (errs.length > 0) {
-            // Single-session failure semantics: one ReviewerRoundError carries
-            // every angle's recovered candidates plus the failed angles'
-            // evidence for the catch-block replay. Usage carries ONLY the
-            // failed angles' measured usage — successful sessions were
-            // already charged above, and the catch block charges the error's
-            // usage once (F-128, F-133). Every failed angle is named in the
-            // message, not just the first (F-131).
-            // Recovery persists only the collapsed fresh set (the catch
-            // dedups what the error carries), so fold the id maps against
-            // that same collapse before throwing — otherwise the failed
-            // run's transcript refs point at duplicate ids that are never
-            // persisted (dogfood F-147).
-            const failureDedup = deduplicateCandidates(allCandidates, state.known, { crossAngle: true });
-            foldFanoutIdMaps(idMapSessions, failureDedup.duplicates, allCandidates, oldIds);
-            throw mergeFanoutFailures(errs, failureDedup.fresh);
-          }
-          // Merge across angles: the dedup collapses near-duplicates across
-          // category labels between parallel angle sessions (F-132, the more
-          // severe occurrence surviving, F-135) while staying strict against
-          // prior-round knowledge. Collapsed candidates keep their transcript
-          // traceability: their session's map entry points at the survivor
-          // (F-137) — resolved transitively, because a chain can pass through
-          // a representative that a later, more severe swap displaced in turn
-          // (dogfood F-139).
-          const dedup = deduplicateCandidates(allCandidates, state.known, { crossAngle: true });
-          foldFanoutIdMaps(idMapSessions, dedup.duplicates, allCandidates, oldIds);
-          freshCount = dedup.fresh.length;
-          state.known.push(...dedup.fresh);
-          state.pending.push(...dedup.fresh);
+          // Unique runtime ids, transcript id maps, the collapse across angles and — when an angle failed — the merged failure that fails the run: composed in the order the dogfood regressions F-122…F-148 fixed. Any failed angle fails the round.
+          const composed = composeFanoutRound({
+            sessions: settled.map((it) => ({ ref: refs.find((entry) => entry.angle === it.id), candidates: fanoutSessionCandidates(it) })),
+            settled,
+            known: state.known,
+            round: state.round,
+          });
+          freshCount = composed.fresh.length;
+          state.known.push(...composed.fresh);
+          state.pending.push(...composed.fresh);
           state.pending.sort((a, b) => SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity]);
-          needsReview = oks.some(({ ok }) => ok.needsMoreRounds);
-          state.priorSummary = oks
-            .map(({ id, ok }) => [`[${id}] ${ok.summary}`,
-              ...(ok.coverage ?? []).map((line) => `Covered: ${line}`),
-              ...(ok.unresolvedQuestions ?? []).map((line) => `Unresolved: ${line}`),
-              ...(ok.blockers ?? []).map((line) => `Blocked: ${line}`)].join("\n"))
-            .join("\n").slice(0, 6000);
-          result = {
-            candidates: allCandidates,
-            summary: oks.map(({ id, ok }) => `[${id}] ${ok.summary}`).join("\n"),
-            nextFocus: [...new Set(oks.flatMap(({ ok }) => ok.nextFocus))].slice(0, 16),
-            needsMoreRounds: needsReview,
-            assistantText: "",
-            submitted: true,
-            coverage: oks.flatMap(({ ok }) => ok.coverage ?? []),
-            unresolvedQuestions: oks.flatMap(({ ok }) => ok.unresolvedQuestions ?? []),
-            blockers: oks.flatMap(({ ok }) => ok.blockers ?? []),
-          };
+          needsReview = composed.result.needsMoreRounds;
+          state.priorSummary = composed.priorSummary;
+          result = composed.result;
         } else {
         // ADR 0025: a pass is always this single general session — angle fan-out is discovery's — with its own transcript name so it never collides with a discovery round of the same number.
         const pass = coveragePass;
