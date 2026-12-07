@@ -74,9 +74,10 @@ withheld file, capped at 60 entries with an explicit remainder line. It is the
 same projection `data.run.files[]` records, so the prompt cannot disagree with
 the run. The prompt asks the reviewer to account for every listed file before
 `finish_round` — investigated, or explicitly skipped with a stated reason in
-`coverage` — and a stated skip is a valid pass: reads are never enforced, and
-a run whose coverage omits a file is visible to the operator, not marked
-failed.
+`coverage` — and a stated skip is a valid pass: no read is enforced in a
+discovery round, and a run whose coverage omits a file is visible to the
+operator, not marked failed.
+Diff hunks no session read are instead delivered by coverage passes: further reviewer sessions outside `--max-rounds` that inline the unread hunks in the prompt and must read each delivered hunk's region at head before finishing, scheduled until the diff is covered or a budget, the findings cap or a pending verification queue stops them (ADR 0025).
 
 ### Audits
 
