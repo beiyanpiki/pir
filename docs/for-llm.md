@@ -263,7 +263,7 @@ Limits:
 copy the per-project seed codegraph index into the worktree and sync it to the
 reviewed head, so structural queries work server-side; without it serve reviews
 run degraded regardless of installation. It is an operator env, not a per-run
-flag.
+flag. Whenever a `find` run has a structural index, the supervisor builds a bounded structural map of the change before the first session — the changed symbols of each changed file and their callers with call-site lines, at most 60 files, 6 symbols per file and 8 call sites per file — and every change-mode reviewer prompt carries it as one `STRUCTURAL MAP` section (at most ~6 KB) right after `CHANGED FILES`: it is unpinned navigation rather than evidence, a degraded index produces no section and no index query, and a map that cannot be built never fails the run (ADR 0026).
 
 Numeric limits require positive integers. Budgets do not hard-cancel an
 in-flight model turn. `--quiet` suppresses progress; stdout still contains the

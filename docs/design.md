@@ -144,6 +144,8 @@ Only its provenance is persisted: `run.json.background` records the source,
 the canonical sha256 of the supplied text, the character counts, and the
 truncation flag — never the text itself.
 
+On change reviews with a structural index, the supervisor also computes a bounded structural map of the change once per run — the definitions each changed file touches and who calls them, with call-site lines — and every change-mode reviewer prompt (angle sessions included) carries it as a `STRUCTURAL MAP` section right after the changed-file list; it is unpinned navigation rather than evidence, a degraded index leaves the prompt unchanged, and a map that cannot be built never fails the review (ADR 0026).
+
 ## Findings and durable state
 
 The reviewer submits candidates through `record_candidate` and finishes with

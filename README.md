@@ -170,6 +170,7 @@ review copies the project's seed index into its worktree and syncs it to the
 reviewed head (the first review per project pays a full index build); without
 it, serve reviews run degraded — the structural `find_*` tools stay
 unavailable even though the image installs the codegraph CLI.
+Whenever a change review has a structural index, the supervisor also builds a bounded structural map of the change once — the definitions each changed file touches and who calls them, with call-site lines — and hands it to every reviewer session as navigation to confirm with pinned reads, never as evidence (ADR 0026).
 
 The Docker image bundles CodeGraph 1.6.4 by default. Older indexes remain readable, but incremental sync does not re-extract unchanged files. To apply the updated extraction engine to an existing index in a repository you manage, opt in by running a full `codegraph index <path>` with CodeGraph 1.6.4, where `<path>` is the repository path. Upgrading the image does not automatically rebuild user-managed indexes.
 

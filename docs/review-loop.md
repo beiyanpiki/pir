@@ -54,6 +54,8 @@ reflect a different revision, so pinned reads are needed to support a claim
 about the target. A truncated page or a search with no matches cannot prove
 that a guard or caller is absent.
 
+On a change review with a structural index, the supervisor computes a bounded structural map of the change once per run and hands it to every reviewer session, the angle sessions included, as a `STRUCTURAL MAP` section placed right after the changed-file list (ADR 0026). The map names, for each changed file, the definitions whose extent meets a hunk — with their head line range and the hunks that touched them — and the callers of each of those definitions with their call-site line, the call sites inside the change listed first; a changed symbol's contract has to hold at every site that reaches it, so the prompt asks the reviewer to read those sites before widening with `find_symbol`, `find_callers` and `find_references`. The map comes from the unpinned index and is bounded (at most 60 files, 6 symbols per file, 8 call sites per file), so it is navigation of the same kind as the queries — never evidence, to be confirmed with pinned `read_code` — and an absent entry proves nothing. A degraded index changes nothing: no section, no index query, and the reviewer navigates with `find_*` alone; when the index is available but knows none of the changed files, or the map cannot be built, the run says so on stderr and goes on without it.
+
 The model sessions are read-only. They inspect test source as evidence but
 cannot execute tests or edit code.
 
