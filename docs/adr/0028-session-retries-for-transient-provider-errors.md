@@ -29,7 +29,7 @@ The SDK already retries. `AgentSession` sends a failed model request again witho
 - A transient rate limit that clears within 190 seconds no longer fails the session, and so no longer fails the review or the merge gate it serves.
 - A session that keeps failing waits up to 190 seconds before it reports its failure, where the SDK default waited 14; a run on an account that is hard down waits that long for its first session to fail. The `gave up` line says why.
 - A run with a wall-clock budget can overshoot it by its in-flight sessions' retry waits, as stated above. The run neither measures nor reports the overshoot.
-- Sessions outside review rounds (`summarize`, `memory bootstrap`, `verify-fix`) retry under the same policy but have no event tap, so they print no retry line: on a rate-limited account they now wait where they used to fail quickly, and silently.
+- Sessions outside review rounds (`summarize`, `memory bootstrap`, `memory refresh`, `verify-fix`) retry under the same policy but have no event tap, so they print no retry line: on a rate-limited account they now wait where they used to fail quickly, and silently.
 - A compaction whose summary call keeps failing gives up after the same five retries. The compaction then fails as it did before, and the session goes on with its context unchanged.
 - The schedule rests on the SDK's formula and the fail-fast list on its classifier. If a future SDK version changes either, the waits and the list change with it; the tests pin both.
 
@@ -37,7 +37,7 @@ The SDK already retries. `AgentSession` sends a failed model request again witho
 
 - A run is seen to overshoot a wall-clock budget by an amount that matters: build the abort plumbing. `AgentSession.abortRetry()` ends a wait once it has begun, so a deadline could stop a retrying session without discarding its turn. It is a no-op inside the `auto_retry_start` listener, because the SDK creates its abort controller after emitting the event; the call has to come from a later task.
 - Rate limits are routine on an account even with these retries: add an explicit cross-run request limiter with its own configuration and observability, as ADR 0024 already names, instead of lengthening the waits.
-- `summarize`, `memory bootstrap` or `verify-fix` sessions are seen waiting silently on a rate-limited account: give those call sites the same progress tap.
+- `summarize`, `memory bootstrap`, `memory refresh` or `verify-fix` sessions are seen waiting silently on a rate-limited account: give those call sites the same progress tap.
 - The SDK changes its defaults, its backoff formula or its classifier, for example a new limit code that must not be retried: re-pin the tests and restate the schedule here.
 
 ## References
