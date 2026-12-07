@@ -23,6 +23,7 @@ import { calculateInformationGain, shouldStop } from "./convergence.js";
 import { expandFrontier } from "./frontier.js";
 import { applyVerdict, computeRunVerdict, createReviewState, reportedCount, type RoundInfo, type RunVerdict } from "./review-state.js";
 import { ChangeCoverage } from "./change-coverage.js";
+import { buildFanoutIdMap, fanoutSessionCandidates, foldFanoutIdMaps, mergeFanoutFailures, reassignFanoutDisplayIds, runFanoutRound, settleFanoutSession, type FanoutFailure, type FanoutIdMapSession, type FanoutSuccess } from "./fanout.js";
 import { userBackgroundRecord, type UserBackground } from "./user-background.js";
 import type { VerifiedFinding } from "../findings/types.js";
 import type { FindingRow } from "../memory/finding-store.js";
@@ -651,45 +652,39 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
             if (transcriptDir) sessionFiles.push(ref);
             return ref;
           });
-          const settled: Array<{ angleId: string; ok?: ReviewerRoundResult; err?: unknown }> = new Array(roundAngles.length);
-          let dispatched = 0;
-          const worker = async (): Promise<void> => {
-            while (dispatched < roundAngles.length) {
-              const index = dispatched++;
-              const angle = roundAngles[index]!;
-              const file = refs[index]!.file;
-              try {
-                settled[index] = { angleId: angle.id, ok: await runReviewerRound({
-                  factory: deps.factory, ctx: toolCtx, memoryPack: memoryPack.text, round: state.round,
-                  maxRounds, maxFindings, findingsRemaining: maxFindings === null ? null : maxFindings - reportedCount(state),
-                  verificationCapacity: maxVerifications, focus: state.focus, priorSummary: state.priorSummary,
-                  investigationFeedback: state.investigationFeedback, model: options.model, angle,
-                  known: state.known,
-                  fanoutSize: roundAngles.length,
-                  languageGuidance: reviewerLanguageGuidance,
-                  projectRules: projectRuleApplication.section || undefined,
-                  ...(background ? { userBackground: background } : {}),
-                  transcriptFile: transcriptDir ? path.join(transcriptDir, file) : undefined,
-                  onSessionEvent: sink.session({ sessionKind: "reviewer", role: "code reviewer", model: options.model, round: state.round, angle: angle.id,
-                    ...(transcriptDir ? { transcriptFile: file } : {}) }),
-                }) };
-              } catch (err) {
-                settled[index] = { angleId: angle.id, err };
-              }
-            }
-          };
-          await Promise.all(Array.from({ length: Math.min(MAX_FANOUT_CONCURRENCY, roundAngles.length) }, worker));
-          const oks = settled.filter((it): it is { angleId: string; ok: ReviewerRoundResult } => "ok" in it);
-          const errs = settled.filter((it): it is { angleId: string; err: unknown } => "err" in it);
+          // One spec per angle, in requested order; the pool runs them at most
+          // MAX_FANOUT_CONCURRENCY at a time and settles every one. An angle's
+          // session context (live event tap, transcript file) is built when
+          // its spec is dispatched, exactly where the inline worker built it.
+          const settled = await runFanoutRound(roundAngles.map((angle, index) => {
+            const file = refs[index]!.file;
+            return {
+              id: angle.id,
+              run: () => runReviewerRound({
+                factory: deps.factory, ctx: toolCtx, memoryPack: memoryPack.text, round: state.round,
+                maxRounds, maxFindings, findingsRemaining: maxFindings === null ? null : maxFindings - reportedCount(state),
+                verificationCapacity: maxVerifications, focus: state.focus, priorSummary: state.priorSummary,
+                investigationFeedback: state.investigationFeedback, model: options.model, angle,
+                known: state.known,
+                fanoutSize: roundAngles.length,
+                languageGuidance: reviewerLanguageGuidance,
+                projectRules: projectRuleApplication.section || undefined,
+                ...(background ? { userBackground: background } : {}),
+                transcriptFile: transcriptDir ? path.join(transcriptDir, file) : undefined,
+                onSessionEvent: sink.session({ sessionKind: "reviewer", role: "code reviewer", model: options.model, round: state.round, angle: angle.id,
+                  ...(transcriptDir ? { transcriptFile: file } : {}) }),
+              }),
+            };
+          }), MAX_FANOUT_CONCURRENCY);
+          const oks = settled.filter((it): it is FanoutSuccess<ReviewerRoundResult> => "ok" in it);
+          const errs = settled.filter((it): it is FanoutFailure => "err" in it);
           // Charge and replay evidence for completed sessions the moment they
           // exist (F-122 pattern); a sibling angle failing must not discard
-          // the reads that already landed.
+          // the reads that already landed. F-7/F-9: the rendered PROJECT RULES
+          // section is prompt content too, so a usage-less session's fallback
+          // estimate charges it with the rest.
           for (const { ok } of oks) {
-            for (const hunk of ok.coverageEvidence?.hunks ?? []) changeCoverage.recordHunk(hunk.path, hunk.hunkIndex);
-            for (const read of ok.coverageEvidence?.reads ?? []) changeCoverage.recordRead(read.path, read.range);
-            // F-7/F-9: the rendered PROJECT RULES section is prompt content too,
-            // so a usage-less session's fallback estimate charges it with the rest.
-            budget.chargeSession(ok.usage, "reviewer", memoryPack.text, reviewerLanguageGuidance, background?.text, projectRuleApplication.section, ok.assistantText, ok.summary);
+            settleFanoutSession(ok, budget, changeCoverage, memoryPack.text, reviewerLanguageGuidance, background?.text, projectRuleApplication.section);
           }
           const allCandidates = [
             ...oks.flatMap(({ ok }) => ok.candidates),
@@ -700,53 +695,21 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
           // reference exists (parallel sessions collide on F-<round><seq> by
           // construction, and the failure path must not publish colliding
           // ids either, F-134).
-          const oldIds = new Map(allCandidates.filter((c) => c.displayId).map((c) => [c, c.displayId!]));
-          [...allCandidates]
-            .sort((a, b) => SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity])
-            .forEach((candidate, index) => {
-              candidate.displayId = `F-${state.round}${String(index + 1).padStart(2, "0")}`;
-            });
+          const oldIds = reassignFanoutDisplayIds(allCandidates, state.round);
           // Base id map per session: every candidate maps to its reassigned
           // id — for FAILED angles too, whose recovered candidates joined the
           // merge and the reassignment (dogfood F-138). Attached before any
           // failure can throw, so the failure path publishes complete maps
-          // too (F-137); the survivor rewrite below then folds duplicate
+          // too (F-137); the survivor fold below then folds duplicate
           // entries onto the surviving finding.
-          const angleCandidates = (it: { ok?: ReviewerRoundResult; err?: unknown }): CandidateFinding[] =>
-            it.ok ? it.ok.candidates : it.err instanceof ReviewerRoundError ? it.err.candidates : [];
-          for (const it of settled) {
-            const ref = refs.find((entry) => entry.angle === it.angleId);
-            const idMap = angleCandidates(it)
-              .filter((candidate) => oldIds.has(candidate))
-              .map((candidate) => ({ from: oldIds.get(candidate)!, to: candidate.displayId! }));
+          const idMapSessions: FanoutIdMapSession[] = settled.map((it) => ({
+            ref: refs.find((entry) => entry.angle === it.id),
+            candidates: fanoutSessionCandidates(it),
+          }));
+          for (const { ref, candidates } of idMapSessions) {
+            const idMap = buildFanoutIdMap(candidates, oldIds);
             if (ref && idMap.length > 0) ref.idMap = idMap;
           }
-          // Fold every session's id map entries onto their collapse survivor:
-          // resolved transitively (a chain can pass through a representative a
-          // later, more severe swap displaced in turn, dogfood F-139), and
-          // shared by the success and failure paths so a failed run's refs
-          // never dangle either (dogfood F-147).
-          const foldIdMaps = (duplicates: Array<{ candidate: CandidateFinding; of: CandidateFinding }>): void => {
-            const survivorId = new Map(duplicates.map(({ candidate, of }) => [candidate, of.displayId!]));
-            const byDisplayId = new Map(allCandidates.map((candidate) => [candidate.displayId!, candidate]));
-            const resolveSurvivor = (dropped: CandidateFinding): string => {
-              let current = dropped;
-              const visited = new Set<CandidateFinding>();
-              while (survivorId.has(current) && !visited.has(current)) {
-                visited.add(current);
-                current = byDisplayId.get(survivorId.get(current)!) ?? current;
-              }
-              return current.displayId!;
-            };
-            for (const it of settled) {
-              const ref = refs.find((entry) => entry.angle === it.angleId);
-              if (!ref?.idMap) continue;
-              for (const entry of ref.idMap) {
-                const owner = angleCandidates(it).find((candidate) => oldIds.get(candidate) === entry.from);
-                if (owner !== undefined && survivorId.has(owner)) entry.to = resolveSurvivor(owner);
-              }
-            }
-          };
           if (errs.length > 0) {
             // Single-session failure semantics: one ReviewerRoundError carries
             // every angle's recovered candidates plus the failed angles'
@@ -755,35 +718,14 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
             // already charged above, and the catch block charges the error's
             // usage once (F-128, F-133). Every failed angle is named in the
             // message, not just the first (F-131).
-            const evidence = {
-              hunks: errs.flatMap(({ err }) => (err instanceof ReviewerRoundError ? err.coverageEvidence?.hunks ?? [] : [])),
-              reads: errs.flatMap(({ err }) => (err instanceof ReviewerRoundError ? err.coverageEvidence?.reads ?? [] : [])),
-            };
-            const failedUsage = errs
-              .map(({ err }) => (err instanceof ReviewerRoundError ? err.usage : undefined))
-              .filter((usage): usage is NonNullable<typeof usage> => usage !== undefined);
-            const mergedUsage = failedUsage.length === 0 ? undefined : failedUsage.reduce((sum, usage) => ({
-              inputTokens: sum.inputTokens + usage.inputTokens,
-              outputTokens: sum.outputTokens + usage.outputTokens,
-              cacheReadTokens: (sum.cacheReadTokens ?? 0) + (usage.cacheReadTokens ?? 0),
-              cacheWriteTokens: (sum.cacheWriteTokens ?? 0) + (usage.cacheWriteTokens ?? 0),
-              totalTokens: sum.totalTokens + usage.totalTokens,
-              cost: sum.cost + usage.cost,
-              durationMs: sum.durationMs + usage.durationMs,
-              toolCalls: (sum.toolCalls ?? 0) + (usage.toolCalls ?? 0),
-              repeatedToolCalls: (sum.repeatedToolCalls ?? 0) + (usage.repeatedToolCalls ?? 0),
-            }));
-            const cause = errs.length === 1
-              ? errs[0]!.err
-              : new Error(`angle fan-out failures: ${errs.map(({ angleId, err }) => `[${angleId}] ${err instanceof Error ? err.message : String(err)}`).join("; ")}`);
             // Recovery persists only the collapsed fresh set (the catch
             // dedups what the error carries), so fold the id maps against
             // that same collapse before throwing — otherwise the failed
             // run's transcript refs point at duplicate ids that are never
             // persisted (dogfood F-147).
             const failureDedup = deduplicateCandidates(allCandidates, state.known, { crossAngle: true });
-            foldIdMaps(failureDedup.duplicates);
-            throw new ReviewerRoundError(cause, failureDedup.fresh, mergedUsage, evidence, { crossAngle: true });
+            foldFanoutIdMaps(idMapSessions, failureDedup.duplicates, allCandidates, oldIds);
+            throw mergeFanoutFailures(errs, failureDedup.fresh);
           }
           // Merge across angles: the dedup collapses near-duplicates across
           // category labels between parallel angle sessions (F-132, the more
@@ -794,21 +736,21 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
           // a representative that a later, more severe swap displaced in turn
           // (dogfood F-139).
           const dedup = deduplicateCandidates(allCandidates, state.known, { crossAngle: true });
-          foldIdMaps(dedup.duplicates);
+          foldFanoutIdMaps(idMapSessions, dedup.duplicates, allCandidates, oldIds);
           freshCount = dedup.fresh.length;
           state.known.push(...dedup.fresh);
           state.pending.push(...dedup.fresh);
           state.pending.sort((a, b) => SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity]);
           needsReview = oks.some(({ ok }) => ok.needsMoreRounds);
           state.priorSummary = oks
-            .map(({ angleId, ok }) => [`[${angleId}] ${ok.summary}`,
+            .map(({ id, ok }) => [`[${id}] ${ok.summary}`,
               ...(ok.coverage ?? []).map((line) => `Covered: ${line}`),
               ...(ok.unresolvedQuestions ?? []).map((line) => `Unresolved: ${line}`),
               ...(ok.blockers ?? []).map((line) => `Blocked: ${line}`)].join("\n"))
             .join("\n").slice(0, 6000);
           result = {
             candidates: allCandidates,
-            summary: oks.map(({ angleId, ok }) => `[${angleId}] ${ok.summary}`).join("\n"),
+            summary: oks.map(({ id, ok }) => `[${id}] ${ok.summary}`).join("\n"),
             nextFocus: [...new Set(oks.flatMap(({ ok }) => ok.nextFocus))].slice(0, 16),
             needsMoreRounds: needsReview,
             assistantText: "",
