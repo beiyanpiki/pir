@@ -39,7 +39,7 @@ test("--slices: find's help documents the switch, its default and what it does",
   const find = await pir(["find", "--help"]);
   assert.match(find.stdout, /--slices <mode>\s+large-change slice fan-out/);
   assert.match(find.stdout, /auto \(default\) or off; find only/);
-  assert.match(find.stdout, /at most 4 at a time; --angles is then skipped/);
+  assert.match(find.stdout, /at most 8 at a time; --angles is then skipped/);
 });
 
 test("--slices: a value other than auto or off is a usage error, before any run exists", async () => {

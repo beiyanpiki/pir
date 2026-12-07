@@ -36,25 +36,43 @@ export const SLICE_FANOUT_MIN_FILES = 24;
 export const SLICE_FANOUT_MIN_FILES_CHARS = 12_000;
 
 /**
- * Slice bounds. `SLICE_TARGET_CHARS` is the coverage-pass bound: the largest
- * inline diff a reviewer prompt has carried so far, about 6,000 tokens.
- * `SLICE_MAX_FILES` keeps a session's file list short enough that the read
- * check's demand — every owned hunk's region at head — stays one sitting.
+ * Slice bounds. `SLICE_TARGET_CHARS` is a third above the coverage-pass bound
+ * (ADR 0025), the largest inline diff a reviewer prompt had carried before
+ * slices: a slice session reads its diff once, in its prompt, and spends the
+ * rest of its budget on head code. The first parameter set (24,000
+ * characters, 12 files) cut a 66-file, 343,000-character change into 13
+ * sessions that ran four waves deep and together cost 1.8× one general
+ * session's tokens; a third more per slice is fewer sessions over the same
+ * diff. `SLICE_MAX_FILES` keeps a session's file list short enough that the
+ * read check's demand — every owned hunk's region at head — stays one sitting.
  */
-export const SLICE_TARGET_CHARS = 24_000;
-export const SLICE_MAX_FILES = 12;
+export const SLICE_TARGET_CHARS = 32_000;
+export const SLICE_MAX_FILES = 16;
 
-/** At most this many slices: four waves at the fan-out's concurrency of four, and up to 16 × 24,000 characters of inline diff, more than any change measured so far. */
+/**
+ * At most this many slices: two waves at the fan-out's concurrency, and up to
+ * 16 × 32,000 characters of inline diff, more than any change measured so far.
+ */
 export const MAX_SLICES = 16;
 
 /**
- * The most diff one slice's prompt inlines. Beside its diff a slice prompt
- * carries the changed-file list, the structural map and the process rules, so
- * the block stops well below what single sessions accumulated on their own; a
- * slice that owns more than this delivers a leading part and leaves the rest to
- * coverage passes.
+ * How many slice sessions run at a time. Twice the angle fan-out's cap: a
+ * slice session is self-contained — its diff is in its prompt, so it never
+ * queues on a sibling's pages — and the reviewer phase is as long as the
+ * slowest wave, so the pool decides how many waves a large change costs. The
+ * first parameter set ran four at a time.
  */
-export const SLICE_INLINE_MAX_CHARS = 40_000;
+export const SLICE_FANOUT_CONCURRENCY = 8;
+
+/**
+ * The most diff one slice's prompt inlines: the target plus half again, so a
+ * slice packed to the target is always delivered whole and only a file too
+ * large for one slice — one that is a slice of its own — leaves a remainder.
+ * Beside its diff a slice prompt carries the changed-file list, the
+ * structural map and the process rules, so the block still stops well below
+ * what single sessions accumulated on their own.
+ */
+export const SLICE_INLINE_MAX_CHARS = 48_000;
 
 /** One reviewed file: its change status, and the size of its diff as the coverage ledger inlines it. */
 export interface SliceFile {

@@ -24,7 +24,7 @@ import { expandFrontier } from "./frontier.js";
 import { applyVerdict, computeRunVerdict, createReviewState, reportedCount, type RoundInfo, type RunVerdict } from "./review-state.js";
 import { ChangeCoverage, COVERAGE_PASS_MAX_CHARS, COVERAGE_PASS_MAX_HUNKS, hunkChars, type CoveragePassChunk } from "./change-coverage.js";
 import { buildChangeStructure, type ChangeStructure, type StructureContext } from "./change-structure.js";
-import { isLargeChange, planSlices, sliceFilesOf, SLICE_INLINE_MAX_CHARS, type Slice, type SliceFailure, type SlicePlan } from "./change-slices.js";
+import { isLargeChange, planSlices, sliceFilesOf, SLICE_FANOUT_CONCURRENCY, SLICE_INLINE_MAX_CHARS, type Slice, type SliceFailure, type SlicePlan } from "./change-slices.js";
 import { ANGLE_FANOUT_FAILURE_LABEL, buildFanoutIdMap, SLICE_FANOUT_FAILURE_LABEL, fanoutSessionCandidates, foldFanoutIdMaps, mergeFanoutFailures, reassignFanoutDisplayIds, runFanoutRound, settleFailedFanoutSession, settleFanoutSession, type FanoutFailure, type FanoutIdMapSession, type FanoutOutcome, type FanoutSuccess } from "./fanout.js";
 import { userBackgroundRecord, type UserBackground } from "./user-background.js";
 import type { VerifiedFinding } from "../findings/types.js";
@@ -834,7 +834,7 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
     }
   };
   /**
-   * Round 1's slice fan-out: one reviewer session per slice, at most MAX_FANOUT_CONCURRENCY at a time, every session charged and replayed the moment it settles. A slice that fails is retried once with a fresh session; one that fails twice is recorded and the review goes on, its diff left for the coverage passes. Only a round in which every slice failed throws — the merged failure a failing reviewer round has always produced. The session list comes back in slice order whatever the pool's timing.
+   * Round 1's slice fan-out: one reviewer session per slice, at most SLICE_FANOUT_CONCURRENCY at a time, every session charged and replayed the moment it settles. A slice that fails is retried once with a fresh session; one that fails twice is recorded and the review goes on, its diff left for the coverage passes. Only a round in which every slice failed throws — the merged failure a failing reviewer round has always produced. The session list comes back in slice order whatever the pool's timing.
    */
   const runSliceFanout = sliceFanout
     ? async (): Promise<{ composed: FanoutComposition; slices: NonNullable<RoundInfo["slices"]> }> => {
@@ -905,7 +905,8 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
           onProgress({ type: "info", message: `slice ${target.slice.index}/${total}: failed again (${sliceErrorText(second.err)}) — its diff is left for coverage passes; the review ends incomplete` });
           throw second.err;
         },
-      })), MAX_FANOUT_CONCURRENCY);
+        // The slice pool is its own: twice the angle fan-out's cap, since a slice session's diff is already in its prompt.
+      })), SLICE_FANOUT_CONCURRENCY);
       const attempts = targets.flatMap((target) => target.attempts);
       for (const { ref } of attempts) if (ref && transcriptDir) sessionFiles.push(ref);
       const failed = targets.filter((target) => lastError(target) !== undefined);

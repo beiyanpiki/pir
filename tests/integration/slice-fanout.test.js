@@ -5,7 +5,7 @@ import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { findIssues, auditIssues } from "../../dist/core/supervisor.js";
 import { ReviewerRoundError } from "../../dist/agents/reviewer.js";
 import { createAppContext } from "../../dist/app/context.js";
-import { SLICE_FANOUT_MIN_CHARS, SLICE_INLINE_MAX_CHARS } from "../../dist/core/change-slices.js";
+import { SLICE_FANOUT_CONCURRENCY, SLICE_FANOUT_MIN_CHARS, SLICE_INLINE_MAX_CHARS } from "../../dist/core/change-slices.js";
 import { COVERAGE_PASS_MAX_CHARS, hunkChars } from "../../dist/core/change-coverage.js";
 import { parseUnifiedDiff } from "../../dist/changes/diff.js";
 import { createTempGitRepo, git, readWholeDiff, submitVerdictWithEvidence } from "../fixtures/helpers.js";
@@ -21,8 +21,8 @@ import { createTempGitRepo, git, readWholeDiff, submitVerdictWithEvidence } from
 // Fixtures
 // ---------------------------------------------------------------------------
 
-/** Added lines a file gets in the change. 185 lines is about 10,800 diff characters: two files fit a slice, three do not, five files are over the fan-out threshold. */
-const LINES = 185;
+/** Added lines a file gets in the change. 194 lines is about 11,300 diff characters: two files fit a slice and three do not, with room to spare either way; four files stay under the fan-out threshold and five are over it. */
+const LINES = 194;
 
 /**
  * A repo whose change adds one hunk to each of `files`: three context lines and `lines` added lines of a fixed width. A descriptor is a name (under src/) or null for the next default name, with an optional line count.
@@ -209,7 +209,7 @@ const coverage = (total, covered) => ({ hunksTotal: total, hunksCovered: covered
 // ---------------------------------------------------------------------------
 
 test("slice fan-out: below the threshold the default runs one general session with an unchanged prompt, and so does --slices off on a large change", async () => {
-  // Four files, about 42,000 characters: under the character threshold, and four files is far under the file threshold.
+  // Four files, about 45,000 characters: under the character threshold, and four files is far under the file threshold.
   const small = setupSliceRepo([null, null, null, null]);
   const events = [];
   const factory = new FakeSessionFactory({ reviewer: cooperative });
@@ -273,8 +273,8 @@ test("slice fan-out: a large change reports its plan in one progress line — by
   try {
     const fileEvents = [];
     const fileOutcome = await run(repo, new FakeSessionFactory({ reviewer: cooperative }), { maxRounds: 1 }, fileEvents);
-    assert.match(planLine(fileEvents), /^slice fan-out: 30 reviewed file\(s\), \d+ diff characters → 3 slice\(s\), largest \d+ characters in 12 file\(s\)$/);
-    assert.deepEqual(fileOutcome.rounds[0].slices, { total: 3, failed: [] });
+    assert.match(planLine(fileEvents), /^slice fan-out: 30 reviewed file\(s\), \d+ diff characters → 2 slice\(s\), largest \d+ characters in 16 file\(s\)$/);
+    assert.deepEqual(fileOutcome.rounds[0].slices, { total: 2, failed: [] });
     assert.deepEqual(fileOutcome.rounds[0].coverage, coverage(30, 30));
   } finally {
     repo.cleanup();
@@ -285,9 +285,9 @@ test("slice fan-out: a large change reports its plan in one progress line — by
 // Round 1: one session per slice
 // ---------------------------------------------------------------------------
 
-test("slice fan-out: round 1 is one session per slice, at most four at once, each owning its own files and delivering only their diff", async () => {
-  // Nine files: slices of two, two, two, two and one.
-  const repo = setupSliceRepo(Array(9).fill(null));
+test("slice fan-out: round 1 is one session per slice, at most eight at once, each owning its own files and delivering only their diff", async () => {
+  // Nineteen files: nine slices of two and one of one — more slices than the pool holds, so the cap is exercised.
+  const repo = setupSliceRepo(Array(19).fill(null));
   const chars = diffChars(repo);
   let active = 0;
   let peak = 0;
@@ -303,34 +303,34 @@ test("slice fan-out: round 1 is one session per slice, at most four at once, eac
   const events = [];
   const outcome = await run(repo, factory, { maxRounds: 1 }, events);
   const prompts = factory.reviewerPrompts;
-  assert.equal(prompts.length, 5, "one session per slice, and no other reviewer session");
+  assert.equal(prompts.length, 10, "one session per slice, and no other reviewer session");
   const slices = prompts.map(sliceOf);
-  assert.deepEqual(slices.map((slice) => [slice.index, slice.total]), [[1, 5], [2, 5], [3, 5], [4, 5], [5, 5]], "sessions are dispatched and listed in slice order");
-  assert.ok(peak >= 2, `slice sessions run in parallel (peak ${peak})`);
-  assert.ok(peak <= 4, `never more than four at once (peak ${peak})`);
+  assert.deepEqual(slices.map((slice) => [slice.index, slice.total]), Array.from({ length: 10 }, (_, index) => [index + 1, 10]), "sessions are dispatched and listed in slice order");
+  // The pool is exactly full: eight sessions overlap, and the ninth waits for one of them.
+  assert.equal(peak, SLICE_FANOUT_CONCURRENCY, `exactly the slice pool's width runs at once (peak ${peak})`);
   // Every file is owned by exactly one slice, contiguous in path order.
   const owned = slices.flatMap((slice) => slice.files);
-  assert.deepEqual(owned, Array.from({ length: 9 }, (_, index) => F(index)));
-  assert.equal(new Set(owned).size, 9);
+  assert.deepEqual(owned, Array.from({ length: 19 }, (_, index) => F(index)));
+  assert.equal(new Set(owned).size, 19);
   // A slice's prompt delivers its own files' hunks — all of them, and nothing from another slice — while it still sees the whole change's file list and the discovery round's rules.
   for (const [index, prompt] of prompts.entries()) {
     const block = deliveredBlock(prompt);
     assert.deepEqual(blockFiles(block), slices[index].files, `slice ${index + 1} delivers exactly its files`);
     assert.equal(block.match(/^hunkIndex: /gm).length, slices[index].files.length, "one hunk a file here, all delivered");
     assert.match(block, /\+export const value/);
-    assert.ok(prompt.includes("CHANGED FILES (all 9 files in this change; path, status, churn)"));
+    assert.ok(prompt.includes("CHANGED FILES (all 19 files in this change; path, status, churn)"));
     assert.ok(prompt.includes("Review round 1 of at most 1."));
     assert.equal(prompt.includes("COVERAGE PASS"), false);
   }
   // One progress line a slice session, after the plan's.
   const planned = slices.map((slice) => slice.files);
   assert.equal(planLine(events), expectedPlan(chars, planned));
-  assert.deepEqual(sliceLinesOf(events), planned.map((owned, index) => expectedSliceLine(chars, index + 1, 5, owned)));
+  assert.deepEqual(sliceLinesOf(events), planned.map((owned, index) => expectedSliceLine(chars, index + 1, 10, owned)));
   // Delivered hunks are coverage evidence: nothing was paged, every hunk is covered at the end of round 1, and no pass follows.
   assert.deepEqual(passEvents(events), []);
   assert.equal(outcome.rounds.length, 1);
-  assert.deepEqual(outcome.rounds[0].coverage, coverage(9, 9));
-  assert.deepEqual(outcome.rounds[0].slices, { total: 5, failed: [] });
+  assert.deepEqual(outcome.rounds[0].coverage, coverage(19, 19));
+  assert.deepEqual(outcome.rounds[0].slices, { total: 10, failed: [] });
   assert.equal(outcome.stoppedBecause, "reviewer signaled completion");
   assert.equal(outcome.incomplete, false);
   assert.deepEqual(outcome.sliceFailures, []);
@@ -425,8 +425,8 @@ test("slice fan-out: only a large file's remainder goes to a pass; the small fil
 
 test("slice fan-out: files that belong together share a slice — a definition with its changed call sites, a test with its source", async () => {
   const repo = createTempGitRepo("pir-slice-fanout-groups-");
-  // Six files of about 9,500 characters: the change is large, and a pair fits one slice.
-  const pack = (name) => Array.from({ length: 165 }, (_, index) => `export const ${name}_${String(index).padStart(4, "0")} = "${"v".repeat(24)}";\n`).join("");
+  // Six files of 13,500 to 14,900 characters: the change is large, a pair fills most of a slice and a third file never fits beside one.
+  const pack = (name) => Array.from({ length: 270 }, (_, index) => `export const ${name}_${String(index).padStart(4, "0")} = "${"v".repeat(24)}";\n`).join("");
   // Path order — the change's, and so the planner's: src/a.ts, src/b.ts, src/c1.ts, src/c2.ts, src/mid.ts, tests/mid.test.ts. The test is of src/mid.ts.
   for (const file of ["src/a.ts", "src/b.ts", "src/c1.ts", "src/c2.ts", "src/mid.ts", "tests/mid.test.ts"]) repo.write(file, "// base\n");
   repo.commit("init");
@@ -634,7 +634,7 @@ test("slice fan-out: a slice that fails is retried once with a fresh session, an
     assert.equal(slice2Sessions, 2, "one retry, no more");
     const chars = diffChars(repo);
     assert.equal(factory.reviewerPrompts.length, 4, "two slices once, one slice twice");
-    // Three slices and a pool of four: the three sessions start together, in slice order, and the retry follows the failure.
+    // Three slices and a pool of eight: the three sessions start together, in slice order, and the retry follows the failure.
     assert.deepEqual(sliceLinesOf(events), [
       expectedSliceLine(chars, 1, 3, [F(0), F(1)]),
       expectedSliceLine(chars, 2, 3, [F(2), F(3)]),
@@ -776,23 +776,23 @@ test("slice fan-out: a lone slice that fails twice fails the run with its own ca
 });
 
 test("slice fan-out: an exhausted budget starts no further slice; such a slice counts as failed, and no pass follows it", async () => {
-  // Nine files, five slices. Four sessions start at once; each charges 100 tokens, so the 100-token ceiling is spent once the first of them completes, and the slice a freed worker picks up is not started.
-  const repo = setupSliceRepo(Array(9).fill(null));
+  // Nineteen files, ten slices. Eight sessions start at once; each charges 100 tokens, so the 100-token ceiling is spent once the first of them completes, and the two slices freed workers pick up are not started.
+  const repo = setupSliceRepo(Array(19).fill(null));
   const factory = new FakeSessionFactory({ reviewer: cooperative, usage: 100 });
   const events = [];
   const outcome = await run(repo, factory, { maxRounds: 1, maxTokens: 100 }, events);
-  assert.equal(factory.reviewerPrompts.length, 4, "the first wave ran; the slice a freed worker picked up was not started");
-  assert.ok(sliceLinesOf(events).some((message) => /^slice \d\/5: not started — token budget exhausted \(/.test(message)));
-  assert.equal(sliceLinesOf(events).length, 5, "four started, one did not");
-  assert.deepEqual(outcome.rounds[0].slices, { total: 5, failed: [5] }, "the slice that could not start is the fifth, whatever the timing");
-  assert.deepEqual(outcome.sliceFailures.map((failure) => [failure.slice, failure.files.length]), [[5, 1]]);
+  assert.equal(factory.reviewerPrompts.length, SLICE_FANOUT_CONCURRENCY, "the first wave ran; the slices freed workers picked up were not started");
+  assert.ok(sliceLinesOf(events).some((message) => /^slice \d\/10: not started — token budget exhausted \(/.test(message)));
+  assert.equal(sliceLinesOf(events).length, 10, "eight started, two did not");
+  assert.deepEqual(outcome.rounds[0].slices, { total: 10, failed: [9, 10] }, "the slices that could not start are the last two, whatever the timing");
+  assert.deepEqual(outcome.sliceFailures.map((failure) => [failure.slice, failure.files.length]), [[9, 2], [10, 1]]);
   assert.match(outcome.sliceFailures[0].error, /^not started: token budget exhausted \(/);
-  // The ceiling is final: the slices that ran completed, the fifth's diff is left unread, and the budget refuses the pass that would deliver it.
-  assert.deepEqual(outcome.rounds[0].coverage, coverage(9, 8));
+  // The ceiling is final: the slices that ran completed, the last two's diff is left unread, and the budget refuses the pass that would deliver it.
+  assert.deepEqual(outcome.rounds[0].coverage, coverage(19, 16));
   assert.deepEqual(passEvents(events), []);
   assert.equal(outcome.stoppedBecause, "reviewer signaled completion", "the exit reason keeps its precedence: completion outranks the ceiling");
   assert.equal(outcome.incomplete, true);
-  assert.equal(outcome.usage.totalTokens, 400);
+  assert.equal(outcome.usage.totalTokens, 800);
 });
 
 // ---------------------------------------------------------------------------
