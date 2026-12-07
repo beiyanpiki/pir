@@ -44,9 +44,10 @@ file, capped at 60 entries with an explicit remainder line (ADR 0004 Part IV). T
 is the projection `data.run.files[]` records, so the prompt cannot disagree with
 the run record. The reviewer is asked to account for every listed file before
 `finish_round` — investigated, or explicitly skipped with a stated reason in
-`coverage` — and a stated skip is a valid pass: no read is enforced, and
-coverage that omits a file is visible to the operator rather than fatal to the
-run.
+`coverage` — and a stated skip is a valid pass: no read is enforced in a
+discovery round, and coverage that omits a file is visible to the operator
+rather than fatal to the run.
+What discovery leaves unread is not lost, though: a hunk no session received is delivered to a session by a coverage pass (next section), and a pass must read each delivered hunk's region at head before it may finish.
 
 Built-in filesystem reads and codegraph queries are navigation aids. They can
 reflect a different revision, so pinned reads are needed to support a claim
@@ -118,6 +119,7 @@ ends when discovery is complete and the queue is empty, a budget or report
 limit is reached, or two consecutive rounds produce no new information. An
 empty discovery result can continue if the reviewer requests another pass and
 the limits allow it.
+Coverage passes sit outside that count (ADR 0025). Whenever the loop would stop with an empty queue, no budget spent and diff hunks still unread, it runs one more round instead: a fresh reviewer session that receives the next unread hunks inline — at most 40 hunks and 24,000 characters a pass, change-set file order, a hunk too large for one pass continued by later passes at line granularity until its last lines land — and must read each delivered hunk's region at head before `finish_round` is accepted. Passes repeat until the diff is covered, so a run with passes can report more rounds than `--max-rounds`; an exhausted `--max-tokens` or wall-clock budget, the `--max-findings` cap and a pending verification queue still stop them. A pass never clears the reviewer's completion signal or its request for another round, and `incomplete` keeps its meaning.
 
 Later discovery sessions receive bounded summaries and code-only verification
 feedback. Historical issue decisions stay verifier-only. Feedback from a

@@ -98,7 +98,10 @@ Usage:
   find: `Find options:
   --base <ref>        base ref (default: HEAD^)
   --head <ref>        head ref (default: HEAD)
-  --max-rounds <n>    discovery/verification loop rounds (default 2)
+  --max-rounds <n>    discovery/verification loop rounds (default 2);
+                      coverage passes that deliver still-unread diff hunks
+                      are scheduled separately, until the diff is covered or
+                      a budget stops them
   --max-tokens <n>    optional whole-run token ceiling. There is no default
                       token ceiling: rounds and the findings cap bound the
                       run. A positive integer sets one hard whole-run ceiling

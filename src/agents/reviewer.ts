@@ -1,10 +1,11 @@
 import type { AgentSessionFactory, SessionUsage } from "./types.js";
 import { READONLY_BUILTIN_TOOLS } from "./types.js";
-import { auditReviewerPrompt, reviewerPrompt, type AngleDef, type UserBackgroundContext } from "./prompts.js";
+import { auditReviewerPrompt, reviewerPrompt, type AngleDef, type CoveragePassContext, type UserBackgroundContext } from "./prompts.js";
 import type { CandidateFinding } from "../findings/types.js";
 import type { RepoSnapshot } from "../changes/snapshot.js";
 import { changedFileSummary } from "../changes/change-set.js";
 import type { ReviewWorkUnit } from "../core/audit-planner.js";
+import { hunksUncoveredByReads } from "../core/change-coverage.js";
 import type { ToolContext } from "../tools/context.js";
 import type { SessionEventEmitter } from "../observability/run-events.js";
 import {
@@ -39,12 +40,15 @@ export interface ReviewerRoundResult {
   /** Audit mode: pinned head paths read during this session (coverage evidence). */
   readPaths?: string[];
   /**
-   * Change mode (coverage ledger): per-session coverage evidence — raw hunks paged from
-   * get_change and ranged head read_code windows. findIssues replays both
-   * into the run's shared ChangeCoverage; reads accumulate across rounds.
+   * Change mode (coverage ledger): per-session coverage evidence — the hunks
+   * whose raw diff lines this session received (paged from get_change,
+   * inlined whole by a listing, or delivered by a coverage pass) and ranged
+   * head read_code windows. `lines` is set only by a pass, for a hunk it
+   * delivered only in part. findIssues replays both into the run's shared
+   * ChangeCoverage; reads accumulate across rounds.
    */
   coverageEvidence?: {
-    hunks: Array<{ path: string; hunkIndex: number }>;
+    hunks: Array<{ path: string; hunkIndex: number; lines?: number }>;
     reads: Array<{ path: string; range: { startLine: number; endLine: number | null } }>;
   };
 }
@@ -54,7 +58,7 @@ export class ReviewerRoundError extends Error {
   readonly candidates: CandidateFinding[];
   readonly usage?: SessionUsage;
   /** coverage ledger: the failed session's coverage evidence, so its reads still land. */
-  readonly coverageEvidence?: { hunks: Array<{ path: string; hunkIndex: number }>; reads: Array<{ path: string; range: { startLine: number; endLine: number | null } }> };
+  readonly coverageEvidence?: { hunks: Array<{ path: string; hunkIndex: number; lines?: number }>; reads: Array<{ path: string; range: { startLine: number; endLine: number | null } }> };
   /** Angle fan-out: candidates were merged across parallel angles, so recovery must dedup with the same cross-angle relaxation (dogfood F-140). */
   readonly crossAngle: boolean;
 
@@ -62,7 +66,7 @@ export class ReviewerRoundError extends Error {
     cause: unknown,
     candidates: CandidateFinding[],
     usage?: SessionUsage,
-    coverageEvidence?: { hunks: Array<{ path: string; hunkIndex: number }>; reads: Array<{ path: string; range: { startLine: number; endLine: number | null } }> },
+    coverageEvidence?: { hunks: Array<{ path: string; hunkIndex: number; lines?: number }>; reads: Array<{ path: string; range: { startLine: number; endLine: number | null } }> },
     options?: { crossAngle?: boolean },
   ) {
     super(cause instanceof Error ? cause.message : String(cause), { cause });
@@ -123,9 +127,17 @@ export interface ReviewerDeps {
   known?: readonly CandidateFinding[];
   /** Audit mode: current-state review of one work unit (no diff attribution). */
   audit?: ReviewerAuditScope;
+  /**
+   * ADR 0025: this session is a coverage pass and receives these unread
+   * hunks inline. Change mode only; never combined with `audit` or `angle`.
+   */
+  coveragePass?: CoveragePassContext;
   /** Live observation tap for this round's session (web UI). */
   onSessionEvent?: SessionEventEmitter;
 }
+
+/** ADR 0025: a coverage pass refuses finish_round at most this often, so a session that will not read cannot loop. */
+const COVERAGE_PASS_MAX_READ_REFUSALS = 2;
 
 /**
  * One reviewer round: a fresh isolated session explores the target and must
@@ -143,13 +155,14 @@ export async function runReviewerRound(deps: ReviewerDeps): Promise<ReviewerRoun
   };
   const outcome: RoundOutcome = { summary: "", nextFocus: [], needsMoreRounds: false, submitted: false };
   const readPaths = new Set<string>();
-  const hunkReads: Array<{ path: string; hunkIndex: number }> = [];
+  const hunkReads: Array<{ path: string; hunkIndex: number; lines?: number }> = [];
   const headReads: Array<{ path: string; range: { startLine: number; endLine: number | null } }> = [];
   // The observer is per-session: only this session's pinned head reads count
   // toward this unit's coverage evidence. Change mode (coverage ledger) additionally
-  // records raw hunk pages and ranged head reads; the range-less observer
-  // calls (readReviewFile availability, collector evidence snapshots) are
-  // not reads for the change ledger.
+  // records the hunks whose raw diff lines get_change returned to this
+  // session (paged, or inlined whole by a listing) and ranged head reads; the
+  // range-less observer calls (readReviewFile availability, collector
+  // evidence snapshots) are not reads for the change ledger.
   const sessionCtx: ToolContext = deps.audit
     ? { ...deps.ctx, readObserver: (path, revision) => { if (revision === "head") readPaths.add(path); } }
     : {
@@ -159,6 +172,23 @@ export async function runReviewerRound(deps: ReviewerDeps): Promise<ReviewerRoun
         },
         hunkObserver: (path, hunkIndex) => hunkReads.push({ path, hunkIndex }),
       };
+  // ADR 0025: the hunks a coverage pass delivers inline, as ledger entries.
+  const deliveredHunks = deps.coveragePass
+    ? deps.coveragePass.files.flatMap((file) => file.hunks.map((hunk) => ({ path: file.path, hunkIndex: hunk.hunkIndex, lines: hunk.lines.length, newStart: hunk.newStart, newLineCount: hunk.newLineCount })))
+    : [];
+  // Audit mode's completion check, applied to a pass: the round may end only
+  // once this session has read every delivered hunk's new-side region at
+  // head — diff lines delivered are not code the model opened. At most two
+  // refusals: the third finish_round is accepted, because a session that
+  // will not read must not loop (the delivered hunks are covered regardless).
+  let readRefusals = 0;
+  const coveragePassGuard = (): string | null => {
+    if (readRefusals >= COVERAGE_PASS_MAX_READ_REFUSALS) return null;
+    const unread = hunksUncoveredByReads(deliveredHunks, headReads);
+    if (unread.length === 0) return null;
+    readRefusals += 1;
+    return `Coverage pass incomplete: the new-side regions of delivered hunks in these files were not read at head in this session: ${unread.join(", ")}. Read each region with read_code (revision head), then call finish_round again.`;
+  };
 
   const tools = [
     ...(deps.audit
@@ -172,7 +202,7 @@ export async function runReviewerRound(deps: ReviewerDeps): Promise<ReviewerRoun
     createFindReferencesTool(sessionCtx),
     ...createMemoryTools(sessionCtx),
     createRecordCandidateTool(sessionCtx, collector, deps.round),
-    createFinishRoundTool(outcome),
+    createFinishRoundTool(outcome, deps.coveragePass ? { guard: coveragePassGuard } : {}),
   ];
 
   const session = await deps.factory.createSession({
@@ -231,7 +261,17 @@ export async function runReviewerRound(deps: ReviewerDeps): Promise<ReviewerRoun
           // ADR 0004 Part IV: the same change-set projection the envelope and the
           // manifest carry — the reviewer gets the map, not just the diff.
           ...(sessionCtx.changeSet ? { changedFiles: sessionCtx.changeSet.files.map(changedFileSummary) } : {}),
+          // ADR 0025: a pass carries its delivered hunks in the prompt itself.
+          ...(deps.coveragePass ? { coveragePass: deps.coveragePass } : {}),
         });
+    // ADR 0025: the delivered hunks reach the session with this prompt, so
+    // from here on they are paged-hunk evidence, exactly like a get_change
+    // page — a session that fails afterwards still delivered them (F-122
+    // replay). createSession throwing above never gets here: a prompt that
+    // was never sent covers nothing. Each entry carries its line count: a
+    // pass that delivered only a leading slice of a hunk must not cover the
+    // whole of it (ADR 0025).
+    for (const { path, hunkIndex, lines } of deliveredHunks) hunkReads.push({ path, hunkIndex, lines });
     deps.onSessionEvent?.sessionStarted(prompt);
     await session.prompt(prompt);
     assistantText = session.getLastAssistantText() ?? "";

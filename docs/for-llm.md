@@ -245,7 +245,7 @@ Limits:
 | Option | Default / meaning |
 | --- | --- |
 | `--max-findings N` | `10`; confirmed plus uncertain reports; ceiling, not target |
-| `--max-rounds N` | `2` for `find`; includes verification-only rounds |
+| `--max-rounds N` | `2` for `find`; includes verification-only rounds. Coverage passes are scheduled separately — see the coverage ledger below |
 | `--max-tokens N` | no default token ceiling for `find` or `audit`: an absent flag and `unlimited` are equivalent, and rounds and the findings cap bound the run. A numeric `N` sets one hard whole-run ceiling in measured total tokens, checked between sessions; it also refuses new verifier admissions mid-drain, leaving pending candidates unverified, and the stop is recorded in `stoppedBecause` (and `budgetStop` in the run manifest) with `incomplete` computed as usual. A remote run follows the executing server's version, so pass `unlimited` explicitly against a server that still applies the removed defaults. The Gitea PR-review webhook lane cannot pass the flag on a command line: its reviews run with no token ceiling unless the trigger policy sets `maxTokens` |
 | `--model-timeout N` | per-task model request timeout in seconds, including reviewer and verifier requests; `0` requests Pi's disabled setting, omitted uses Pi's default |
 | `--verify-concurrency N` | `1` (serial); parallel verifier sessions per verification drain, 1–8; `PIR_VERIFY_CONCURRENCY` env when the flag is absent |
@@ -718,11 +718,10 @@ The change-mode run manifest (and each round record in it) carries a
 coverage ledger: `changeCoverage` with `hunksTotal`/`hunksCovered`,
 `filesTotal`/`filesCovered`, and a per-file `files` list (capped at 200).
 A hunk counts when its raw diff lines reach the session through `get_change` — paged with `path` + `hunkIndex`, or inlined whole by the file overview or the hunk-index listing — or through a head-revision `read_code` window intersecting its new-side interval; body-less listings and mechanically collected candidate evidence never count.
-Coverage never gates, suppresses, or
-drops findings; the one interventional behavior: when the
-reviewer signals completion while hunks remain unread, change mode spends at
-most one forced follow-up round with a focus entry listing the unread hunks —
-budget rounds and the findings cap permitting.
+Coverage never gates, suppresses, or drops findings. Its one interventional behavior is the coverage pass (ADR 0025): whenever change mode is about to stop with no candidate pending and no budget spent — the reviewer signaled completion, or the round limit or convergence ended discovery — and diff hunks are still unread, it schedules a pass instead of stopping.
+A pass is one fresh reviewer session whose prompt inlines the next unread hunks as raw diff lines, in change-set file order: at most 40 hunks and 24,000 characters per pass. A hunk too large for one pass is continued at line granularity — one pass delivers its leading lines, the next resumes at the first line still undelivered — and counts as covered only once its last lines land. Any other delivered hunk counts as covered the moment that session was prompted, whether the session then succeeds or fails.
+The pass must read each delivered hunk's new-side region at head before `finish_round` is accepted (refused at most twice per session; a hunk with no new-side lines is exempt). Passes repeat until the diff is covered. They are not limited by `--max-rounds`, so a run with passes can report more rounds than the flag allows; they never start once an explicit `--max-tokens` or wall-clock budget is exhausted, the `--max-findings` cap is reached, or candidates are still waiting for verification.
+A pass never clears the reviewer's completion signal or its request for another round, a failed pass fails the run like any reviewer round, and coverage still never makes a run `incomplete`. In the run manifest each pass round carries `coveragePass: true` in `rounds[]`, its session ref carries it in `sessions[]`, and its transcript is `reviewer-rN-coverage.json`; progress reports `coverage pass N: delivering K unread diff hunk(s) across F file(s) (B of T unread)`.
 
 `PIR_REMOTE_TIMEOUT` covers execution/bundle requests and job status requests;
 it is not an overall asynchronous job deadline. Memory sync instead uses its

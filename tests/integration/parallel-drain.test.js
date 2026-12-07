@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import path from "node:path";
 import { findIssues, auditIssues } from "../../dist/core/supervisor.js";
 import { createAppContext } from "../../dist/app/context.js";
-import { createTempGitRepo, submitVerdictWithEvidence } from "../fixtures/helpers.js";
+import { createTempGitRepo, readWholeDiff, submitVerdictWithEvidence } from "../fixtures/helpers.js";
 import { readFileSync } from "node:fs";
 
 /**
@@ -97,6 +97,9 @@ function candidates(count) {
 
 function reviewerRecording(candidatesList, { needsMoreRounds = false } = {}) {
   return async (tool) => {
+    // Reads the diff first (ADR 0025): this fixture is about the drain, and a
+    // reviewer that completes over unread hunks now gets a coverage pass.
+    await readWholeDiff(tool);
     for (const candidate of candidatesList) {
       await tool("record_candidate").execute({
         title: candidate.title,

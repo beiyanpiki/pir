@@ -211,6 +211,7 @@ results carry `run.maxFindings` (`null` when unlimited) plus an explicit
 `run.maxFindingsMode` of `capped` or `unlimited`. `--max-rounds` applies to
 change reviews; audits are bounded by work units and the optional
 `--max-tokens` budget, with no default token ceiling. `find` has no default token ceiling either (ADR 0006, as amended): an absent `--max-tokens` and `--max-tokens unlimited` both mean no ceiling, and rounds and the findings cap still bound the run. `--max-tokens N` sets one hard whole-run ceiling in measured total tokens; it is checked between sessions and also refuses new verifier admissions, so pending candidates stay unverified. The stop is reported in `stoppedBecause` and leaves the usual `incomplete` (exit 3 under `--fail-on`).
+Coverage passes are scheduled outside `--max-rounds`: when a change review is about to stop with diff hunks that no reviewer session read, `find` runs further reviewer sessions that deliver those hunks inline until the diff is covered or an exhausted `--max-tokens`/wall-clock budget, the `--max-findings` cap or a pending verification queue stops them (ADR 0025).
 `--plugins auto` is the default; use `--plugins none` or a comma separated
 list of built-in packs to override detection. The shipped Frontend, Go and
 TypeScript packs support both modes; the frontend pack auto-activates on

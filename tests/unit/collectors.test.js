@@ -107,6 +107,43 @@ test("finish_round validates before mutation and defaults optional structured su
   assert.deepEqual(another.coverage, ["counter.ts"]);
 });
 
+test("finish_round guard: a speaking guard refuses without terminating; a silent one lets the round end", async () => {
+  const outcome = { summary: "", nextFocus: [], needsMoreRounds: false, submitted: false };
+  const valid = { summary: "Inspected delivered arithmetic and callers", nextFocus: [], needsMoreRounds: false };
+  let message = "read the delivered regions first";
+  const tool = createFinishRoundTool(outcome, { guard: () => message });
+  // While the guard speaks the submission is refused as a correctable tool error: text only, no termination, no mutation.
+  const first = await tool.execute(valid);
+  assert.deepEqual(first, { text: "ERROR: read the delivered regions first" });
+  assert.deepEqual(await tool.execute(valid), first, "the refusal repeats and consumes nothing");
+  assert.deepEqual(outcome, { summary: "", nextFocus: [], needsMoreRounds: false, submitted: false });
+  // Once it is silent the same call ends the round exactly as an unguarded finish_round would.
+  message = null;
+  assert.equal((await tool.execute(valid)).terminate, true);
+  assert.deepEqual(outcome, { ...valid, submitted: true, coverage: [], unresolvedQuestions: [], blockers: [] });
+  // A submitted round stays submitted: that rule outranks the guard.
+  message = "speaking again";
+  assert.match((await tool.execute(valid)).text, /^ERROR: finish_round was already submitted\./);
+  // An empty string is silence too, and the option itself is optional.
+  const another = { summary: "", nextFocus: [], needsMoreRounds: false, submitted: false };
+  const quiet = createFinishRoundTool(another, { guard: () => "" });
+  assert.equal((await quiet.execute(valid)).terminate, true);
+  const plain = { summary: "", nextFocus: [], needsMoreRounds: false, submitted: false };
+  assert.equal((await createFinishRoundTool(plain).execute(valid)).terminate, true);
+});
+
+// The guard speaks before the parameters are read, so an incomplete round is told what it is missing even when its submission is also malformed.
+test("finish_round guard: the refusal outranks parameter validation, and validation still applies once the guard is silent", async () => {
+  const outcome = { summary: "", nextFocus: [], needsMoreRounds: false, submitted: false };
+  let speaking = true;
+  const tool = createFinishRoundTool(outcome, { guard: () => (speaking ? "read the delivered regions first" : null) });
+  const malformed = { summary: " ", nextFocus: [], needsMoreRounds: false };
+  assert.match((await tool.execute(malformed)).text, /^ERROR: read the delivered regions first$/);
+  speaking = false;
+  assert.match((await tool.execute(malformed)).text, /^ERROR: summary must be nonempty text/);
+  assert.deepEqual(outcome, { summary: "", nextFocus: [], needsMoreRounds: false, submitted: false });
+});
+
 test("submit_verdict rejects invalid confidence, rationale, enums and assessments atomically", async () => {
   const collector = {};
   const tool = createSubmitVerdictTool(collector, ["known", "second"]);

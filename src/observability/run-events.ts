@@ -458,6 +458,8 @@ export interface RunSessionRef {
   displayId?: string;
   /** Angle fan-out: the angle this reviewer session ran as. */
   angle?: string;
+  /** ADR 0025: this reviewer session was a coverage pass, delivering still-unread diff hunks inline. */
+  coveragePass?: true;
   /**
    * Angle fan-out: collector-assigned displayIds inside this session's transcript → the
    * supervisor-reassigned unique ids (parallel angle sessions collide on

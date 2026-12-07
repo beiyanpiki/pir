@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { ChangeCoverage } from "../../dist/core/change-coverage.js";
+import { ChangeCoverage, COVERAGE_PASS_MAX_CHARS, COVERAGE_PASS_MAX_HUNKS, hunksUncoveredByReads } from "../../dist/core/change-coverage.js";
 import { parseUnifiedDiff } from "../../dist/changes/diff.js";
 
 const PATCH = `diff --git a/src/a.ts b/src/a.ts
@@ -129,4 +129,278 @@ test("unreadHunks enumerates uncovered hunks in file order up to the limit (cove
   ]);
   assert.deepEqual(c.unreadHunks(1), [{ path: "src/a.ts", hunkIndex: 1 }]);
   assert.deepEqual(c.unreadHunks(0), []);
+});
+
+// ---------------------------------------------------------------------------
+// Coverage passes (ADR 0025): the planner walks the unread hunks and packs
+// them into bounded deliveries; the completion check is a pure function over
+// the same intersection rule the ledger counts by.
+// ---------------------------------------------------------------------------
+
+const BOUNDS = { maxChars: COVERAGE_PASS_MAX_CHARS, maxHunks: COVERAGE_PASS_MAX_HUNKS };
+
+/** One file's unified diff from its hunk bodies; every hunk carries a distinct section heading. */
+function fileDiff(path, bodies, { status = "modified" } = {}) {
+  const header = status === "added" ? "new file mode 100644\n--- /dev/null\n" : status === "deleted" ? "deleted file mode 100644\n" : "";
+  let old = 1;
+  let next = 1;
+  let text = `diff --git a/${path} b/${path}\n${header}--- ${status === "added" ? "/dev/null" : `a/${path}`}\n+++ ${status === "deleted" ? "/dev/null" : `b/${path}`}\n`;
+  bodies.forEach((lines, index) => {
+    const removed = lines.filter((line) => line.startsWith("-")).length;
+    const added = lines.filter((line) => line.startsWith("+")).length;
+    const kept = lines.length - removed - added;
+    text += `@@ -${old},${removed + kept} +${status === "deleted" ? 0 : next},${status === "deleted" ? 0 : added + kept} @@ part ${index}\n${lines.join("\n")}\n`;
+    old += removed + kept;
+    next += added + kept;
+  });
+  return text;
+}
+
+/** Characters one hunk costs a pass: its header and each raw line, one newline each. */
+const passChars = (hunk) => hunk.header.length + hunk.lines.reduce((sum, line) => sum + line.length + 1, 0);
+
+test("nextCoveragePass: the bounds are the shared 24,000-character tool-output cap and 40 hunks", () => {
+  assert.equal(COVERAGE_PASS_MAX_CHARS, 24_000);
+  assert.equal(COVERAGE_PASS_MAX_HUNKS, 40);
+});
+
+test("nextCoveragePass: null when every hunk is covered, and for a change with nothing to account", () => {
+  const c = coverage();
+  c.recordHunk("src/a.ts", 0);
+  c.recordRead("src/a.ts", { startLine: 12, endLine: 13 });
+  c.recordHunk("gone.ts", 0);
+  c.recordRead("new2.ts", { startLine: 1, endLine: 3 });
+  assert.deepEqual(c.counts(), { hunksTotal: 4, hunksCovered: 4, filesTotal: 3, filesCovered: 3 });
+  assert.equal(c.nextCoveragePass(BOUNDS), null);
+  assert.equal(coverage("diff --git a/old.ts b/renamed.ts\nsimilarity index 100%\nrename from old.ts\nrename to renamed.ts\n").nextCoveragePass(BOUNDS), null);
+});
+
+test("nextCoveragePass walks the unread hunks in file order then hunk index, skipping the covered ones", () => {
+  const c = coverage();
+  c.recordRead("src/a.ts", { startLine: 1, endLine: 4 });
+  const pass = c.nextCoveragePass(BOUNDS);
+  assert.deepEqual(pass, {
+    hunks: [
+      { path: "src/a.ts", hunkIndex: 1, header: "@@ -10,2 +12,2 @@ second", lines: ["-removed", "+replaced"], remainingLines: 0, offset: 0, newStart: 12, newLineCount: 2 },
+      { path: "gone.ts", hunkIndex: 0, header: "@@ -1,2 +0,0 @@", lines: ["-gone1", "-gone2"], remainingLines: 0, offset: 0, newStart: 0, newLineCount: 0 },
+      { path: "new2.ts", hunkIndex: 0, header: "@@ -1,2 +1,3 @@ rename-edit", lines: [" ctx", "+new line", " ctx2"], remainingLines: 0, offset: 0, newStart: 1, newLineCount: 3 },
+    ],
+    hunksTotal: 4, filesTotal: 3, unreadBefore: 3, unreadAfter: 0,
+  });
+  // Planning is read-only: nothing is covered until the session that received the hunks is replayed.
+  assert.equal(c.counts().hunksCovered, 1);
+  for (const hunk of pass.hunks) c.recordHunk(hunk.path, hunk.hunkIndex);
+  assert.equal(c.counts().hunksCovered, 4);
+  assert.equal(c.nextCoveragePass(BOUNDS), null);
+});
+
+test("nextCoveragePass packs by the character cap and stops at the first hunk that does not fit", () => {
+  // The four hunks cost 49, 43, 29 and 48 characters (header plus raw lines).
+  assert.deepEqual(coverage().nextCoveragePass(BOUNDS).hunks.map((hunk) => passChars(hunk)), [49, 43, 29, 48]);
+  const c = coverage();
+  c.recordRead("src/a.ts", { startLine: 1, endLine: 4 });
+  // 43 + 29 = 72 is exactly the next two: the third would cross the bound, so it opens the next pass.
+  const first = c.nextCoveragePass({ maxChars: 72, maxHunks: 40 });
+  assert.deepEqual(first.hunks.map((hunk) => [hunk.path, hunk.hunkIndex]), [["src/a.ts", 1], ["gone.ts", 0]]);
+  assert.equal(first.unreadBefore, 3);
+  assert.equal(first.unreadAfter, 1);
+  // One character less drops gone.ts#0 — a hunk is never split to make it fit.
+  assert.deepEqual(coverage().nextCoveragePass({ maxChars: 71, maxHunks: 40 }).hunks.map((hunk) => hunk.path), ["src/a.ts"]);
+  // The hunks the first pass delivered count once replayed, and the next pass starts where it stopped.
+  for (const hunk of first.hunks) c.recordHunk(hunk.path, hunk.hunkIndex);
+  const second = c.nextCoveragePass({ maxChars: 72, maxHunks: 40 });
+  assert.deepEqual(second.hunks.map((hunk) => [hunk.path, hunk.hunkIndex]), [["new2.ts", 0]]);
+  assert.equal(second.unreadBefore, 1);
+  assert.equal(second.unreadAfter, 0);
+  for (const hunk of second.hunks) c.recordHunk(hunk.path, hunk.hunkIndex);
+  assert.equal(c.nextCoveragePass({ maxChars: 72, maxHunks: 40 }), null);
+});
+
+test("nextCoveragePass packs by the hunk cap", () => {
+  const pass = coverage().nextCoveragePass({ maxChars: 24_000, maxHunks: 3 });
+  assert.deepEqual(pass.hunks.map((hunk) => [hunk.path, hunk.hunkIndex]), [["src/a.ts", 0], ["src/a.ts", 1], ["gone.ts", 0]]);
+  assert.equal(pass.unreadBefore, 4);
+  assert.equal(pass.unreadAfter, 1);
+  assert.deepEqual(coverage().nextCoveragePass({ maxChars: 24_000, maxHunks: 1 }).hunks.map((hunk) => [hunk.path, hunk.hunkIndex]), [["src/a.ts", 0]]);
+});
+
+/** A 25-line hunk whose lines cost 11 characters each, with a bound that admits exactly ten lines a pass. */
+function oversized(added = true) {
+  const body = Array.from({ length: 25 }, (_, i) => `${added ? "+" : "-"}line ${String(i).padStart(4, "0")}`);
+  const patch = fileDiff(added ? "src/gen.ts" : "src/gone.ts", [body], { status: added ? "added" : "deleted" });
+  const { header } = parseUnifiedDiff(patch).files[0].hunks[0];
+  return { body, ledger: coverage(patch), bound: { maxChars: header.length + 10 * 11, maxHunks: 40 } };
+}
+
+const delivered = (hunk) => [hunk.hunkIndex, hunk.offset, hunk.lines.length, hunk.remainingLines];
+
+test("nextCoveragePass delivers an oversized first hunk as a leading slice and ends the chunk there", () => {
+  // One hunk of 20 ten-character lines: whole, it is its header plus 20 x 11 characters.
+  const body = Array.from({ length: 20 }, (_, i) => `+line ${String(i).padStart(4, "0")}`);
+  assert.equal(body[0].length, 10);
+  const patch = fileDiff("src/big.ts", [body, ["+small"]], { status: "added" });
+  const c = coverage(patch);
+  const { header } = parseUnifiedDiff(patch).files[0].hunks[0];
+  const maxChars = header.length + 5 * 11; // exactly five whole lines fit
+  const pass = c.nextCoveragePass({ maxChars, maxHunks: 40 });
+  assert.equal(pass.hunks.length, 1, "the following small hunk is not read ahead into this pass");
+  const slice = pass.hunks[0];
+  assert.equal(slice.path, "src/big.ts");
+  assert.equal(slice.hunkIndex, 0);
+  assert.equal(slice.offset, 0);
+  assert.equal(slice.lines.length, 5);
+  assert.deepEqual(slice.lines, body.slice(0, 5));
+  assert.equal(slice.remainingLines, 15);
+  assert.equal(slice.newLineCount, 20);
+  assert.equal(passChars(slice), maxChars);
+  assert.equal(pass.unreadBefore, 2);
+  assert.equal(pass.unreadAfter, 2, "a hunk only partly delivered is still unread");
+  // The slice covers nothing yet: the ledger counts the delivered lines and waits for the rest.
+  c.recordHunk(slice.path, slice.hunkIndex, slice.lines.length);
+  assert.deepEqual(c.counts(), { hunksTotal: 2, hunksCovered: 0, filesTotal: 1, filesCovered: 0 });
+  // Under the same bound the next pass takes the next five lines.
+  assert.deepEqual(c.nextCoveragePass({ maxChars, maxHunks: 40 }).hunks.map(delivered), [[0, 5, 5, 10]]);
+  // Under a bound that fits, the next pass resumes at the first undelivered line and delivers the remainder whole.
+  const next = c.nextCoveragePass(BOUNDS);
+  assert.deepEqual(next.hunks.map(delivered), [[0, 5, 15, 0], [1, 0, 1, 0]]);
+  assert.deepEqual(next.hunks[0].lines, body.slice(5));
+  assert.equal(next.unreadBefore, 2);
+  assert.equal(next.unreadAfter, 0);
+  for (const hunk of next.hunks) c.recordHunk(hunk.path, hunk.hunkIndex, hunk.lines.length);
+  assert.deepEqual(c.counts(), { hunksTotal: 2, hunksCovered: 2, filesTotal: 1, filesCovered: 1 });
+  assert.equal(c.nextCoveragePass(BOUNDS), null);
+});
+
+test("nextCoveragePass continues an oversized hunk at line granularity: a 2.5x hunk completes in three passes", () => {
+  const { body, ledger: c, bound } = oversized();
+  // 25 lines at ten a pass: two full slices and a remainder of five.
+  assert.ok(bound.maxChars * 2.5 > body.reduce((sum, line) => sum + line.length + 1, 0));
+  const first = c.nextCoveragePass(bound);
+  assert.deepEqual(first.hunks.map(delivered), [[0, 0, 10, 15]]);
+  assert.deepEqual(first.hunks[0].lines, body.slice(0, 10));
+  assert.equal(first.unreadBefore, 1);
+  assert.equal(first.unreadAfter, 1);
+  c.recordHunk(first.hunks[0].path, 0, first.hunks[0].lines.length);
+  assert.deepEqual(c.counts(), { hunksTotal: 1, hunksCovered: 0, filesTotal: 1, filesCovered: 0 });
+  assert.deepEqual(c.unreadHunks(10), [{ path: "src/gen.ts", hunkIndex: 0 }]);
+  // The second pass resumes at the first undelivered line, with nothing repeated.
+  const second = c.nextCoveragePass(bound);
+  assert.deepEqual(second.hunks.map(delivered), [[0, 10, 10, 5]]);
+  assert.deepEqual(second.hunks[0].lines, body.slice(10, 20));
+  c.recordHunk(second.hunks[0].path, 0, second.hunks[0].lines.length);
+  assert.equal(c.counts().hunksCovered, 0, "two thirds delivered is not covered");
+  // The last pass delivers the remainder whole; only now is the hunk covered.
+  const third = c.nextCoveragePass(bound);
+  assert.deepEqual(third.hunks.map(delivered), [[0, 20, 5, 0]]);
+  assert.deepEqual(third.hunks[0].lines, body.slice(20));
+  assert.equal(third.unreadBefore, 1);
+  assert.equal(third.unreadAfter, 0);
+  c.recordHunk(third.hunks[0].path, 0, third.hunks[0].lines.length);
+  assert.deepEqual(c.counts(), { hunksTotal: 1, hunksCovered: 1, filesTotal: 1, filesCovered: 1 });
+  assert.equal(c.nextCoveragePass(bound), null);
+});
+
+test("nextCoveragePass: a deletion-only oversized hunk, which no head read can cover, still completes through continuation", () => {
+  const { ledger: c, bound } = oversized(false);
+  c.recordRead("src/gone.ts", { startLine: 1, endLine: null });
+  let passes = 0;
+  for (let pass = c.nextCoveragePass(bound); pass; pass = c.nextCoveragePass(bound)) {
+    passes += 1;
+    assert.equal(pass.hunks[0].newLineCount, 0);
+    assert.ok(passes <= 3, "the continuation must end");
+    c.recordHunk(pass.hunks[0].path, pass.hunks[0].hunkIndex, pass.hunks[0].lines.length);
+  }
+  assert.equal(passes, 3);
+  assert.deepEqual(c.counts(), { hunksTotal: 1, hunksCovered: 1, filesTotal: 1, filesCovered: 1 });
+});
+
+test("recordHunk: a get_change page, or a delivered count reaching the hunk's line count, covers a partly delivered hunk whole", () => {
+  const paged = oversized().ledger;
+  paged.recordHunk("src/gen.ts", 0, 10);
+  assert.equal(paged.counts().hunksCovered, 0);
+  paged.recordHunk("src/gen.ts", 0);
+  assert.equal(paged.counts().hunksCovered, 1, "a later page delivers what the pass left out");
+  const whole = oversized().ledger;
+  whole.recordHunk("src/gen.ts", 0, 10);
+  whole.recordHunk("src/gen.ts", 0, 25);
+  assert.equal(whole.counts().hunksCovered, 1, "a count at the hunk's line count is a whole delivery");
+  const ignored = oversized().ledger;
+  ignored.recordHunk("src/gen.ts", 0, 10);
+  ignored.recordHunk("src/gen.ts", 9, 5);
+  ignored.recordHunk("nope.ts", 0, 5);
+  assert.equal(ignored.counts().hunksCovered, 0, "an unknown hunk or path is still ignored");
+});
+
+test("nextCoveragePass: a single raw line longer than the cap is delivered truncated, and still counts", () => {
+  const long = `+${"x".repeat(99)}`;
+  const c = coverage(fileDiff("src/data.json", [[long]], { status: "added" }));
+  const pass = c.nextCoveragePass({ maxChars: 40, maxHunks: 40 });
+  const [slice] = pass.hunks;
+  assert.equal(slice.lines.length, 1, "the line is delivered, not withheld");
+  assert.equal(slice.lines[0].length, 40, "cut to the cap");
+  assert.ok(slice.lines[0].startsWith("+xxxxxxxxxx"), "the leading characters survive");
+  assert.match(slice.lines[0], /…\[line truncated\]$/, "the cut is visible in the line itself");
+  assert.equal(slice.remainingLines, 0, "no raw line was left out entirely");
+  c.recordHunk(slice.path, slice.hunkIndex, slice.lines.length);
+  assert.deepEqual(c.counts(), { hunksTotal: 1, hunksCovered: 1, filesTotal: 1, filesCovered: 1 }, "line granularity: the cut line is the hunk's one line, so the hunk is covered");
+  assert.equal(c.nextCoveragePass({ maxChars: 40, maxHunks: 40 }), null);
+  // The header plus the first line can exceed the cap while the line itself fits: then the whole line is delivered.
+  const fits = `+${"y".repeat(29)}`;
+  const whole = coverage(fileDiff("src/data.json", [[fits, "+next"]], { status: "added" })).nextCoveragePass({ maxChars: 40, maxHunks: 40 });
+  assert.deepEqual(whole.hunks[0].lines, [fits]);
+  assert.equal(whole.hunks[0].remainingLines, 1);
+  // The line after it is delivered by the next pass, which resumes at it.
+  const resumed = coverage(fileDiff("src/data.json", [[fits, "+next"]], { status: "added" }));
+  const firstSlice = resumed.nextCoveragePass({ maxChars: 40, maxHunks: 40 }).hunks[0];
+  resumed.recordHunk(firstSlice.path, firstSlice.hunkIndex, firstSlice.lines.length);
+  assert.equal(resumed.counts().hunksCovered, 0);
+  assert.deepEqual(resumed.nextCoveragePass({ maxChars: 40, maxHunks: 40 }).hunks.map(delivered), [[0, 1, 1, 0]]);
+});
+
+test("nextCoveragePass ignores change-filter-excluded and hunk-less files", () => {
+  const hunk = { oldStart: 1, oldLineCount: 1, newStart: 1, newLineCount: 1, header: "@@ -1 +1 @@", lines: ["+x"] };
+  const c = new ChangeCoverage({
+    files: [
+      { path: ".env", status: "added", hunks: [hunk], excluded: true, excludedReason: "secret path" },
+      { path: "renamed.ts", status: "renamed", oldPath: "old.ts", hunks: [] },
+      { path: "src/ok.ts", status: "modified", hunks: [hunk] },
+    ],
+  });
+  assert.deepEqual(c.nextCoveragePass(BOUNDS).hunks.map((hunk) => hunk.path), ["src/ok.ts"]);
+});
+
+test("hunksUncoveredByReads: a path is uncovered until a head read window intersects one of its hunks", () => {
+  const hunks = [{ path: "a.ts", newStart: 10, newLineCount: 5 }]; // new-side lines 10..14
+  assert.deepEqual(hunksUncoveredByReads(hunks, []), ["a.ts"]);
+  assert.deepEqual(hunksUncoveredByReads(hunks, [{ path: "a.ts", range: { startLine: 1, endLine: 9 } }]), ["a.ts"], "ending one line early misses");
+  assert.deepEqual(hunksUncoveredByReads(hunks, [{ path: "a.ts", range: { startLine: 1, endLine: 10 } }]), [], "a read ending on the hunk's first line touches it");
+  assert.deepEqual(hunksUncoveredByReads(hunks, [{ path: "a.ts", range: { startLine: 14, endLine: 20 } }]), [], "so does one starting on its last line");
+  assert.deepEqual(hunksUncoveredByReads(hunks, [{ path: "a.ts", range: { startLine: 15, endLine: 20 } }]), ["a.ts"]);
+  assert.deepEqual(hunksUncoveredByReads(hunks, [{ path: "b.ts", range: { startLine: 1, endLine: 100 } }]), ["a.ts"], "another file's read does not count");
+});
+
+test("hunksUncoveredByReads: an open-ended read covers to the end of the file", () => {
+  assert.deepEqual(hunksUncoveredByReads([{ path: "a.ts", newStart: 10, newLineCount: 5 }], [{ path: "a.ts", range: { startLine: 10, endLine: null } }]), []);
+  assert.deepEqual(hunksUncoveredByReads([{ path: "a.ts", newStart: 10, newLineCount: 5 }], [{ path: "a.ts", range: { startLine: 11, endLine: null } }]), []);
+});
+
+test("hunksUncoveredByReads: deletion-only hunks have no head region and are exempt", () => {
+  assert.deepEqual(hunksUncoveredByReads([{ path: "gone.ts", newStart: 0, newLineCount: 0 }], []), []);
+  // Mixed file: the deleted-side hunk is exempt, the one with new-side lines still asks for its read.
+  const hunks = [{ path: "m.ts", newStart: 0, newLineCount: 0 }, { path: "m.ts", newStart: 30, newLineCount: 2 }];
+  assert.deepEqual(hunksUncoveredByReads(hunks, []), ["m.ts"]);
+  assert.deepEqual(hunksUncoveredByReads(hunks, [{ path: "m.ts", range: { startLine: 30, endLine: 31 } }]), []);
+});
+
+test("hunksUncoveredByReads lists each uncovered path once, in first-mention order", () => {
+  const hunks = [
+    { path: "a.ts", newStart: 1, newLineCount: 2 },
+    { path: "b.ts", newStart: 1, newLineCount: 2 },
+    { path: "a.ts", newStart: 50, newLineCount: 2 },
+    { path: "c.ts", newStart: 1, newLineCount: 2 },
+  ];
+  assert.deepEqual(hunksUncoveredByReads(hunks, []), ["a.ts", "b.ts", "c.ts"]);
+  assert.deepEqual(hunksUncoveredByReads(hunks, [{ path: "a.ts", range: { startLine: 1, endLine: 2 } }]), ["b.ts", "a.ts", "c.ts"], "one hunk read does not cover the file; the path resurfaces at its still-unread hunk");
+  assert.deepEqual(hunksUncoveredByReads(hunks, [{ path: "a.ts", range: { startLine: 1, endLine: 2 } }, { path: "a.ts", range: { startLine: 50, endLine: 51 } }]), ["b.ts", "c.ts"]);
+  assert.deepEqual(hunksUncoveredByReads([], [{ path: "a.ts", range: { startLine: 1, endLine: 2 } }]), []);
 });
