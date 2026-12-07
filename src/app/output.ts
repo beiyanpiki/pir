@@ -108,6 +108,8 @@ export function renderFindResultText(input: {
   /** Q4: effective --min-confidence threshold with `lowConfidenceFindings`. */
   minConfidence?: number;
   lowConfidenceFindings?: FindingView[];
+  /** ADR 0027: the slices of the fan-out whose review did not complete — named one line each, since their diff was covered by coverage passes but no session investigated it. */
+  sliceFailures?: ReadonlyArray<{ slice: number; files: readonly string[]; error: string }>;
 }): string {
   const lines: string[] = [];
   if (input.degraded) {
@@ -124,6 +126,9 @@ export function renderFindResultText(input: {
   lines.push(`stopped: ${input.stoppedBecause}`);
   if (input.runVerdict) lines.push(`run verdict: ${input.runVerdict}`);
   if (input.incomplete) lines.push("review incomplete: remaining work or verification errors; this is not a clean review");
+  for (const failure of input.sliceFailures ?? []) {
+    lines.push(`slice ${failure.slice} not reviewed (${failure.files.join(", ")}): ${failure.error} — its diff reached coverage passes only`);
+  }
   if (input.pendingCandidates) {
     lines.push(`pending: ${input.pendingCandidates} candidates were not verified; inspect with findings list --status candidate`);
   }

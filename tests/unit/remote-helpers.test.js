@@ -18,7 +18,7 @@ import {
   resolveRemoteTimeoutSeconds,
 } from "../../dist/cli/remote-fetch.js";
 import { jobStatusReporter } from "../../dist/cli/jobs.js";
-import { anglesFlag, maxFindingsFlag, minConfidenceFlag, verifierModelFlag } from "../../dist/cli/executor.js";
+import { anglesFlag, maxFindingsFlag, minConfidenceFlag, slicesFlag, verifierModelFlag } from "../../dist/cli/executor.js";
 
 const BASE = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const HEAD = "9999999999999999999999999999999999999999";
@@ -607,4 +607,16 @@ test("anglesFlag: comma ids, all expansion, validation (angle fan-out)", () => {
   assert.throws(() => anglesFlag(new Map([["--angles", "correctness,nope"]])), /nope/);
   assert.throws(() => anglesFlag(new Map([["--angles", true]])), UsageError);
   assert.throws(() => anglesFlag(new Map([["--angles", "  "]])), UsageError);
+});
+
+test("slicesFlag: auto and off, absent left to the default, anything else a usage error (ADR 0027)", () => {
+  assert.equal(slicesFlag(new Map()), undefined, "an absent flag is the supervisor's default, not a value of its own");
+  assert.equal(slicesFlag(new Map([["--slices", "auto"]])), "auto");
+  assert.equal(slicesFlag(new Map([["--slices", "off"]])), "off");
+  assert.equal(slicesFlag(new Map([["--slices", " off "]])), "off", "surrounding space is not part of the value");
+  assert.throws(() => slicesFlag(new Map([["--slices", "on"]])), /invalid --slices: "on" \("auto" or "off"\)/);
+  assert.throws(() => slicesFlag(new Map([["--slices", "AUTO"]])), /invalid --slices: "AUTO"/, "the two values are spelled exactly");
+  assert.throws(() => slicesFlag(new Map([["--slices", "auto,off"]])), /invalid --slices/);
+  assert.throws(() => slicesFlag(new Map([["--slices", ""]])), /invalid --slices: "" /);
+  assert.throws(() => slicesFlag(new Map([["--slices", true]])), /invalid --slices: a value is required \("auto" or "off"\)/);
 });
