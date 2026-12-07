@@ -24,8 +24,9 @@ and [`docs/for-llm.md`](../for-llm.md).
 | [0023](0023-gitea-pr-webhook-integration.md) | Gitea PR-review webhook integration on `pir serve` | accepted |
 | [0024](0024-parallel-server-reviews.md) | Bounded parallel review admission on `pir serve` | accepted |
 | [0025](0025-coverage-passes.md) | Coverage passes — delivering unread diff hunks until the change is covered | accepted |
+| [0026](0026-structural-map-of-the-change.md) | Structural map of the change | accepted |
 
-New records take the next unused number — currently **0026**. Numbers are
+New records take the next unused number — currently **0027**. Numbers are
 never reused: a superseded decision is marked as such in its own file and
 linked from the replacement, and a rejected one stays with its revisit
 conditions.
