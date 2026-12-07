@@ -1,6 +1,6 @@
 import type { AgentSessionFactory, SessionUsage } from "./types.js";
 import { READONLY_BUILTIN_TOOLS } from "./types.js";
-import { auditReviewerPrompt, reviewerPrompt, type AngleDef, type CoveragePassContext, type UserBackgroundContext } from "./prompts.js";
+import { auditReviewerPrompt, reviewerPrompt, type AngleDef, type CoveragePassContext, type SliceContext, type UserBackgroundContext } from "./prompts.js";
 import type { StructureContext } from "../core/change-structure.js";
 import type { CandidateFinding } from "../findings/types.js";
 import type { RepoSnapshot } from "../changes/snapshot.js";
@@ -44,9 +44,9 @@ export interface ReviewerRoundResult {
    * Change mode (coverage ledger): per-session coverage evidence — the hunks
    * whose raw diff lines this session received (paged from get_change,
    * inlined whole by a listing, or delivered by a coverage pass) and ranged
-   * head read_code windows. `lines` is set only by a pass, for a hunk it
-   * delivered only in part. findIssues replays both into the run's shared
-   * ChangeCoverage; reads accumulate across rounds.
+   * head read_code windows. `lines` is set only by a pass or a slice
+   * session, for a hunk it delivered only in part. findIssues replays both
+   * into the run's shared ChangeCoverage; reads accumulate across rounds.
    */
   coverageEvidence?: {
     hunks: Array<{ path: string; hunkIndex: number; lines?: number }>;
@@ -140,11 +140,22 @@ export interface ReviewerDeps {
    * hunks inline. Change mode only; never combined with `audit` or `angle`.
    */
   coveragePass?: CoveragePassContext;
+  /**
+   * ADR 0027: this session is one slice of a large change. It owns the
+   * slice's files and receives their diff inline, delivered the way a
+   * coverage pass delivers hunks — so a slice's delivered hunks are ledger
+   * evidence from the moment the session is prompted, and its `finish_round`
+   * is refused until every delivered hunk's region was read at head. A slice
+   * session has the ordinary reviewer tool set and nothing more: it cannot
+   * spawn a session, which is what keeps the fan-out one level deep.
+   * Change mode only; never combined with `audit`, `angle` or `coveragePass`.
+   */
+  slice?: SliceContext;
   /** Live observation tap for this round's session (web UI). */
   onSessionEvent?: SessionEventEmitter;
 }
 
-/** ADR 0025: a coverage pass refuses finish_round at most this often, so a session that will not read cannot loop. */
+/** ADR 0025: a coverage pass refuses finish_round at most this often, so a session that will not read cannot loop. A slice session shares the bound (ADR 0027). */
 const COVERAGE_PASS_MAX_READ_REFUSALS = 2;
 
 /**
@@ -153,6 +164,14 @@ const COVERAGE_PASS_MAX_READ_REFUSALS = 2;
  * mode reviews the base..head diff; audit mode reviews one snapshot unit.
  */
 export async function runReviewerRound(deps: ReviewerDeps): Promise<ReviewerRoundResult> {
+  // A slice session is never an angle session and never a coverage pass: the
+  // supervisor never combines them, and a combination that slipped through
+  // would hand one session two owners of its prompt.
+  if (deps.slice && (deps.audit || deps.angle || deps.coveragePass)) {
+    throw new Error("a slice session cannot also be an audit, an angle session or a coverage pass");
+  }
+  // The hunks a pass or a slice delivers inline, grouped by file.
+  const delivered = deps.coveragePass?.files ?? deps.slice?.delivery;
   const collector: CandidateCollector = {
     candidates: [],
     // ADR 0004 Part III: the hint baseline is prior-round knowledge as of round start,
@@ -180,22 +199,23 @@ export async function runReviewerRound(deps: ReviewerDeps): Promise<ReviewerRoun
         },
         hunkObserver: (path, hunkIndex) => hunkReads.push({ path, hunkIndex }),
       };
-  // ADR 0025: the hunks a coverage pass delivers inline, as ledger entries.
-  const deliveredHunks = deps.coveragePass
-    ? deps.coveragePass.files.flatMap((file) => file.hunks.map((hunk) => ({ path: file.path, hunkIndex: hunk.hunkIndex, lines: hunk.lines.length, newStart: hunk.newStart, newLineCount: hunk.newLineCount })))
+  // ADR 0025: the hunks a coverage pass delivers inline, as ledger entries; a slice session's delivered hunks (ADR 0027) are recorded the same way.
+  const deliveredHunks = delivered
+    ? delivered.flatMap((file) => file.hunks.map((hunk) => ({ path: file.path, hunkIndex: hunk.hunkIndex, lines: hunk.lines.length, newStart: hunk.newStart, newLineCount: hunk.newLineCount })))
     : [];
-  // Audit mode's completion check, applied to a pass: the round may end only
-  // once this session has read every delivered hunk's new-side region at
-  // head — diff lines delivered are not code the model opened. At most two
-  // refusals: the third finish_round is accepted, because a session that
-  // will not read must not loop (the delivered hunks are covered regardless).
+  // Audit mode's completion check, applied to a pass and to a slice: the round
+  // may end only once this session has read every delivered hunk's new-side
+  // region at head — diff lines delivered are not code the model opened. At
+  // most two refusals: the third finish_round is accepted, because a session
+  // that will not read must not loop (the delivered hunks are covered
+  // regardless).
   let readRefusals = 0;
-  const coveragePassGuard = (): string | null => {
+  const readGuard = (): string | null => {
     if (readRefusals >= COVERAGE_PASS_MAX_READ_REFUSALS) return null;
     const unread = hunksUncoveredByReads(deliveredHunks, headReads);
     if (unread.length === 0) return null;
     readRefusals += 1;
-    return `Coverage pass incomplete: the new-side regions of delivered hunks in these files were not read at head in this session: ${unread.join(", ")}. Read each region with read_code (revision head), then call finish_round again.`;
+    return `${deps.slice ? `Slice ${deps.slice.index}` : "Coverage pass"} incomplete: the new-side regions of delivered hunks in these files were not read at head in this session: ${unread.join(", ")}. Read each region with read_code (revision head), then call finish_round again.`;
   };
 
   const tools = [
@@ -210,7 +230,7 @@ export async function runReviewerRound(deps: ReviewerDeps): Promise<ReviewerRoun
     createFindReferencesTool(sessionCtx),
     ...createMemoryTools(sessionCtx),
     createRecordCandidateTool(sessionCtx, collector, deps.round),
-    createFinishRoundTool(outcome, deps.coveragePass ? { guard: coveragePassGuard } : {}),
+    createFinishRoundTool(outcome, delivered ? { guard: readGuard } : {}),
   ];
 
   const session = await deps.factory.createSession({
@@ -273,6 +293,8 @@ export async function runReviewerRound(deps: ReviewerDeps): Promise<ReviewerRoun
           ...(deps.structure ? { structure: deps.structure } : {}),
           // ADR 0025: a pass carries its delivered hunks in the prompt itself.
           ...(deps.coveragePass ? { coveragePass: deps.coveragePass } : {}),
+          // ADR 0027: so does a slice — its own files' diff, and the files it owns.
+          ...(deps.slice ? { slice: deps.slice } : {}),
         });
     // ADR 0025: the delivered hunks reach the session with this prompt, so
     // from here on they are paged-hunk evidence, exactly like a get_change
