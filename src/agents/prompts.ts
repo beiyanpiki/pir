@@ -335,7 +335,7 @@ const COVERAGE_PASS_PROCESS_LINES = [
 const STRUCTURE_HEADER =
   "STRUCTURAL MAP OF THIS CHANGE (from the unpinned codegraph index: navigation, not evidence — confirm every line with pinned read_code at head; an absent entry proves nothing)";
 const STRUCTURE_LEGEND =
-  "How to read it: `<path>: <symbol> [kind] :start-end (hunks i,j)` is a definition this change touches, at head lines; `← path:line name` is a caller of it at its call-site line. A changed symbol's contract — signature, invariants, data shape — must hold at every site that reaches it: read the changed sites first (they are this change's cross-file contract), then the unchanged ones that could break. Widen with find_symbol, then find_callers / find_references, when the map is silent for a symbol you care about.";
+  "How to read it: `<path>: <symbol> [kind] :start-end (hunks i,j)` is a definition this change touches, at head lines; `← path:line name` is a caller of it at its call-site line (an import or type reference counts as a caller and is named by its file). A changed symbol's contract — signature, invariants, data shape — must hold at every site that reaches it: read the changed sites first (they are this change's cross-file contract), then the unchanged ones that could break. Widen with find_symbol, then find_callers / find_references, when the map is silent for a symbol you care about.";
 
 /** Sections are joined with a blank line, so the separator is part of what `maxChars` bounds. */
 const STRUCTURE_SEPARATOR = "\n\n";

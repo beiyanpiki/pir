@@ -816,7 +816,7 @@ test("structureLines: one line per changed file with the exact symbol and site s
   assert.equal(lines[0], "STRUCTURAL MAP OF THIS CHANGE (from the unpinned codegraph index: navigation, not evidence — confirm every line with pinned read_code at head; an absent entry proves nothing)");
   assert.equal(lines[1], "src/core/change-coverage.ts: ChangeCoverage [class] :52-138 (hunks 0-3); recordRead [method] :79-85 (hunk 2) ← src/core/supervisor.ts:689 findIssues; src/core/supervisor.ts:920 findIssues");
   assert.equal(lines[2], "src/core/supervisor.ts: findIssues [function] :483-1007 (hunks 1,4)");
-  assert.match(lines[3], /^How to read it: `<path>: <symbol> \[kind\] :start-end \(hunks i,j\)` is a definition this change touches, at head lines; `← path:line name` is a caller of it at its call-site line\. /);
+  assert.match(lines[3], /^How to read it: `<path>: <symbol> \[kind\] :start-end \(hunks i,j\)` is a definition this change touches, at head lines; `← path:line name` is a caller of it at its call-site line \(an import or type reference counts as a caller and is named by its file\)\. /);
   for (const phrase of ["must hold at every site that reaches it", "read the changed sites first", "cross-file contract", "then the unchanged ones that could break", "find_symbol", "find_callers / find_references", "when the map is silent"]) {
     assert.ok(lines[3].includes(phrase), phrase);
   }
