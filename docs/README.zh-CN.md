@@ -324,10 +324,11 @@ web 层凭据与执行 token 相互独立（#50）：`--viewer-token` > `PIR_VIE
 | `defaults.wipPrefixes` | `["WIP:", "[WIP]", "Draft:"]` | 标记 PR 为进行中的标题前缀（大小写不敏感） |
 | `defaults.skipLabels` | `["skip-review"]` | 让 PR 免于评审的标签 |
 | `defaults.maxFindings` | `10` | 传给评审运行的 `--max-findings` 上限 |
+| `defaults.maxTokens` | `null` | 传给评审运行的 `--max-tokens` 整轮 token 上限（正整数）；`find` 没有默认 token 上限，不设置时 webhook 评审不受 token 上限约束 |
 | `defaults.model` | `null` | 评审与讲解会话的模型覆盖；`null` = pir 默认模型 |
 | `repos` | `{}` | 按 `owner/name` 索引的仓库级覆盖 |
 
-`repos` 里的仓库级覆盖只替换它显式设置的键；数组与标量整体替换（绝不合并或拼接），显式的 `"model": null` 表示继承默认模型。任何位置的未知键都会在启动时被拒绝，而不是被静默忽略。
+`repos` 里的仓库级覆盖只替换它显式设置的键；数组与标量整体替换（绝不合并或拼接），显式的 `"model": null` 表示继承默认模型。`maxTokens` 的继承规则相同，因此仓库级覆盖无法取消 `defaults` 层设下的上限——想让部分仓库不受限，就按仓库分别设置，而不是写在 `defaults` 里。任何位置的未知键都会在启动时被拒绝，而不是被静默忽略。
 
 私有仓库：注册的 clone 必须能拉取 PR head——要么用内嵌 token 的 URL 注册（`pir repos add https://<user>:<token>@git.example.com/owner/repo.git`），要么在 serve 主机上配置 git credential helper。token 按普通 secret 对待：不要进命令历史和日志。
 

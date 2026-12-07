@@ -78,6 +78,7 @@ One JSON object configures the integration, from a file or the environment:
 | `defaults.wipPrefixes` | `["WIP:", "[WIP]", "Draft:"]` | case-insensitive title prefixes marking a PR as work-in-progress |
 | `defaults.skipLabels` | `["skip-review"]` | PR labels that opt a PR out of review |
 | `defaults.maxFindings` | `10` | cap passed to the review run's `--max-findings` |
+| `defaults.maxTokens` | `null` | whole-run token ceiling passed to the review run's `--max-tokens` (a positive integer). `find` has no default token ceiling, so a webhook review runs without one — bounded by its rounds and `maxFindings` — unless this is set |
 | `defaults.model` | `null` | model override (same `provider/id[:level]` syntax as `--model`) for the review and summarize sessions; `null` = pir's configured default |
 | `repos` | `{}` | per-repo overrides keyed by `owner/name`; keys you set replace the default wholesale (arrays replace, never merge), unset keys inherit, and `"model": null` explicitly inherits |
 
@@ -203,7 +204,7 @@ Every rejection answers `200 {accepted:false, reason:"<code>: <phrase>"}` so Git
 
 - **Bounded admission, serial by default** — webhook reviews share the serve process's admission pool with bundle reviews. Raise `PIR_REVIEW_CONCURRENCY`/`PIR_PROJECT_REVIEW_CONCURRENCY` (or the `serve` flags) for same-project parallelism; raising only the global cap leaves the default per-project cap of one. `GET /health`'s `executor` block keeps its wire shape: `pending` counts running plus waiting tasks and `oldestPendingMs` is the oldest admission age. The scheduler is process-local: separate serve processes do not coordinate, and a restart loses queued and running work (durable run rows and checkpoints remain).
 - **Per-PR state** lives in `gitea-state.json` in the config dir: last reviewed head SHA, review and status-comment IDs, and the fingerprints already posted (the cross-run dedupe set).
-- **Cost**: each accepted run is one review loop (`find`) plus one summarize session on the same change range; `defaults.model` and `defaults.maxFindings` are the levers.
+- **Cost**: each accepted run is one review loop (`find`) plus one summarize session on the same change range; `defaults.model`, `defaults.maxFindings` and `defaults.maxTokens` are the levers. `find` has no default token ceiling, so a webhook review has no token bound until `maxTokens` is set (or until its rounds and findings cap stop it) — set it where unbounded runs on large PRs are unacceptable.
 - **Observability**: serve logs every step as `gitea <owner>/<repo>#N :: …`; runs appear in the read-only web UI (`pir serve --web`) with transcripts, exactly like any other run.
 - **Security posture**: the webhook route authenticates with HMAC over the raw body (constant-time compare) and needs no bearer token; the bot PAT and webhook secret never appear in logs or PR comments; error text surfaced to PR comments is sanitized and capped.
 

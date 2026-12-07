@@ -518,10 +518,11 @@ Configuration reference (see `src/gitea/config.ts` for the authoritative validat
 | `defaults.wipPrefixes` | `["WIP:", "[WIP]", "Draft:"]` | case-insensitive title prefixes marking a PR as work-in-progress |
 | `defaults.skipLabels` | `["skip-review"]` | PR labels that opt a PR out of review |
 | `defaults.maxFindings` | `10` | cap passed to the review run's `--max-findings` |
+| `defaults.maxTokens` | `null` | whole-run token ceiling passed to the review run's `--max-tokens` (a positive integer); `find` has no default token ceiling, so webhook reviews run without one unless this is set |
 | `defaults.model` | `null` | model override for the review and summarize sessions; `null` = pir's default |
 | `repos` | `{}` | per-repo overrides keyed by `owner/name` |
 
-Per-repo overrides in `repos` replace only the keys they set; array and scalar values replace wholesale (never merge or concatenate), and an explicit `"model": null` inherits the default model. Unknown keys anywhere are rejected at startup rather than silently ignored.
+Per-repo overrides in `repos` replace only the keys they set; array and scalar values replace wholesale (never merge or concatenate), and an explicit `"model": null` inherits the default model. `maxTokens` inherits the same way, so a repo cannot opt out of a defaults-level ceiling — set the bound per repo instead of in `defaults` to leave the others unbounded. Unknown keys anywhere are rejected at startup rather than silently ignored.
 
 Private repositories: the registered clone must be able to fetch the PR head — either register with the token embedded in the URL (`pir repos add https://<user>:<token>@git.example.com/owner/repo.git`) or configure a git credential helper on the serve host. Treat the token like any other secret: keep it out of command history and logs.
 
