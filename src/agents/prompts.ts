@@ -1,5 +1,7 @@
 import type { CandidateFinding, FindingCategory, MemoryMatch } from "../findings/types.js";
 import type { SimilarDismissedResult } from "../memory/issue-memory.js";
+// Type-only: the renderer needs the map's shape, never the module that builds it (prompts stay free of runtime core imports).
+import type { StructureContext } from "../core/change-structure.js";
 
 /**
  * One specialized finder angle (ADR 0003): a narrow reviewer scope over
@@ -323,6 +325,94 @@ const COVERAGE_PASS_PROCESS_LINES = [
   "For each distinct defect, record_candidate under the same grounding rules as always; a hunk with no actionable defect has no output. Do not re-report a finding an earlier round already recorded.",
 ];
 
+/**
+ * ADR 0026: the STRUCTURAL MAP header and legend. The map comes from the
+ * unpinned codegraph index, so the header states its trust level before any
+ * line of it is read: navigation to confirm with pinned reads, never
+ * evidence, and silence proves nothing (the map is bounded, and files the
+ * index does not parse are simply absent).
+ */
+const STRUCTURE_HEADER =
+  "STRUCTURAL MAP OF THIS CHANGE (from the unpinned codegraph index: navigation, not evidence — confirm every line with pinned read_code at head; an absent entry proves nothing)";
+const STRUCTURE_LEGEND =
+  "How to read it: `<path>: <symbol> [kind] :start-end (hunks i,j)` is a definition this change touches, at head lines; `← path:line name` is a caller of it at its call-site line. A changed symbol's contract — signature, invariants, data shape — must hold at every site that reaches it: read the changed sites first (they are this change's cross-file contract), then the unchanged ones that could break. Widen with find_symbol, then find_callers / find_references, when the map is silent for a symbol you care about.";
+
+/** Sections are joined with a blank line, so the separator is part of what `maxChars` bounds. */
+const STRUCTURE_SEPARATOR = "\n\n";
+
+/** `(hunk i)` for one hunk, `(hunks i,j)` for several, a run of consecutive indexes as `i-j`. */
+function structureHunkLabel(indexes: readonly number[]): string {
+  if (indexes.length === 1) return `(hunk ${indexes[0]})`;
+  const parts: string[] = [];
+  let runStart = indexes[0]!;
+  let previous = runStart;
+  // The trailing NaN can never continue a run: it closes the last one.
+  for (const index of [...indexes.slice(1), Number.NaN]) {
+    if (index === previous + 1) {
+      previous = index;
+      continue;
+    }
+    parts.push(runStart === previous ? `${runStart}` : `${runStart}-${previous}`);
+    runStart = index;
+    previous = index;
+  }
+  return `(hunks ${parts.join(",")})`;
+}
+
+/**
+ * One changed file as one line: its path, then each changed symbol with its
+ * extent and hunks, followed by the callers of that symbol. Every
+ * repository-controlled field — the path, a symbol name, a caller's name —
+ * goes through `promptSafeField` (dogfood F-1): a symbol named with a newline
+ * must no more add a prompt line than a path is.
+ */
+function structureFileLine(file: StructureContext["files"][number]): string {
+  const safe = (value: string) => promptSafeField(value, 120);
+  return `${promptSafeField(file.path)}: ${file.symbols.map((symbol) => {
+    const sites = file.sites
+      .filter((site) => site.symbol === symbol.name)
+      .map((site) => `${promptSafeField(site.path)}:${site.line} ${safe(site.name)}`)
+      .join("; ");
+    return `${safe(symbol.name)} [${safe(symbol.kind)}] :${symbol.startLine}-${symbol.endLine} ${structureHunkLabel(symbol.hunkIndexes)}${sites ? ` ← ${sites}` : ""}`;
+  }).join("; ")}`;
+}
+
+/**
+ * ADR 0026: the STRUCTURAL MAP section — the bounded map of the change's
+ * definitions and their callers that the supervisor computed once from the
+ * codegraph index (src/core/change-structure.ts). One line per changed file
+ * that has at least one changed symbol; a file whose symbols were all dropped
+ * renders nothing, and an empty map renders no section at all, so a prompt
+ * without one is byte-identical.
+ *
+ * `maxChars` bounds the section as the prompt renders it. Whole file lines are
+ * kept while they fit, in order, and one line then says how many files were
+ * left out — the legend yields only when not a single file line fits next to
+ * it, because the header already carries the trust caution and the lines
+ * carry the map.
+ */
+export function structureLines(input: StructureContext, maxChars = 6000): string[] {
+  const entries = input.files.filter((file) => file.symbols.length > 0);
+  if (entries.length === 0) return [];
+  const rendered = entries.map(structureFileLine);
+  const size = (lines: readonly string[]) => lines.reduce((sum, line) => sum + line.length + STRUCTURE_SEPARATOR.length, -STRUCTURE_SEPARATOR.length);
+  // `count` file lines, the remainder line whenever any is left out, and the legend unless `withLegend` is false.
+  const section = (count: number, withLegend: boolean) => [
+    STRUCTURE_HEADER,
+    ...rendered.slice(0, count),
+    ...(count < entries.length ? [`(+${entries.length - count} more file(s) omitted)`] : []),
+    ...(withLegend ? [STRUCTURE_LEGEND] : []),
+  ];
+  // The largest prefix wins; the legend is dropped before any file line is.
+  for (const withLegend of [true, false]) {
+    for (let count = entries.length; count >= 0; count -= 1) {
+      if (size(section(count, withLegend)) <= maxChars) return section(count, withLegend);
+    }
+  }
+  // Not even the header and a remainder line fit: nothing is rendered.
+  return [];
+}
+
 export function reviewerPrompt(input: {
   base: string; head: string; mergeBase?: string;
   round: number; maxRounds: number; maxFindings: number | null; findingsRemaining: number | null;
@@ -347,6 +437,10 @@ export function reviewerPrompt(input: {
    */
   changedFiles?: readonly ChangedFileLine[];
   /**
+   * ADR 0026: the structural map of the change (src/core/change-structure.ts) — its changed symbols and their callers, read from the unpinned codegraph index. Absent in degraded mode and for a change with no indexed file; absent leaves the prompt byte-identical.
+   */
+  structure?: StructureContext;
+  /**
    * ADR 0025: the diff hunks this coverage pass delivers inline. Present
    * only for a pass; absent leaves the prompt byte-identical to a
    * discovery round's.
@@ -360,6 +454,7 @@ export function reviewerPrompt(input: {
       : `Change: ${input.base}..${input.head}; merge-base (actual old side): ${input.mergeBase ?? input.base}. Review round ${input.round} of at most ${input.maxRounds}.`,
     ...(input.angle ? angleLines(input.angle) : []),
     ...changedFileLines(input.changedFiles),
+    ...(input.structure ? structureLines(input.structure) : []),
     ...(input.coveragePass ? coveragePassLines(input.coveragePass) : []),
     "PROCESS",
     ...(input.coveragePass ? COVERAGE_PASS_PROCESS_LINES : [
