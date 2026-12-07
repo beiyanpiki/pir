@@ -926,12 +926,22 @@ test("reviewer prompt: the structural map sits after CHANGED FILES and before PR
   assert.ok(!prompt.includes("docs/notes.md: "), "a file without a changed symbol adds no line");
 });
 
-test("section order: CHANGED FILES → STRUCTURAL MAP → PROCESS, each once (structural map)", () => {
+const inOrder = (prompt, markers, label) => {
+  const positions = markers.map((marker) => prompt.indexOf(marker));
+  assert.ok(positions.every((position) => position !== -1), markers.join(" | "));
+  assert.deepEqual([...positions].sort((a, b) => a - b), positions, label);
+};
+
+test("section order: CHANGED FILES → STRUCTURAL MAP → COVERAGE PASS → PROCESS, each once (structural map)", () => {
+  // A discovery round: no coverage pass section, so the map is followed by the discovery process rules.
   const withFiles = reviewerPrompt({ ...changeMinimalInput, changedFiles: CHANGED_FILES, structure: STRUCTURE });
-  const order = ["CHANGED FILES (all 2 files", "ACCOUNT FOR EVERY CHANGED FILE", "STRUCTURAL MAP OF THIS CHANGE", "How to read it:", "PROCESS\n\nStart with get_change"];
-  const positions = order.map((marker) => withFiles.indexOf(marker));
-  assert.ok(positions.every((position) => position !== -1), order.join(" | "));
-  assert.deepEqual([...positions].sort((a, b) => a - b), positions, "the sections appear in the binding order");
+  inOrder(withFiles, ["CHANGED FILES (all 2 files", "ACCOUNT FOR EVERY CHANGED FILE", "STRUCTURAL MAP OF THIS CHANGE", "How to read it:", "PROCESS\n\nStart with get_change"], "the sections appear in the binding order");
+  assert.equal(withFiles.includes("COVERAGE PASS"), false);
+  // A coverage pass carries all three: the map stays ahead of the delivered hunks, and those ahead of the pass's process rules (ADR 0025, ADR 0026).
+  inOrder(reviewerPrompt({ ...changeMinimalInput, changedFiles: CHANGED_FILES, structure: STRUCTURE, coveragePass: PASS }), [
+    "CHANGED FILES (all 2 files", "ACCOUNT FOR EVERY CHANGED FILE", "STRUCTURAL MAP OF THIS CHANGE", "How to read it:",
+    "COVERAGE PASS 2:", "=== UNREAD DIFF — PASS 2", "=== END UNREAD DIFF ===", "PROCESS\n\nWork through every delivered hunk",
+  ], "CHANGED FILES → STRUCTURAL MAP → COVERAGE PASS → PROCESS");
   // The map is the same block with or without a changed-file list ahead of it.
   const withoutFiles = reviewerPrompt({ ...changeMinimalInput, structure: STRUCTURE });
   assert.ok(withoutFiles.indexOf("Change: ") < withoutFiles.indexOf("STRUCTURAL MAP OF THIS CHANGE"));
@@ -947,6 +957,14 @@ test("an absent structural map renders no section, so the prompt is byte-identic
   // A map whose files kept no changed symbol is as good as absent.
   assert.equal(reviewerPrompt({ ...changeMinimalInput, structure: { files: [], truncated: false } }), without);
   assert.equal(reviewerPrompt({ ...changeMinimalInput, structure: { files: [{ path: "docs/notes.md", symbols: [], sites: [] }], truncated: true } }), without);
+  // The two optional sections are absent independently (ADR 0025, ADR 0026): a coverage pass without a map is the pass prompt of a run with no map, and a map without a pass delivers no hunks.
+  const passOnly = reviewerPrompt({ ...changeMinimalInput, coveragePass: PASS });
+  assert.equal(passOnly.includes("STRUCTURAL MAP"), false);
+  assert.equal(reviewerPrompt({ ...changeMinimalInput, coveragePass: PASS, structure: undefined }), passOnly);
+  assert.equal(reviewerPrompt({ ...changeMinimalInput, coveragePass: PASS, structure: { files: [], truncated: false } }), passOnly);
+  const mapOnly = reviewerPrompt({ ...changeMinimalInput, structure: STRUCTURE });
+  assert.equal(mapOnly.includes("COVERAGE PASS"), false);
+  assert.equal(reviewerPrompt({ ...changeMinimalInput, structure: STRUCTURE, coveragePass: undefined }), mapOnly);
   // Audit sessions have no change to map.
   const audit = auditReviewerPrompt({
     head: "head-sha", unitId: "unit-1", module: "src", attempt: 1, maxAttempts: 2,

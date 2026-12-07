@@ -2764,23 +2764,23 @@ async function structureContext(repo) {
   return createAppContext(repo.dir, { noSyncIndex: true, dbPath: path.join(repo.dir, "m.sqlite") });
 }
 
-/** A reviewer that pages both hunks (so no forced coverage round follows), records its prompt and finishes. */
+/** A reviewer that reads the whole diff (so no coverage pass follows), records its prompt and finishes. */
 function structureReviewer(prompts, needsMoreRounds = () => false) {
   return async (tool, promptText) => {
     prompts.push(promptText);
-    await tool("get_change").execute({ path: "src/pay.ts", hunkIndex: 0 });
-    await tool("get_change").execute({ path: "src/ledger.ts", hunkIndex: 0 });
+    await readWholeDiff(tool);
     await tool("finish_round").execute({ summary: "nothing found", nextFocus: [], needsMoreRounds: needsMoreRounds(prompts.length) });
   };
 }
 
-/** The structural map section of a prompt, as its own blocks; empty when there is none. */
+/** The structural map section of a prompt, as its own blocks; empty when there is none. The section ends at whatever follows it: a coverage pass's block (ADR 0025) or the process rules. */
 function structureBlocks(prompt) {
   const start = prompt.indexOf(`\n\n${STRUCTURE_HEADER}\n\n`);
   if (start === -1) return [];
   const end = prompt.indexOf("\n\nPROCESS\n\n", start);
   assert.ok(end !== -1, "the map is followed by PROCESS");
-  return prompt.slice(start + 2, end).split("\n\n");
+  const pass = prompt.indexOf("\n\nCOVERAGE PASS ", start);
+  return prompt.slice(start + 2, pass === -1 ? end : Math.min(pass, end)).split("\n\n");
 }
 
 test("findIssues: the structural map is computed once and handed to every reviewer round (structural map)", async () => {
@@ -2962,6 +2962,44 @@ test("findIssues: the structural map is prompt content, so a usage-less session'
     const fanMapped = await run(STRUCTURE_SYMBOLS, { angles: ["correctness", "security"], maxRounds: 1 });
     assert.equal(fanMapped.prompts.length, 2);
     assert.equal(fanMapped.estimatedTokens - fanBare.estimatedTokens, 2 * Math.ceil(section.length / 4));
+  } finally {
+    ctx.memory.close();
+    repo.cleanup();
+  }
+});
+
+test("findIssues: a coverage pass session receives the same structural map, from the same single build (structural map)", async () => {
+  const repo = structureRepo();
+  const ctx = await structureContext(repo);
+  const codeMap = structuralCodeMap(ctx.codeMap);
+  const prompts = [];
+  const factory = new FakeSessionFactory({
+    // The discovery round pages nothing, so a coverage pass follows (ADR 0025); the pass reads its delivered hunks' regions at head, as its finish_round requires.
+    reviewerScript: async (tool, promptText) => {
+      prompts.push(promptText);
+      if (promptText.includes("COVERAGE PASS")) {
+        await tool("read_code").execute({ path: "src/pay.ts" });
+        await tool("read_code").execute({ path: "src/ledger.ts" });
+      }
+      await tool("finish_round").execute(PASS_FINISH);
+    },
+  });
+  try {
+    const outcome = await findIssues({ repoRoot: repo.dir, memory: ctx.memory, codeMap, factory, options: { maxRounds: 2 } });
+    assert.equal(prompts.length, 2, "a discovery round, then one coverage pass");
+    assert.equal(prompts[0].includes("COVERAGE PASS"), false);
+    assert.match(prompts[1], /COVERAGE PASS 1: earlier rounds ended without reading 2 of 2 diff hunk\(s\)/);
+    // A pass is a change-mode reviewer session: it gets the map the discovery round got, unchanged.
+    for (const prompt of prompts) assert.deepEqual(structureBlocks(prompt).slice(1, -1), STRUCTURE_FILE_LINES);
+    // Binding section order once all three exist (ADR 0004 Part IV, ADR 0026, ADR 0025): the map before the delivered hunks, those before the pass's process rules.
+    const pass = prompts[1];
+    assert.ok(pass.indexOf("ACCOUNT FOR EVERY CHANGED FILE") < pass.indexOf(STRUCTURE_HEADER));
+    assert.ok(pass.indexOf(STRUCTURE_HEADER) < pass.indexOf("COVERAGE PASS 1:"));
+    assert.ok(pass.indexOf("=== END UNREAD DIFF ===") < pass.indexOf("\n\nPROCESS\n\nWork through every delivered hunk"));
+    // Still one build for the whole run.
+    assert.deepEqual(codeMap.calls.fileSymbols, ["src/ledger.ts", "src/pay.ts"]);
+    assert.equal(codeMap.calls.callers.length, 3);
+    assert.equal(outcome.stoppedBecause, "reviewer signaled completion");
   } finally {
     ctx.memory.close();
     repo.cleanup();
