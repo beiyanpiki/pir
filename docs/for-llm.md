@@ -715,11 +715,9 @@ troubleshooting table live in the Gitea integration section of `README.md`
 
 The change-mode run manifest (and each round record in it) carries a
 coverage ledger: `changeCoverage` with `hunksTotal`/`hunksCovered`,
-`filesTotal`/`filesCovered`, and a per-file `files` list (capped at 200). A
-hunk counts as covered when raw diff lines were paged from `get_change`
-(`path` + `hunkIndex`) or a head-revision `read_code` window intersected its
-new-side interval; overview/hunk-index listings and mechanically collected
-candidate evidence never count as reads. Coverage never gates, suppresses, or
+`filesTotal`/`filesCovered`, and a per-file `files` list (capped at 200).
+A hunk counts when its raw diff lines reach the session through `get_change` — paged with `path` + `hunkIndex`, or inlined whole by the file overview or the hunk-index listing — or through a head-revision `read_code` window intersecting its new-side interval; body-less listings and mechanically collected candidate evidence never count.
+Coverage never gates, suppresses, or
 drops findings; the one interventional behavior: when the
 reviewer signals completion while hunks remain unread, change mode spends at
 most one forced follow-up round with a focus entry listing the unread hunks —
