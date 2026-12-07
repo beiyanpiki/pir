@@ -101,7 +101,7 @@ target):
 |---|---|
 | `--fail-on P1` | gate: exit 1 when a P0/P1 finding is reported (`P0..P3\|none`, default `none`) |
 | `--max-findings <n>` | cap on reported findings (default 10; ceiling, not target) |
-| `--max-rounds <n>` | discovery/verification rounds (default 2) |
+| `--max-rounds <n>` | discovery/verification rounds (default 2); coverage passes that deliver still-unread diff hunks are scheduled separately, until the diff is covered or a budget stops them |
 | `--max-tokens <n>` | optional whole-run token ceiling; no default ceiling |
 | `--plugins auto\|none\|frontend,golang,typescript` | language packs (default auto-detect) |
 | `--no-sync-index` | skip codegraph index sync |
