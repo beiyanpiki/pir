@@ -240,13 +240,18 @@ function promptSafeField(value: string, max = 300): string {
  *
  * A slice session (ADR 0027) still receives the whole change's file list —
  * the shape of the change is context it needs — but accounts only for the
- * files it owns: the rest are other sessions' to account for.
+ * files it owns: the rest are other sessions' to account for. The coverage
+ * array's bound of 40 entries applies to it as to any session, and a slice
+ * can own more than 40 files: the planner raises a slice's file budget
+ * without limit once a change of hundreds of files cannot fit 16 slices
+ * (dogfood F-240). So the slice's ask carries the same grouping rule the
+ * general one does.
  */
 function changedFileLines(files?: readonly ChangedFileLine[], slice?: boolean): string[] {
   if (!files || files.length === 0) return [];
   const shown = files.slice(0, CHANGED_FILES_LIMIT);
   const accounting = slice
-    ? "ACCOUNT FOR EVERY FILE YOU OWN: before finish_round, each file the slice section names is either investigated or explicitly skipped with a stated reason in coverage (for example \"skipped src/gen.ts: generated\"). The other changed files listed above belong to other sessions and need no accounting from you. A stated skip is honest; an unread file silently omitted is not. This is not a hard error — reading every file is not required, accounting for them is."
+    ? "ACCOUNT FOR EVERY FILE YOU OWN: before finish_round, each file the slice section names is either investigated or explicitly skipped with a stated reason in coverage (for example \"skipped src/gen.ts: generated\"). The other changed files listed above belong to other sessions and need no accounting from you. coverage holds at most 40 entries, so when the slice section names more files than that, group related files into one entry instead of dropping any file. A stated skip is honest; an unread file silently omitted is not. This is not a hard error — reading every file is not required, accounting for them is."
     : "ACCOUNT FOR EVERY CHANGED FILE: before finish_round, each file above is either investigated or explicitly skipped with a stated reason in coverage (for example \"skipped src/gen.ts: generated\"). coverage holds at most 40 entries, so when this list is longer, group related files into one entry instead of dropping any file. A stated skip is honest; an unread file silently omitted is not. This is not a hard error — reading every file is not required, accounting for them is.";
   return [
     `CHANGED FILES (all ${files.length} file${files.length === 1 ? "" : "s"} in this change; path, status, churn)`,
@@ -399,14 +404,17 @@ export function sliceLines(input: SliceContext): string[] {
  * The PROCESS lines of a slice session, which replace discovery's opening
  * line as a pass's do (ADR 0027). The session owns files rather than the whole
  * change: its delivered diff is already read, its work is to anchor judgment
- * in head code and to record only what is faulty in its own files. The shared
- * reporting cap is named only when there is one — an unlimited run has no cap
- * to share.
+ * in head code and to record only what is faulty in its own files. The read
+ * check asks for the delivered hunks and for those only (dogfood F-239): it is
+ * built from the delivery, a hunk the inline cap left out never reached this
+ * session, and the coverage pass that delivers it runs the same check. The
+ * shared reporting cap is named only when there is one — an unlimited run has
+ * no cap to share.
  */
 function sliceProcessLines(total: number, capped: boolean): string[] {
   return [
     "You own the files the slice section names. Their delivered diff counts as read: do not page or re-read the delivered lines. Investigate the highest-risk changed behavior in them first. Trace the minimal causal slice: changed logic, reachable trigger, affected caller/callee or invariant, and concrete impact. Expand only to resolve a specific uncertainty; do not exhaustively read the repository or every document.",
-    "Before finish_round, read every owned hunk's new-side region at head with read_code — the whole file when it is short, otherwise each hunk's enclosing symbol, which the structural map names; a session that has not read a delivered hunk's region is refused.",
+    "Before finish_round, read every delivered hunk's new-side region at head with read_code — the whole file when it is short, otherwise each hunk's enclosing symbol, which the structural map names; a session that has not read a delivered hunk's region is refused. The check covers the delivered hunks only: a hunk of yours the inline cap left out is read by the coverage pass that delivers it, under the same check.",
     `The other slices are other sessions' responsibility: read their files only as context — a caller, a callee, a contract — and record_candidate only for defects whose faulty lines are in your owned files. You are one of ${total} parallel sessions${capped ? " and the reporting cap is shared across all of them" : ""}: report your slice's strongest distinct findings.`,
   ];
 }
