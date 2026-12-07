@@ -77,3 +77,17 @@ test("terminal REST calibration survives older SSE replay and running snapshots"
   assert.equal(state.executionState, "completed");
   assert.equal(state.counts.confirmed, 2);
 });
+
+test("a slice session is labelled slice i/K — from its live start or its persisted ref — with the retry marker (ADR 0027)", async () => {
+  const { workflowSessions, sliceLabel } = await import("../../web/src/lib/live-projection.ts");
+  const start = (sessionId, extra) => ({ ...base, sessionId, kind: "session-start", sessionKind: "reviewer", role: "code reviewer", model: null, round: 1, prompt: "p", ...extra });
+  const live = [start("s1", { slice: 1, sliceTotal: 3 }), start("s2", { slice: 2, sliceTotal: 3, sliceRetry: true })];
+  const refs = [{ file: "reviewer-r1-slice-3.json", sessionKind: "reviewer", round: 1, slice: 3, sliceTotal: 3 }];
+  assert.deepEqual(workflowSessions(live, refs).map((session) => session.label), ["slice 1/3", "slice 2/3 (retry)", "slice 3/3"], "live sessions in event order, then the archived one");
+  // The other labels are as they were, and a session that is not a slice's has no slice label.
+  assert.equal(workflowSessions([start("s4", { angle: "security" })], [])[0].label, "security");
+  assert.equal(workflowSessions([start("s5")], [])[0].label, "reviewer");
+  assert.equal(sliceLabel({}), undefined);
+  assert.equal(sliceLabel(undefined), undefined);
+  assert.equal(sliceLabel({ slice: 4 }), "slice 4/?", "a count that never arrived does not hide the position");
+});

@@ -369,6 +369,52 @@ test("nextCoveragePass ignores change-filter-excluded and hunk-less files", () =
   assert.deepEqual(c.nextCoveragePass(BOUNDS).hunks.map((hunk) => hunk.path), ["src/ok.ts"]);
 });
 
+// ---------------------------------------------------------------------------
+// ADR 0027: the same packing delivers one slice of a large change, over the
+// files that slice owns only.
+// ---------------------------------------------------------------------------
+
+test("nextCoveragePass with `paths` delivers only those files' unread hunks, by the pass's own rules (ADR 0027)", () => {
+  // Hunks cost 49, 43 (src/a.ts), 29 (gone.ts) and 48 (new2.ts) characters, in change-set order.
+  const slice = (paths, options = {}) => coverage().nextCoveragePass({ ...BOUNDS, ...options, paths: new Set(paths) });
+  // Files that are not adjacent in the change set, selected in any order: their hunks, in change-set order, and nothing between them.
+  assert.deepEqual(slice(["new2.ts", "gone.ts"]).hunks.map((hunk) => [hunk.path, hunk.hunkIndex]), [["gone.ts", 0], ["new2.ts", 0]]);
+  assert.deepEqual(slice(["gone.ts", "new2.ts"]), slice(["new2.ts", "gone.ts"]), "the selection is a set, not an order");
+  // The character bound is applied across the selected files only: the files left out cost nothing.
+  const tight = slice(["new2.ts", "gone.ts"], { maxChars: 72 });
+  assert.deepEqual(tight.hunks.map((hunk) => hunk.path), ["gone.ts"], "29 + 48 would cross 72, so new2.ts opens the next delivery");
+  assert.deepEqual(slice(["new2.ts"], { maxChars: 48 }).hunks.map((hunk) => hunk.path), ["new2.ts"], "it fits once the file before it is not selected");
+  assert.deepEqual(slice(["src/a.ts"], { maxChars: 49 }).hunks.map((hunk) => hunk.hunkIndex), [0]);
+  // A hunk the selection's bound cannot take whole is delivered as a leading slice, exactly as a pass would: new2.ts costs 48 (a 27-character header and three lines of 5, 10 and 6 with their newlines), so 40 and 41 take one line and 42 two.
+  assert.deepEqual(slice(["new2.ts"], { maxChars: 40 }).hunks.map((hunk) => [hunk.lines.length, hunk.remainingLines, hunk.offset]), [[1, 2, 0]]);
+  assert.deepEqual(slice(["new2.ts"], { maxChars: 41 }).hunks.map((hunk) => [hunk.lines.length, hunk.remainingLines]), [[1, 2]]);
+  assert.deepEqual(slice(["new2.ts"], { maxChars: 42 }).hunks.map((hunk) => [hunk.lines.length, hunk.remainingLines]), [[2, 1]]);
+  // The hunk count bound applies to the selection too.
+  assert.deepEqual(slice(["src/a.ts"], { maxHunks: 1 }).hunks.map((hunk) => hunk.hunkIndex), [0]);
+});
+
+test("nextCoveragePass with `paths` skips covered hunks, is null for a selection with nothing to deliver, and leaves the ledger-wide counts unfiltered", () => {
+  const c = coverage();
+  c.recordHunk("src/a.ts", 0);
+  c.recordHunk("gone.ts", 0);
+  // A hunk already delivered — by a read, a page or another session — is not delivered twice.
+  const selected = c.nextCoveragePass({ ...BOUNDS, paths: new Set(["src/a.ts", "gone.ts", "new2.ts"]) });
+  assert.deepEqual(selected.hunks.map((hunk) => [hunk.path, hunk.hunkIndex]), [["src/a.ts", 1], ["new2.ts", 0]]);
+  // The chunk's ledger counts describe the whole ledger, as they do without a filter: a slice takes its own numbers from `hunks`.
+  assert.deepEqual([selected.hunksTotal, selected.filesTotal, selected.unreadBefore, selected.unreadAfter], [4, 3, 2, 0]);
+  // A selection of files that are not in the ledger, of an excluded file, or with every hunk covered, has nothing to deliver.
+  assert.equal(coverage().nextCoveragePass({ ...BOUNDS, paths: new Set() }), null);
+  assert.equal(coverage().nextCoveragePass({ ...BOUNDS, paths: new Set(["not-in-the-change.ts"]) }), null);
+  const excluded = new ChangeCoverage({ files: [{ path: ".env", status: "added", hunks: [{ oldStart: 1, oldLineCount: 1, newStart: 1, newLineCount: 1, header: "@@ -1 +1 @@", lines: ["+x"] }], excluded: true, excludedReason: "secret path" }] });
+  assert.equal(excluded.nextCoveragePass({ ...BOUNDS, paths: new Set([".env"]) }), null, "a selection can never deliver an excluded file's body");
+  const covered = coverage();
+  for (const [path, hunkIndex] of [["src/a.ts", 0], ["src/a.ts", 1], ["gone.ts", 0], ["new2.ts", 0]]) covered.recordHunk(path, hunkIndex);
+  assert.equal(covered.nextCoveragePass({ ...BOUNDS, paths: new Set(["src/a.ts"]) }), null);
+  // Planning a selection covers nothing, and an unfiltered pass afterwards still sees every hunk the ledger has unread.
+  assert.equal(c.counts().hunksCovered, 2);
+  assert.deepEqual(c.nextCoveragePass(BOUNDS).hunks.map((hunk) => [hunk.path, hunk.hunkIndex]), [["src/a.ts", 1], ["new2.ts", 0]]);
+});
+
 test("hunksUncoveredByReads: a path is uncovered until a head read window intersects one of its hunks", () => {
   const hunks = [{ path: "a.ts", newStart: 10, newLineCount: 5 }]; // new-side lines 10..14
   assert.deepEqual(hunksUncoveredByReads(hunks, []), ["a.ts"]);

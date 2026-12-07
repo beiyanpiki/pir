@@ -3,12 +3,15 @@ import assert from "node:assert/strict";
 import { ReviewerRoundError } from "../../dist/agents/reviewer.js";
 import { Budget } from "../../dist/core/budget.js";
 import {
+  ANGLE_FANOUT_FAILURE_LABEL,
+  SLICE_FANOUT_FAILURE_LABEL,
   buildFanoutIdMap,
   fanoutSessionCandidates,
   foldFanoutIdMaps,
   mergeFanoutFailures,
   reassignFanoutDisplayIds,
   runFanoutRound,
+  settleFailedFanoutSession,
   settleFanoutSession,
 } from "../../dist/core/fanout.js";
 import { deduplicateCandidates } from "../../dist/findings/dedup.js";
@@ -385,4 +388,87 @@ test("a failed fan-out charges its completed sessions exactly once and merges on
   assert.equal(error.usage.totalTokens, 300, "the error carries only the failed session's usage — what the catch block charges");
   assert.deepEqual(error.coverageEvidence.hunks, [{ path: "failed.ts", hunkIndex: 1 }], "and only the failed session's evidence, for the catch-block replay");
   assert.deepEqual(error.candidates.map((it) => it.displayId), ["F-101"], "the failed session's recovered candidate rides along");
+});
+
+test("settleFailedFanoutSession replays a failed session's head reads and the hunks it paged itself, never the hunks its prompt delivered, and charges its measured usage once (ADR 0027, dogfood F-122, F-242)", () => {
+  const replayed = { hunks: [], reads: [] };
+  const coverage = {
+    recordHunk: (path, hunkIndex, lines) => replayed.hunks.push([path, hunkIndex, lines]),
+    recordRead: (path, range) => replayed.reads.push([path, range.startLine, range.endLine]),
+  };
+  const budget = new Budget({ maxRounds: 1 });
+  const failed = new ReviewerRoundError(
+    new Error("reviewer did not call finish_round; round incomplete"),
+    [candidate("P1", "F-101")],
+    usage({ inputTokens: 300, totalTokens: 300, toolCalls: 4 }),
+    {
+      // Entries without `lines` are hunks the session paged with get_change — one of its own, and another slice's read as context; entries with `lines` are the ones its prompt delivered, a part of one and a whole one of no lines at all.
+      hunks: [{ path: "owned.ts", hunkIndex: 1, lines: 120 }, { path: "owned.ts", hunkIndex: 0 }, { path: "context.ts", hunkIndex: 3 }, { path: "empty.ts", hunkIndex: 0, lines: 0 }],
+      reads: [{ path: "owned.ts", range: { startLine: 1, endLine: 40 } }, { path: "context.ts", range: { startLine: 10, endLine: null } }],
+    },
+  );
+  settleFailedFanoutSession(failed, budget, coverage, "memory pack", "slice section", "reviewer did not call finish_round; round incomplete");
+  // The diff a slice delivered in its prompt is not replayed — in part, whole, or with no line to its name — because that review did not complete; a retry or a pass delivers those hunks again. What the session paged itself is its own deliberate work, and nothing delivers it again on its behalf: it stands, whole, as any page does.
+  assert.deepEqual(replayed.hunks, [["owned.ts", 0, undefined], ["context.ts", 3, undefined]]);
+  assert.deepEqual(replayed.reads, [["owned.ts", 1, 40], ["context.ts", 10, null]], "the session's own reads stand, in its order");
+  assert.equal(budget.usage.totalTokens, 300, "measured usage is charged, exactly once");
+  assert.equal(budget.usage.toolCalls, 4);
+  assert.equal(budget.tokenEstimate, 300, "nothing is estimated on top of a measured charge");
+  assert.equal(budget.usageComplete, true);
+  assert.equal(budget.reviewerInputTokens, 300, "attributed to the reviewer role");
+});
+
+test("settleFailedFanoutSession estimates an unmeasured session from its fallback texts, and settles a failure that is not a reviewer round's from its message alone", () => {
+  const coverage = { recordHunk() { assert.fail("no hunk may be replayed"); }, recordRead() { assert.fail("no read to replay"); } };
+  // A reviewer round's error without usage: the fallback texts are what its prompt carried.
+  const unmeasured = new Budget({ maxRounds: 1 });
+  const message = "provider exploded";
+  settleFailedFanoutSession(new ReviewerRoundError(new Error(message), []), unmeasured, coverage, "memory pack".padEnd(400, "."), "slice section".padEnd(200, "."));
+  assert.equal(unmeasured.usage, undefined, "an estimate is not a measurement");
+  assert.equal(unmeasured.usageComplete, false);
+  assert.equal(unmeasured.tokenEstimate, 150, "400 + 200 characters at four to a token");
+  assert.equal(unmeasured.reviewerInputTokens, 150);
+  // The helper adds nothing of its own: with no fallback text a failed session charges nothing but still marks the run's usage as incomplete.
+  const silent = new Budget({ maxRounds: 1 });
+  settleFailedFanoutSession(new ReviewerRoundError(new Error(message), []), silent, coverage);
+  assert.equal(silent.tokenEstimate, 0);
+  assert.equal(silent.usageComplete, false);
+  // A session that was never created carries neither reads nor usage; handed its message as the fallback, it charges that and nothing more — so the run's estimate does not forget the session existed.
+  const bare = new Budget({ maxRounds: 1 });
+  settleFailedFanoutSession(new TypeError("session factory exploded"), bare, coverage, "session factory exploded");
+  assert.equal(bare.tokenEstimate, Math.ceil("session factory exploded".length / 4));
+  assert.equal(bare.reviewerInputTokens, Math.ceil("session factory exploded".length / 4));
+  assert.equal(bare.usageComplete, false);
+});
+
+test("mergeFanoutFailures: a label names the fan-out that failed; `settled` strips usage and evidence and marks the error (ADR 0027)", () => {
+  const measured = (total) => new ReviewerRoundError(new Error("reviewer did not call finish_round; round incomplete"), [candidate("P1", "F-101")], usage({ inputTokens: total, totalTokens: total }), { hunks: [{ path: "a.ts", hunkIndex: 0 }], reads: [{ path: "a.ts", range: { startLine: 1, endLine: 5 } }] });
+  const failed = [{ id: "slice 1", err: measured(100) }, { id: "slice 2", err: measured(250) }];
+  // Without options the merge is the angle fan-out's, unchanged.
+  const legacy = mergeFanoutFailures(failed, []);
+  assert.equal(legacy.message, `${ANGLE_FANOUT_FAILURE_LABEL}: [slice 1] reviewer did not call finish_round; round incomplete; [slice 2] reviewer did not call finish_round; round incomplete`);
+  assert.equal(legacy.settled, false);
+  assert.equal(legacy.usage.totalTokens, 350);
+  assert.deepEqual(legacy.coverageEvidence.hunks, [{ path: "a.ts", hunkIndex: 0 }, { path: "a.ts", hunkIndex: 0 }]);
+  assert.equal(ANGLE_FANOUT_FAILURE_LABEL, "angle fan-out failures");
+  assert.equal(SLICE_FANOUT_FAILURE_LABEL, "slice fan-out failures");
+  // The label replaces the kind in the message and nothing else.
+  const labelled = mergeFanoutFailures(failed, [], { label: SLICE_FANOUT_FAILURE_LABEL });
+  assert.equal(labelled.message, `slice fan-out failures: [slice 1] reviewer did not call finish_round; round incomplete; [slice 2] reviewer did not call finish_round; round incomplete`);
+  assert.deepEqual(labelled.usage, legacy.usage);
+  assert.deepEqual(labelled.coverageEvidence, legacy.coverageEvidence);
+  // Settled: the caller already charged and replayed, so the error carries nothing the run-failure path could charge or replay again.
+  const settled = mergeFanoutFailures(failed, [candidate("P1", "F-101")], { label: SLICE_FANOUT_FAILURE_LABEL, settled: true });
+  assert.equal(settled.settled, true);
+  assert.equal(settled.crossAngle, true, "the candidates are still merged across parallel sessions (dogfood F-140)");
+  assert.equal(settled.usage, undefined);
+  assert.equal(settled.coverageEvidence, undefined);
+  assert.equal(settled.candidates.length, 1, "recovered candidates still ride along: the failure path persists them");
+  assert.equal(settled.message, labelled.message);
+  // A lone settled failure keeps its own cause, settled like the rest.
+  const lone = mergeFanoutFailures([failed[0]], [], { settled: true });
+  assert.equal(lone.message, "reviewer did not call finish_round; round incomplete");
+  assert.equal(lone.cause, failed[0].err);
+  assert.equal(lone.settled, true);
+  assert.equal(lone.usage, undefined);
 });

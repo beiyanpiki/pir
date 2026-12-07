@@ -108,6 +108,10 @@ export interface SessionRef {
   findingIdMap?: Array<{ from: string; to: string }>;
   /** ADR 0025: this reviewer session was a coverage pass, delivering still-unread diff hunks inline. */
   coveragePass?: boolean;
+  /** ADR 0027: this reviewer session was one slice of a large change — its 1-based position and how many slices there were — and whether it was the retry of a slice whose first session failed. */
+  slice?: number;
+  sliceTotal?: number;
+  sliceRetry?: boolean;
 }
 
 export interface RoundInfo {
@@ -122,6 +126,8 @@ export interface RoundInfo {
   reviewerRan?: boolean;
   /** ADR 0025: this round was a coverage pass. */
   coveragePass?: boolean;
+  /** ADR 0027: this round fanned out over the slices of a large change — how many, and which ones ended without a review. */
+  slices?: { total: number; failed: number[] };
   summary: string;
 }
 
@@ -163,6 +169,8 @@ export interface RunManifest {
   changeCoverage?: ChangeCoverageSummaryView;
   coverage?: AuditCoverageSummaryView;
   units?: Array<{ id: string; module: string; state: string; reason?: string; files: number; attempts: number }>;
+  /** ADR 0027: the slices of the fan-out whose review did not complete — present only when a slice failed. `unreadHunks` is how many of the slice's hunks no session had received when the run ended (zero once coverage passes delivered them). */
+  sliceFailures?: Array<{ slice: number; files: string[]; error: string; unreadHunks: number }>;
 }
 
 export interface FeedbackEventView {
@@ -187,6 +195,10 @@ export interface LiveSessionState {
   attempt?: number;
   displayId?: string;
   angle?: string;
+  /** ADR 0027: a slice session's 1-based position among the change's slices, and whether it is the retry of a slice whose first session failed. */
+  slice?: number;
+  sliceTotal?: number;
+  sliceRetry?: boolean;
   transcriptFile?: string;
   prompt: string;
   startedAt: number;
@@ -262,6 +274,10 @@ export type RunEvent =
       attempt?: number;
       displayId?: string;
       angle?: string;
+      /** ADR 0027: a slice session's 1-based position among the change's slices, and whether it is the retry of a slice whose first session failed. */
+      slice?: number;
+      sliceTotal?: number;
+      sliceRetry?: boolean;
       transcriptFile?: string;
       prompt: string;
     })

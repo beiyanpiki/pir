@@ -143,6 +143,15 @@ ${MODEL_TIMEOUT_HELP}
                       correctness, concurrency, security, contracts,
                       performance — or "all". Capped at 4 parallel sessions,
                       budget-guarded; later rounds stay general
+  --slices <mode>     large-change slice fan-out: when the reviewed diff is
+                      large (over 48,000 diff characters, or over 24 files with
+                      at least 12,000), round 1 runs one reviewer session per
+                      slice of the diff — files that belong together stay
+                      together — each with its slice delivered in the prompt,
+                      at most 4 at a time; --angles is then skipped, and a
+                      slice that fails twice is reported, not thrown (only a
+                      round in which every slice fails fails the run).
+                      auto (default) or off; find only
   --plugins <list>    language packs injecting language-specific review
                       directions (frontend, golang and typescript ship
                       today; more packs follow): comma-separated names,
@@ -526,6 +535,7 @@ export const VALUE_FLAGS = new Set([
   "--model-timeout",
   "--verify-model",
   "--angles",
+  "--slices",
   "--provider",
   "--cwd",
   "--status",
@@ -797,6 +807,7 @@ export async function executePirCommand(argv: string[], opts: ExecOptions = {}):
     if (flags.has("--max-rounds")) throw new UsageError("audit has no global round limit; units and budgets bound the run (see --max-tokens)");
     if (flags.has("--branch")) throw new UsageError("audit selects a commit with --head; --branch is not supported");
     if (flags.has("--angles")) throw new UsageError("audit has no finder fan-out in v1; --angles is a find-only flag (experimental)");
+    if (flags.has("--slices")) throw new UsageError("audit reviews the whole snapshot, not a change, so there is nothing to slice; --slices is a find-only flag");
     if (flags.has("--rule")) throw new UsageError("--rule applies to find only (audit has no change-mode prompt)");
     if (flags.has("--background") || flags.has("--background-file")) {
       throw new UsageError("audit has no reviewer background; --background/--background-file are find-only flags (ADR 0016 Part I)");
@@ -1202,6 +1213,19 @@ export function anglesFlag(flags: Map<string, string | boolean>): string[] | und
 }
 
 /**
+ * --slices <auto|off> (ADR 0027): whether a large change's round 1 fans out
+ * over the slices of its diff. Absent is `auto` — fan out when the reviewed
+ * change is large, run as before otherwise; `off` never fans out. Find-only.
+ */
+export function slicesFlag(flags: Map<string, string | boolean>): "auto" | "off" | undefined {
+  const raw = flags.get("--slices");
+  if (raw === undefined) return undefined;
+  const value = typeof raw === "string" ? raw.trim() : "";
+  if (value === "auto" || value === "off") return value;
+  throw new UsageError(`invalid --slices: ${typeof raw === "string" ? JSON.stringify(raw) : "a value is required"} ("auto" or "off")`);
+}
+
+/**
  * ADR 0016 Part I: `--background` / `--background-file` → the prompt-ready
  * record. `--background-file` wins with a warning; every guard failure is a
  * usage error, so a run never starts half-set. Warnings go to the caller's
@@ -1306,7 +1330,7 @@ async function cmdFind(
   // session, no writes. Run-shaping flags cannot affect a selection, so they
   // are rejected instead of silently ignored (the audit --dry-run precedent).
   if (flags.get("--preview") === true) {
-    for (const shaping of ["--max-rounds", "--max-tokens", "--max-findings", "--verify-concurrency", "--min-confidence", "--fail-on", "--model", "--verify-model", "--angles", "--plugins", "--rule", "--background", "--background-file"]) {
+    for (const shaping of ["--max-rounds", "--max-tokens", "--max-findings", "--verify-concurrency", "--min-confidence", "--fail-on", "--model", "--verify-model", "--angles", "--slices", "--plugins", "--rule", "--background", "--background-file"]) {
       if (flags.has(shaping)) {
         throw new UsageError(`find --preview previews the file selection only; ${shaping} shapes a real run`);
       }
@@ -1345,6 +1369,7 @@ async function cmdFind(
       model: flags.get("--model") as string | undefined,
       verifierModel: verifierModelFlag(flags),
       angles: anglesFlag(flags),
+      slices: slicesFlag(flags),
       ...(await parsePluginsFlag(flags)),
       ...(typeof ruleFile === "string" ? { ruleFile } : {}),
       ...(background ? { background } : {}),
@@ -1396,6 +1421,8 @@ async function cmdFind(
           durationMs: result.durationMs,
           incomplete: result.incomplete,
           pendingCandidates: result.pendingCandidates,
+          // ADR 0027: empty unless the change fanned out and a slice's review did not complete.
+          sliceFailures: result.sliceFailures,
           pendingFindings: result.pendingFindings.map((row) => toFindingView(ctx, row)),
           verificationErrors: result.verificationErrors,
           uncertaintyReasons: result.uncertaintyReasons,
@@ -1418,6 +1445,7 @@ async function cmdFind(
         stoppedBecause: result.stoppedBecause,
         incomplete: result.incomplete,
         pendingCandidates: result.pendingCandidates,
+        sliceFailures: result.sliceFailures,
         transcriptDir: result.transcriptDir,
         runId: result.runId,
         runVerdict: result.runVerdict,
@@ -1446,7 +1474,7 @@ async function cmdSummarize(
   if (flags.has("--format")) {
     throw new UsageError("--format applies to find/audit output; summarize prints text or --json");
   }
-  for (const shaping of ["--max-rounds", "--max-tokens", "--max-findings", "--verify-concurrency", "--min-confidence", "--fail-on", "--verify-model", "--angles", "--plugins", "--rule", "--background", "--background-file"]) {
+  for (const shaping of ["--max-rounds", "--max-tokens", "--max-findings", "--verify-concurrency", "--min-confidence", "--fail-on", "--verify-model", "--angles", "--slices", "--plugins", "--rule", "--background", "--background-file"]) {
     if (flags.has(shaping)) {
       throw new UsageError(`${shaping} shapes a find/audit run; summarize runs one session with no such knobs`);
     }

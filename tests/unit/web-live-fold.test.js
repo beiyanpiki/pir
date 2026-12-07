@@ -154,3 +154,14 @@ test("live fold: raw chunks that repeat the held prefix still append (dogfood F-
   }
   assert.equal(tailText(fold.append(events), "s1"), "-------\ntext", "repeated-prefix chunks concatenate, never truncate");
 });
+
+test("live fold: a slice session's position, the slice count and the retry marker travel with its session (ADR 0027)", () => {
+  const fold = createLiveFold();
+  const views = fold.append(mergeEvents([], [{ ...start("s1"), slice: 2, sliceTotal: 3, sliceRetry: true }, start("s2")]));
+  const picked = (sessionId) => {
+    const { slice, sliceTotal, sliceRetry } = views.find((session) => session.sessionId === sessionId);
+    return [slice, sliceTotal, sliceRetry];
+  };
+  assert.deepEqual(picked("s1"), [2, 3, true]);
+  assert.deepEqual(picked("s2"), [undefined, undefined, undefined]);
+});

@@ -32,6 +32,20 @@ export { FILTER_VERSION, MAX_AUDIT_FILE_BYTES, pathMatchesGlob } from "./changes
 export type { EntryClass, PathRule } from "./changes/filter.js";
 export { planAuditUnits, PLANNER_VERSION } from "./core/audit-planner.js";
 export type { ReviewWorkUnit, OwnedRange } from "./core/audit-planner.js";
+export {
+  isLargeChange,
+  planSlices,
+  sliceFilesOf,
+  MAX_SLICES,
+  SLICE_FANOUT_MIN_CHARS,
+  SLICE_FANOUT_MIN_FILES,
+  SLICE_FANOUT_CONCURRENCY,
+  SLICE_FANOUT_MIN_FILES_CHARS,
+  SLICE_INLINE_MAX_CHARS,
+  SLICE_MAX_FILES,
+  SLICE_TARGET_CHARS,
+} from "./core/change-slices.js";
+export type { Slice, SliceFailure, SliceFile, SlicePlan, SlicePlanInput } from "./core/change-slices.js";
 export { CoverageLedger } from "./core/coverage.js";
 export type { CoverageFileState, CoverageSummary, FileCoverageRecord } from "./core/coverage.js";
 export { runReviewerRound } from "./agents/reviewer.js";

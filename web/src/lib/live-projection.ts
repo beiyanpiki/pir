@@ -195,6 +195,12 @@ export interface WorkflowSession {
   findingMappings: Array<{ from: string; to: string }>;
 }
 
+/** ADR 0027: how the timeline names a slice session — `slice i/K`, and ` (retry)` for a slice's second attempt; any other session has no such label. */
+export function sliceLabel(session: { slice?: number; sliceTotal?: number; sliceRetry?: boolean } | undefined): string | undefined {
+  if (session?.slice === undefined) return undefined;
+  return `slice ${session.slice}/${session.sliceTotal ?? "?"}${session.sliceRetry ? " (retry)" : ""}`;
+}
+
 /** A single reconciled index drives the workflow, rail and stream anchors. */
 export function workflowSessions(events: RunEvent[] | null, refs: SessionRef[]): WorkflowSession[] {
   const starts: Array<Extract<RunEvent, { kind: "session-start" }>> = [];
@@ -218,7 +224,7 @@ export function workflowSessions(events: RunEvent[] | null, refs: SessionRef[]):
         ...(ref?.sessionId ? [`runtime:${ref.sessionId}`] : [])])],
       kind: ref?.sessionKind ?? live!.sessionKind,
       status: end ? end.error ? "failed" : "completed" : live ? "running" : "archived",
-      label: mappedDisplayId ?? ref?.displayId ?? live?.displayId ?? ref?.angle ?? live?.angle ?? ref?.sessionKind ?? live!.sessionKind,
+      label: mappedDisplayId ?? ref?.displayId ?? live?.displayId ?? sliceLabel(ref) ?? sliceLabel(live) ?? ref?.angle ?? live?.angle ?? ref?.sessionKind ?? live!.sessionKind,
       ...(ref?.file || live?.transcriptFile ? { file: ref?.file ?? live?.transcriptFile } : {}),
       ...(ref?.round !== undefined || live?.round !== undefined ? { round: ref?.round ?? live?.round } : {}),
       findingIds: [...new Set(findingMappings.map((entry) => entry.to))], findingMappings,

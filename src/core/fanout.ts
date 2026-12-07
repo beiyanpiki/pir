@@ -9,9 +9,9 @@ import type { ChangeCoverage } from "./change-coverage.js";
 /**
  * Supervisor-side reviewer fan-out (ADR 0003 decision 1: parallelism is deterministic orchestration in the supervisor, never a model-facing spawn tool, so budget accountability and reproducibility survive it).
  *
- * `findIssues` runs round 1's angle fan-out on this machinery: a bounded worker pool, a per-session budget charge with coverage-evidence replay, displayId reassignment across the merged candidates, per-session transcript id maps with transitive survivor folding, and a failure merge into one `ReviewerRoundError`. That bookkeeping carries about fifteen dogfood regressions (F-122…F-148), so it lives here once — model-free tested — instead of being copied by the next supervisor-side fan-out (diff slices for large changes).
+ * `findIssues` runs round 1's angle fan-out on this machinery, and — since ADR 0027 — the slice fan-out of a large change builds on the same helpers: a bounded worker pool, a per-session budget charge with coverage-evidence replay, displayId reassignment across the merged candidates, per-session transcript id maps with transitive survivor folding, and a failure merge into one `ReviewerRoundError`. That bookkeeping carries about fifteen dogfood regressions (F-122…F-148), so it lives here once — model-free tested — instead of being copied by the next supervisor-side fan-out.
  *
- * Division of labor: these helpers own only the mechanics of one fan-out round. The supervisor keeps every `state` mutation, the dedup against prior-round knowledge, and the order in which the helpers run — that order is part of the contract the cited findings fixed.
+ * Division of labor: these helpers own only the mechanics of one fan-out round. The supervisor keeps every `state` mutation and the order in which the helpers run — that order is part of the contract the cited findings fixed, and `composeFanoutRound` in the supervisor is where both fan-outs share it.
  */
 
 /** One unit of fan-out work: a stable id (its label in the settled result, the failure message and the transcript ref) and the thunk that runs it. */
@@ -67,7 +67,7 @@ export type FanoutSessionAccounting = Pick<ReviewerRoundResult, "usage" | "cover
  *
  * The caller does this per completed session the moment the pool settles and before anything else can throw: a sibling session failing must not discard the reads that already landed (dogfood F-122). Evidence replays first and the charge lands second, both in the order the session recorded them.
  *
- * `fallback` is the prompt-side content shared by every session of the round (memory pack, language guidance, user background, PROJECT RULES section — the latter is prompt content too, dogfood F-7/F-9); the session's own assistant text and summary are appended, so a session without measured usage is estimated from everything its prompt actually carried and attributed to the reviewer role. A hunk entry's optional line count travels with it on the replay (ADR 0025): a coverage pass delivers a hunk it could only partly fit by line count, and the ledger must not take that for the whole hunk. No angle session carries a pass today; the replay simply stays consistent with the single-session one.
+ * `fallback` is the prompt-side content shared by every session of the round (memory pack, language guidance, user background, PROJECT RULES section — the latter is prompt content too, dogfood F-7/F-9; and for a slice session the rendered slice section, ADR 0027); the session's own assistant text and summary are appended, so a session without measured usage is estimated from everything its prompt actually carried and attributed to the reviewer role. A hunk entry's optional line count travels with it on the replay (ADR 0025): a coverage pass delivers a hunk it could only partly fit by line count, and the ledger must not take that for the whole hunk.
  */
 export function settleFanoutSession(
   session: FanoutSessionAccounting,
@@ -78,6 +78,27 @@ export function settleFanoutSession(
   for (const hunk of session.coverageEvidence?.hunks ?? []) coverage.recordHunk(hunk.path, hunk.hunkIndex, hunk.lines);
   for (const read of session.coverageEvidence?.reads ?? []) coverage.recordRead(read.path, read.range);
   budget.chargeSession(session.usage, "reviewer", ...fallback, session.assistantText, session.summary);
+}
+
+/**
+ * Charge one FAILED fan-out session to the budget and replay into the run's ledger what the session did itself: its head reads and the hunks it paged.
+ *
+ * The slice fan-out tolerates failure (ADR 0027): a slice that failed is retried, and one that failed twice is recorded while the review goes on. Its account therefore lands the moment it fails — nothing throws later on its behalf — and `fallback` is what it is estimated from when it reports no measured usage: the caller passes what its prompt carried for a session that ran, the same texts a completed session is estimated from (dogfood F-246), and only the error message for one that was never created, which is what the run-failure path estimates any session without usage from.
+ *
+ * What is deliberately not replayed is the diff a slice delivered in its prompt. The review of those hunks did not complete: the retry or a coverage pass delivers them again, so a replay would count one delivery twice, or count a part as the whole hunk. The session's own work stands (dogfood F-122): its reads, and the hunks it chose to page with `get_change` — another slice's diff read as context, or one of its own the inline cap left out — which nothing delivers again on its behalf (dogfood F-242). The two kinds are told apart by `lines`: a prompt-delivered entry always carries one, the count of the lines its prompt delivered (see `runReviewerRound`), and a paged or inlined one never does. A paged entry covers its hunk whole, as it always did. A failure that is not a reviewer round's — a session that was never created — carries neither and charges only its message.
+ */
+export function settleFailedFanoutSession(
+  error: unknown,
+  budget: Budget,
+  coverage: Pick<ChangeCoverage, "recordHunk" | "recordRead">,
+  ...fallback: Array<string | undefined>
+): void {
+  const failed = error instanceof ReviewerRoundError ? error : undefined;
+  for (const hunk of failed?.coverageEvidence?.hunks ?? []) {
+    if (hunk.lines === undefined) coverage.recordHunk(hunk.path, hunk.hunkIndex);
+  }
+  for (const read of failed?.coverageEvidence?.reads ?? []) coverage.recordRead(read.path, read.range);
+  budget.chargeSession(failed?.usage, "reviewer", ...fallback);
 }
 
 /**
@@ -153,12 +174,25 @@ export function foldFanoutIdMaps(
   }
 }
 
+/** How a failed fan-out round names itself in its merged error: one label per kind of fan-out, so a reader can tell which parallel sessions failed. */
+export const ANGLE_FANOUT_FAILURE_LABEL = "angle fan-out failures";
+export const SLICE_FANOUT_FAILURE_LABEL = "slice fan-out failures";
+
+export interface MergeFanoutFailuresOptions {
+  /** The label of the merged failure's message; the angle fan-out's when absent. */
+  label?: string;
+  /**
+   * The caller already charged every failed session's usage and replayed what the ledger keeps of its evidence — the slice fan-out settles each attempt the moment it fails (`settleFailedFanoutSession`). The merged error then carries neither usage nor evidence and is marked `settled`, so the run-failure path neither charges nor replays on top, and no delivered diff of a failed slice is replayed.
+   */
+  settled?: boolean;
+}
+
 /**
  * Merge the failed sessions of a fan-out into the single `ReviewerRoundError` the round fails with. An empty `failed` list is a caller bug and throws: there is no failure to describe, and an error naming no id would fail the run for an unrelated, misleading reason.
  *
- * Single-session failure semantics: one error carries every session's recovered candidates (`recovered`, the caller's cross-angle dedup of the merged batch) plus the failed sessions' evidence for the catch-block replay. `usage` carries ONLY the failed sessions' measured usage — the completed sessions were already charged by the caller, and the catch block charges the error's usage exactly once (F-128, F-133) — so an unmeasured failure contributes nothing, and a fan-out with no measured failure yields no usage at all rather than a zeroed record. A lone failure keeps its own cause untouched; several are wrapped in an Error naming every failed id, not just the first (F-131). `crossAngle` marks the candidates as merged across sessions, so recovery dedups with the same relaxation the success path used (dogfood F-140).
+ * Single-session failure semantics: one error carries every session's recovered candidates (`recovered`, the caller's cross-angle dedup of the merged batch) plus the failed sessions' evidence for the catch-block replay. `usage` carries ONLY the failed sessions' measured usage — the completed sessions were already charged by the caller, and the catch block charges the error's usage exactly once (F-128, F-133) — so an unmeasured failure contributes nothing, and a fan-out with no measured failure yields no usage at all rather than a zeroed record. A lone failure keeps its own cause untouched; several are wrapped in an Error naming every failed id, not just the first (F-131), under `options.label`. `crossAngle` marks the candidates as merged across parallel sessions, so recovery dedups with the same relaxation the success path used (dogfood F-140); the name is the angle fan-out's and means "merged across parallel sessions" for every fan-out. With `options.settled` the error carries no usage and no evidence at all (see `MergeFanoutFailuresOptions`).
  */
-export function mergeFanoutFailures(failed: ReadonlyArray<FanoutFailure>, recovered: readonly CandidateFinding[]): ReviewerRoundError {
+export function mergeFanoutFailures(failed: ReadonlyArray<FanoutFailure>, recovered: readonly CandidateFinding[], options: MergeFanoutFailuresOptions = {}): ReviewerRoundError {
   if (failed.length === 0) throw new Error("mergeFanoutFailures: no failed session to merge");
   const evidence = {
     hunks: failed.flatMap(({ err }) => (err instanceof ReviewerRoundError ? err.coverageEvidence?.hunks ?? [] : [])),
@@ -180,6 +214,12 @@ export function mergeFanoutFailures(failed: ReadonlyArray<FanoutFailure>, recove
   }));
   const cause = failed.length === 1
     ? failed[0]!.err
-    : new Error(`angle fan-out failures: ${failed.map(({ id, err }) => `[${id}] ${err instanceof Error ? err.message : String(err)}`).join("; ")}`);
-  return new ReviewerRoundError(cause, [...recovered], mergedUsage, evidence, { crossAngle: true });
+    : new Error(`${options.label ?? ANGLE_FANOUT_FAILURE_LABEL}: ${failed.map(({ id, err }) => `[${id}] ${err instanceof Error ? err.message : String(err)}`).join("; ")}`);
+  return new ReviewerRoundError(
+    cause,
+    [...recovered],
+    options.settled ? undefined : mergedUsage,
+    options.settled ? undefined : evidence,
+    { crossAngle: true, ...(options.settled ? { settled: true } : {}) },
+  );
 }

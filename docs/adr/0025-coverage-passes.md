@@ -43,7 +43,7 @@ Two earlier decisions shape the answer. [ADR 0011](0011-deferred-and-rejected-di
 
 - Measured pass transcripts show a negligible findings yield for the cost: tighten the trigger, for example to runs with whole files uncovered.
 - The 40-hunk and 24,000-character bounds prove too small or too large for real diffs: adjust them, or exempt generated-like paths from delivery.
-- Large changes need parallel attention rather than sequential passes: a slice fan-out builds on `nextCoveragePass` and `hunksUncoveredByReads`, under [ADR 0011](0011-deferred-and-rejected-directions.md) Part I's conditions.
+- Large changes need parallel attention rather than sequential passes: a slice fan-out builds on `nextCoveragePass` and `hunksUncoveredByReads`, under [ADR 0011](0011-deferred-and-rejected-directions.md) Part I's conditions. Met on 2026-12-08: [ADR 0027](0027-slice-fan-out-of-a-large-change.md) builds the fan-out on that packing (with a path filter) and that read check.
 - A consumer asks for coverage to be a hard guarantee: that reverses [ADR 0004](0004-change-mode-review-pipeline.md) Part II and must be decided there first.
 
 ## References

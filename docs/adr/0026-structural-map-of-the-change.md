@@ -40,7 +40,7 @@ Waiting for each model to reach for `find_*` on its own did not produce that. Th
 
 - Transcripts still show who-calls questions answered by `search_text`, or sessions ignore the section: revisit the placement and the legend before raising any bound.
 - An end-to-end benchmark round can attribute cross-file findings to the map, or their absence to its bounds: re-tune the defaults with the token cost stated, as ADR 0004 Part IV requires for its own cap.
-- ADR 0011 Part I's slicing of large changesets is reopened: `buildChangeStructure` already returns the per-file symbols and sites that clustering files into slices needs, and should be that fan-out's input rather than a second index pass.
+- ADR 0011 Part I's slicing of large changesets is reopened: `buildChangeStructure` already returns the per-file symbols and sites that clustering files into slices needs, and should be that fan-out's input rather than a second index pass. Met on 2026-12-08: [ADR 0027](0027-slice-fan-out-of-a-large-change.md)'s planner groups a definition with the files whose changed call sites reach it, read from the same map, in the same single pass.
 - Codegraph reports symbol nesting or a definition's end line (its `query` already returns `endLine`; the file symbol map does not), or offers an index pinned to a revision: replace the extent heuristic with real extents, which also restores the relations of a hunk inside a large function, and retire the unpinned caution.
 - Index calls get cheaper (a persistent server instead of one process per call) or the measured build routinely approaches its 60 s budget: revisit the call budget and the concurrency.
 

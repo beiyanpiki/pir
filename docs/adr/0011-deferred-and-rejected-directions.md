@@ -8,7 +8,7 @@ did not pursue, delivered in PR #146:
 
 | Part | Direction | Source | Outcome |
 | --- | --- | --- | --- |
-| I | Deterministic slicing of large changesets | ADR 0011 | rejected — trigger did not fire |
+| I | Deterministic slicing of large changesets | ADR 0011 | rejected 2026-10-20 — trigger did not fire; replaced by [ADR 0027](0027-slice-fan-out-of-a-large-change.md) on 2026-12-08 |
 | II | Session-audit enhancements | ADR 0012 | rejected — trigger did not fire |
 | III | OCR second-pass non-borrows | ADR 0021 | recorded — ten directions closed at their current evidence level |
 
@@ -106,6 +106,8 @@ correctness gate.
   coverage-ledger lever.
 
 Note (2026-12-07): the **Coverage** condition was met in production — typical two-round reviews ended with a third to a half of the hunks unread — and attention is addressed by [ADR 0025](0025-coverage-passes.md), not by slicing. Slicing is reconsidered separately, on the density and budget conditions above.
+
+Amendment (2026-12-08): the decision above is **replaced by [ADR 0027](0027-slice-fan-out-of-a-large-change.md)**, which ships deterministic slicing of a large change. It was not the Density or Budget condition that reopened it: coverage passes shipped and a large change's diff was still delivered late, to general sessions that owned nothing, one after another — this Part's own Coverage condition read as "attention, delivered serially". The structural map ([ADR 0026](0026-structural-map-of-the-change.md)) then supplied what grouping needs, in the index pass the map already makes. Of the five constraints this Part set for a reopened slicing, one holds as written — slicing is never a correctness gate — and four are varied, each for a stated reason: slices are whole files that belong together rather than hunks by adjacency, because a reviewer session owns files and the map names the couplings; the slices of a change run as parallel sessions of one round rather than as one round each; the dedup across slices is the finding identity's existing cross-session collapse rather than a new fingerprint; and failure no longer falls back to a single pass but is tolerated per slice — a failed slice is retried once and then recorded, the run ends `incomplete` and its diff goes to the coverage passes — which keeps what the fallback was for, that a failed slice never fails a review that could have completed. The grouping is deterministic, as the rejected design did not ask it to be. The evidence and the bounds are ADR 0027's: an A/B on two large changes of this repository, against the criteria fixed before the runs.
 
 ### Consequences
 

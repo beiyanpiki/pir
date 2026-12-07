@@ -359,3 +359,17 @@ test("event cap: a non-coalescible delta tail cannot outgrow the cap", () => {
     registry.dispose();
   }
 });
+
+test("a slice session's position, the slice count and the retry marker reach the live session state (ADR 0027)", () => {
+  const registry = new LiveRegistry({ maxBufferedChars: 10_000, endedRunGraceMs: 60_000, pruneIntervalMs: 60_000 });
+  try {
+    emitRunEventForTest(runStart("S"));
+    emitRunEventForTest({ ...sessionStart("S", "s1", "slice prompt"), slice: 2, sliceTotal: 3, sliceRetry: true });
+    emitRunEventForTest(sessionStart("S", "s2", "any other prompt"));
+    const sessions = registry.snapshot("S").sessions;
+    assert.deepEqual(sessions.map(({ slice, sliceTotal, sliceRetry }) => [slice, sliceTotal, sliceRetry]), [[2, 3, true], [undefined, undefined, undefined]]);
+    for (const key of ["slice", "sliceTotal", "sliceRetry"]) assert.equal(key in sessions[1], false, "a session that is not a slice's keeps its shape");
+  } finally {
+    registry.dispose();
+  }
+});
