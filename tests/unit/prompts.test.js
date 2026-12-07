@@ -652,6 +652,72 @@ const REVIEWER_PASS = {
 const FINISH = { summary: "judged the delivered hunk", nextFocus: [], needsMoreRounds: false };
 const READ_REFUSAL = "ERROR: Coverage pass incomplete: the new-side regions of delivered hunks in these files were not read at head in this session: counter.ts. Read each region with read_code (revision head), then call finish_round again.";
 
+test("reviewer coverage pass: finish_round is refused until the delivered hunk's region is read at head in this session", async () => {
+  const evidence = evidenceCtx();
+  try {
+    const texts = [];
+    const f = factory(async (tool, prompt) => {
+      assert.match(prompt, /COVERAGE PASS 1: earlier rounds ended without reading 1 of 1 diff hunk\(s\)/);
+      texts.push((await tool("finish_round").execute(FINISH)).text);
+      // The old side is not the delivered region: a merge-base-style read of the same lines does not count.
+      texts.push((await tool("read_code").execute({ path: "counter.ts", revision: "base" })).text.startsWith("ERROR") ? "read-error" : "base-read");
+      texts.push((await tool("finish_round").execute(FINISH)).text);
+      texts.push((await tool("read_code").execute({ path: "counter.ts", startLine: 1, endLine: 1 })).text.split("\n")[0]);
+      texts.push((await tool("finish_round").execute(FINISH)).terminate === true ? "accepted" : "still-refused");
+    });
+    const result = await runReviewerRound({ ...reviewerDeps(f), ctx: evidence.ctx, coveragePass: REVIEWER_PASS });
+    assert.deepEqual(texts, [
+      READ_REFUSAL,
+      "base-read",
+      READ_REFUSAL,
+      "snapshot: revision=head commit=" + evidence.ctx.headCommit + ' path="counter.ts"',
+      "accepted",
+    ]);
+    assert.equal(result.submitted, true);
+    // The delivered hunk is ledger evidence like a paged one, and only the head read is a read.
+    assert.deepEqual(result.coverageEvidence.hunks, [{ path: "counter.ts", hunkIndex: 0, lines: 2 }]);
+    assert.deepEqual(result.coverageEvidence.reads, [{ path: "counter.ts", range: { startLine: 1, endLine: 1 } }]);
+  } finally {
+    evidence.repo.cleanup();
+  }
+});
+
+test("reviewer coverage pass: finish_round is refused at most twice, so a session that never reads still ends", async () => {
+  const evidence = evidenceCtx();
+  try {
+    const outcomes = [];
+    const f = factory(async (tool) => {
+      for (let call = 0; call < 3; call++) {
+        const output = await tool("finish_round").execute(FINISH);
+        outcomes.push(output.terminate === true ? "accepted" : output.text);
+      }
+    });
+    const result = await runReviewerRound({ ...reviewerDeps(f), ctx: evidence.ctx, coveragePass: REVIEWER_PASS });
+    assert.deepEqual(outcomes, [READ_REFUSAL, READ_REFUSAL, "accepted"]);
+    assert.equal(result.submitted, true);
+    assert.deepEqual(result.coverageEvidence.hunks, [{ path: "counter.ts", hunkIndex: 0, lines: 2 }]);
+    assert.deepEqual(result.coverageEvidence.reads, []);
+  } finally {
+    evidence.repo.cleanup();
+  }
+});
+
+test("reviewer coverage pass: a deletion-only hunk has no head region, so nothing is asked of the session", async () => {
+  const evidence = evidenceCtx();
+  try {
+    const deletionOnly = { ...REVIEWER_PASS, files: [{ path: "counter.ts", status: "modified", hunks: [{ ...REVIEWER_PASS.files[0].hunks[0], newStart: 0, newLineCount: 0, lines: ["-export const next = (n: number) => n + 1;"] }] }] };
+    let accepted = false;
+    const f = factory(async (tool) => {
+      accepted = (await tool("finish_round").execute(FINISH)).terminate === true;
+    });
+    const result = await runReviewerRound({ ...reviewerDeps(f), ctx: evidence.ctx, coveragePass: deletionOnly });
+    assert.equal(accepted, true, "no read is demanded for a hunk with no new-side lines");
+    assert.deepEqual(result.coverageEvidence.hunks, [{ path: "counter.ts", hunkIndex: 0, lines: 1 }], "the evidence carries the lines delivered, here the hunk's single line");
+  } finally {
+    evidence.repo.cleanup();
+  }
+});
+
 test("reviewer coverage pass: a session that fails after the prompt still delivered its hunks; a session never created delivered nothing", async () => {
   const evidence = evidenceCtx();
   try {

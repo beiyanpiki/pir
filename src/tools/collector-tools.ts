@@ -255,7 +255,18 @@ export interface RoundOutcome {
   coverage?: string[]; unresolvedQuestions?: string[]; blockers?: string[];
 }
 
-export function createFinishRoundTool(outcome: RoundOutcome): ReviewTool {
+export interface FinishRoundOptions {
+  /**
+   * Optional completion check at the tool boundary (ADR 0025, after audit
+   * mode's read requirement): while it returns a message, finish_round is
+   * refused — the session stays open and hears why — and the round ends only
+   * once it returns null. Refusing is the tool's whole job here; how many
+   * times a session may be refused is the guard owner's decision.
+   */
+  guard?: () => string | null;
+}
+
+export function createFinishRoundTool(outcome: RoundOutcome, options: FinishRoundOptions = {}): ReviewTool {
   return {
     name: "finish_round",
     description: "End this round, alone after all candidates are recorded. Summarize actual coverage and unresolved questions, not desired findings.",
@@ -267,6 +278,9 @@ export function createFinishRoundTool(outcome: RoundOutcome): ReviewTool {
     async execute(params) {
       try {
         if (outcome.submitted) throw new Error("finish_round was already submitted.");
+        // A speaking guard answers before the parameters are looked at: an incomplete round is incomplete whatever it submits, and one correctable error at a time is what the session can act on.
+        const refusal = options.guard?.();
+        if (refusal) return { text: `ERROR: ${refusal}` };
         const summary = text(params.summary, "summary");
         const nextFocus = strings(params.nextFocus, "nextFocus");
         if (typeof params.needsMoreRounds !== "boolean") throw new Error("needsMoreRounds must be boolean.");

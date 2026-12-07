@@ -5,6 +5,7 @@ import type { CandidateFinding } from "../findings/types.js";
 import type { RepoSnapshot } from "../changes/snapshot.js";
 import { changedFileSummary } from "../changes/change-set.js";
 import type { ReviewWorkUnit } from "../core/audit-planner.js";
+import { hunksUncoveredByReads } from "../core/change-coverage.js";
 import type { ToolContext } from "../tools/context.js";
 import type { SessionEventEmitter } from "../observability/run-events.js";
 import {
@@ -135,6 +136,9 @@ export interface ReviewerDeps {
   onSessionEvent?: SessionEventEmitter;
 }
 
+/** ADR 0025: a coverage pass refuses finish_round at most this often, so a session that will not read cannot loop. */
+const COVERAGE_PASS_MAX_READ_REFUSALS = 2;
+
 /**
  * One reviewer round: a fresh isolated session explores the target and must
  * emit candidates through record_candidate and end via finish_round. Change
@@ -172,6 +176,20 @@ export async function runReviewerRound(deps: ReviewerDeps): Promise<ReviewerRoun
   const deliveredHunks = deps.coveragePass
     ? deps.coveragePass.files.flatMap((file) => file.hunks.map((hunk) => ({ path: file.path, hunkIndex: hunk.hunkIndex, lines: hunk.lines.length, newStart: hunk.newStart, newLineCount: hunk.newLineCount })))
     : [];
+  // Audit mode's completion check, applied to a pass: the round may end only
+  // once this session has read every delivered hunk's new-side region at
+  // head — diff lines delivered are not code the model opened. At most two
+  // refusals: the third finish_round is accepted, because a session that
+  // will not read must not loop (the delivered hunks are covered regardless).
+  let readRefusals = 0;
+  const coveragePassGuard = (): string | null => {
+    if (readRefusals >= COVERAGE_PASS_MAX_READ_REFUSALS) return null;
+    const unread = hunksUncoveredByReads(deliveredHunks, headReads);
+    if (unread.length === 0) return null;
+    readRefusals += 1;
+    return `Coverage pass incomplete: the new-side regions of delivered hunks in these files were not read at head in this session: ${unread.join(", ")}. Read each region with read_code (revision head), then call finish_round again.`;
+  };
+
   const tools = [
     ...(deps.audit
       ? [createListSnapshotFilesTool(sessionCtx, deps.audit.snapshot)]
@@ -184,7 +202,7 @@ export async function runReviewerRound(deps: ReviewerDeps): Promise<ReviewerRoun
     createFindReferencesTool(sessionCtx),
     ...createMemoryTools(sessionCtx),
     createRecordCandidateTool(sessionCtx, collector, deps.round),
-    createFinishRoundTool(outcome),
+    createFinishRoundTool(outcome, deps.coveragePass ? { guard: coveragePassGuard } : {}),
   ];
 
   const session = await deps.factory.createSession({
