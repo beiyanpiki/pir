@@ -375,6 +375,7 @@ as *shipped, effect not measured*.
 - A crafted filename can be visible but cannot become a separate line or an
   unbounded value. A change over 60 files gets a truncated list with the
   remainder line; the full set stays reachable through `get_change`.
+- *2026-12-07, follow-up:* the cross-file counterpart landed as the structural map of the change ([ADR 0026](0026-structural-map-of-the-change.md)) — every change-mode reviewer session now also receives the changed symbols and who calls them, so attention reaches the use sites of the change and not only its files.
 
 ### Acceptance mapping
 

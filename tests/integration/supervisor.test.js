@@ -2703,3 +2703,305 @@ test("findIssues: the change-mode gate keeps excluded diff bodies out of get_cha
     repo.cleanup();
   }
 });
+
+// ---------------------------------------------------------------------------
+// ADR 0026: the structural map of the change — computed once by findIssues
+// from the codegraph index and handed to every change-mode reviewer session.
+// ---------------------------------------------------------------------------
+
+const STRUCTURE_SYMBOLS = {
+  "src/pay.ts": [{ name: "retry", kind: "function", startLine: 1 }, { name: "retryAll", kind: "function", startLine: 3 }],
+  "src/ledger.ts": [{ name: "charge", kind: "function", startLine: 1 }],
+};
+const STRUCTURE_CALLERS = {
+  "retry@src/pay.ts": [{ name: "charge", qualifiedName: "charge", kind: "function", filePath: "src/ledger.ts", startLine: 1, callLine: 1 }],
+  "charge@src/ledger.ts": [{ name: "settle", qualifiedName: "settle", kind: "function", filePath: "src/billing.ts", startLine: 9, callLine: 90 }],
+};
+const STRUCTURE_HEADER = "STRUCTURAL MAP OF THIS CHANGE (from the unpinned codegraph index: navigation, not evidence — confirm every line with pinned read_code at head; an absent entry proves nothing)";
+/** The section's file lines, in change-set order; the legend follows. */
+const STRUCTURE_FILE_LINES = [
+  "src/ledger.ts: charge [function] :1-1 (hunk 0) ← src/billing.ts:90 settle",
+  "src/pay.ts: retry [function] :1-2 (hunk 0) ← src/ledger.ts:1 charge; retryAll [function] :3-3 (hunk 0)",
+];
+
+/** A structural provider over the context's degraded one; every call is recorded. `maps: {}` is a structural index that knows none of the changed files. */
+function structuralCodeMap(base, maps = STRUCTURE_SYMBOLS, relations = STRUCTURE_CALLERS) {
+  const calls = { fileSymbols: [], callers: [] };
+  return {
+    ...base,
+    kind: "codegraph",
+    structuralQueries: true,
+    calls,
+    async searchSymbols() { return []; },
+    async callees() { return []; },
+    async dependents() { return []; },
+    async fileSymbols(path) {
+      calls.fileSymbols.push(path);
+      const symbols = maps[path];
+      return symbols ? { path, indexed: true, symbols, usedBy: [] } : { path, indexed: false, symbols: [], usedBy: [] };
+    },
+    async callers(symbol, opts) {
+      calls.callers.push({ symbol, opts });
+      const key = `${symbol}@${opts.file}`;
+      return Object.hasOwn(relations, key) ? relations[key] : [];
+    },
+  };
+}
+
+/** Two changed files with real cross-file relations: `retry` is called from the ledger, `charge` from an unchanged file. */
+function structureRepo() {
+  const repo = createTempGitRepo("pir-structure-");
+  repo.write("src/pay.ts", "export function retry(): void {}\n");
+  repo.write("src/ledger.ts", "export function charge(): void {}\n");
+  repo.commit("init");
+  repo.write("src/pay.ts", "export function retry(): void { consumeQuota(); }\n\nexport function retryAll(): void {}\n");
+  repo.write("src/ledger.ts", "export function charge(): void { retry(); }\n");
+  repo.commit("introduce bug");
+  return repo;
+}
+
+async function structureContext(repo) {
+  return createAppContext(repo.dir, { noSyncIndex: true, dbPath: path.join(repo.dir, "m.sqlite") });
+}
+
+/** A reviewer that reads the whole diff (so no coverage pass follows), records its prompt and finishes. */
+function structureReviewer(prompts, needsMoreRounds = () => false) {
+  return async (tool, promptText) => {
+    prompts.push(promptText);
+    await readWholeDiff(tool);
+    await tool("finish_round").execute({ summary: "nothing found", nextFocus: [], needsMoreRounds: needsMoreRounds(prompts.length) });
+  };
+}
+
+/** The structural map section of a prompt, as its own blocks; empty when there is none. The section ends at whatever follows it: a coverage pass's block (ADR 0025) or the process rules. */
+function structureBlocks(prompt) {
+  const start = prompt.indexOf(`\n\n${STRUCTURE_HEADER}\n\n`);
+  if (start === -1) return [];
+  const end = prompt.indexOf("\n\nPROCESS\n\n", start);
+  assert.ok(end !== -1, "the map is followed by PROCESS");
+  const pass = prompt.indexOf("\n\nCOVERAGE PASS ", start);
+  return prompt.slice(start + 2, pass === -1 ? end : Math.min(pass, end)).split("\n\n");
+}
+
+test("findIssues: the structural map is computed once and handed to every reviewer round (structural map)", async () => {
+  const repo = structureRepo();
+  const ctx = await structureContext(repo);
+  const codeMap = structuralCodeMap(ctx.codeMap);
+  const prompts = [];
+  const events = [];
+  const factory = new FakeSessionFactory({ reviewerScript: structureReviewer(prompts, (round) => round < 2) });
+  try {
+    const outcome = await findIssues({
+      repoRoot: repo.dir, memory: ctx.memory, codeMap, factory,
+      options: { maxRounds: 2 }, onProgress: (event) => events.push(event),
+    });
+    assert.equal(outcome.rounds.length, 2);
+    assert.equal(prompts.length, 2);
+    for (const prompt of prompts) {
+      const blocks = structureBlocks(prompt);
+      assert.equal(blocks[0], STRUCTURE_HEADER);
+      assert.deepEqual(blocks.slice(1, -1), STRUCTURE_FILE_LINES);
+      assert.match(blocks.at(-1), /^How to read it: `<path>: <symbol> \[kind\] :start-end \(hunks i,j\)` is a definition this change touches/);
+      // Placement: after the changed-file map and its accounting request, before the process rules.
+      assert.ok(prompt.indexOf("ACCOUNT FOR EVERY CHANGED FILE") < prompt.indexOf(STRUCTURE_HEADER));
+      // The map is navigation: the prompt still asks for pinned confirmation.
+      assert.ok(prompt.includes("Pinned read_code/search_text/get_change are evidence for the reviewed revisions."));
+    }
+    // Exactly once per run: two rounds, and the provider was asked once per file and once per changed symbol, in change-set and map order.
+    assert.deepEqual(codeMap.calls.fileSymbols, ["src/ledger.ts", "src/pay.ts"]);
+    assert.deepEqual(codeMap.calls.callers, [
+      { symbol: "charge", opts: { file: "src/ledger.ts", limit: 10 } },
+      { symbol: "retry", opts: { file: "src/pay.ts", limit: 10 } },
+      { symbol: "retryAll", opts: { file: "src/pay.ts", limit: 10 } },
+    ]);
+    const mapEvents = events.filter((event) => event.message.startsWith("structural map"));
+    assert.deepEqual(mapEvents, [{
+      type: "info",
+      message: "structural map: 2/2 changed file(s) indexed, 3 changed symbol(s), 1 caller site(s) inside the change",
+    }]);
+    assert.equal(outcome.stoppedBecause, "reviewer signaled completion");
+  } finally {
+    ctx.memory.close();
+    repo.cleanup();
+  }
+});
+
+test("findIssues: --angles hands the same structural map to every angle session, computed once (structural map)", async () => {
+  const repo = structureRepo();
+  const ctx = await structureContext(repo);
+  const codeMap = structuralCodeMap(ctx.codeMap);
+  const prompts = [];
+  const factory = new FakeSessionFactory({ reviewerScript: structureReviewer(prompts) });
+  try {
+    await findIssues({
+      repoRoot: repo.dir, memory: ctx.memory, codeMap, factory,
+      options: { angles: ["correctness", "security"], maxRounds: 1 },
+    });
+    assert.equal(prompts.length, 2, "one session per angle");
+    for (const prompt of prompts) {
+      assert.match(prompt, /SPECIALIZED FOCUS \(angle "(correctness|security)"/);
+      assert.deepEqual(structureBlocks(prompt).slice(1, -1), STRUCTURE_FILE_LINES);
+    }
+    // The map belongs to the run, not to a session: two sessions, one batch of provider calls.
+    assert.deepEqual(codeMap.calls.fileSymbols, ["src/ledger.ts", "src/pay.ts"]);
+    assert.equal(codeMap.calls.callers.length, 3);
+  } finally {
+    ctx.memory.close();
+    repo.cleanup();
+  }
+});
+
+test("findIssues: a degraded index changes nothing — no section, no progress line, no provider call (structural map)", async () => {
+  const repo = structureRepo();
+  const ctx = await structureContext(repo);
+  assert.equal(ctx.codeMap.structuralQueries, false, "the fixture repo has no codegraph index");
+  // The degraded provider's structural methods throw when called; none may be.
+  const codeMap = {
+    ...ctx.codeMap,
+    async fileSymbols() { throw new Error("fileSymbols must not be called on a degraded index"); },
+    async callers() { throw new Error("callers must not be called on a degraded index"); },
+    async searchSymbols() { throw new Error("searchSymbols must not be called on a degraded index"); },
+  };
+  const prompts = [];
+  const events = [];
+  const factory = new FakeSessionFactory({ reviewerScript: structureReviewer(prompts) });
+  try {
+    const outcome = await findIssues({
+      repoRoot: repo.dir, memory: ctx.memory, codeMap, factory,
+      options: { maxRounds: 1 }, onProgress: (event) => events.push(event),
+    });
+    assert.equal(outcome.stoppedBecause, "reviewer signaled completion");
+    assert.equal(prompts.length, 1);
+    assert.equal(prompts[0].includes("STRUCTURAL MAP"), false);
+    assert.ok(prompts[0].includes("Structural index unavailable: use pinned read_code/search_text/get_change, not find_* tools."));
+    assert.equal(events.some((event) => event.message.startsWith("structural map")), false);
+  } finally {
+    ctx.memory.close();
+    repo.cleanup();
+  }
+});
+
+test("findIssues: a structural index that knows none of the changed files reports the map unavailable (structural map)", async () => {
+  const repo = structureRepo();
+  const ctx = await structureContext(repo);
+  const codeMap = structuralCodeMap(ctx.codeMap, {});
+  const prompts = [];
+  const events = [];
+  const factory = new FakeSessionFactory({ reviewerScript: structureReviewer(prompts) });
+  try {
+    const outcome = await findIssues({
+      repoRoot: repo.dir, memory: ctx.memory, codeMap, factory,
+      options: { maxRounds: 1 }, onProgress: (event) => events.push(event),
+    });
+    assert.equal(outcome.stoppedBecause, "reviewer signaled completion");
+    assert.equal(prompts[0].includes("STRUCTURAL MAP"), false);
+    assert.deepEqual(events.filter((event) => event.message.startsWith("structural map")), [{
+      type: "info",
+      message: "structural map unavailable (no changed file indexed) — reviewers navigate with find_* only",
+    }]);
+    assert.deepEqual(codeMap.calls.fileSymbols, ["src/ledger.ts", "src/pay.ts"]);
+    assert.deepEqual(codeMap.calls.callers, [], "no changed symbol, no relation call");
+  } finally {
+    ctx.memory.close();
+    repo.cleanup();
+  }
+});
+
+test("findIssues: a structural map that cannot be built never fails the review (structural map)", async () => {
+  const repo = structureRepo();
+  const ctx = await structureContext(repo);
+  // A caller row no guard anticipates — a file path that cannot become text —
+  // makes the builder itself throw. Nothing about that may reach the review.
+  const codeMap = structuralCodeMap(ctx.codeMap, STRUCTURE_SYMBOLS, { "retry@src/pay.ts": [{ name: "charge", kind: "function", filePath: Symbol("src/ledger.ts"), startLine: 1 }] });
+  const prompts = [];
+  const events = [];
+  const factory = new FakeSessionFactory({ reviewerScript: structureReviewer(prompts) });
+  try {
+    const outcome = await findIssues({
+      repoRoot: repo.dir, memory: ctx.memory, codeMap, factory,
+      options: { maxRounds: 1 }, onProgress: (event) => events.push(event),
+    });
+    assert.equal(outcome.stoppedBecause, "reviewer signaled completion");
+    assert.equal(outcome.rounds.length, 1);
+    assert.equal(prompts.length, 1);
+    assert.equal(prompts[0].includes("STRUCTURAL MAP"), false);
+    // The reviewer still has the structural tools: the map was a convenience, the index is still there.
+    assert.ok(prompts[0].includes("start by enumerating candidates with the structural index"));
+    const unavailable = events.filter((event) => event.message.startsWith("structural map"));
+    assert.equal(unavailable.length, 1);
+    assert.match(unavailable[0].message, /^structural map unavailable \(Cannot convert a Symbol value to a string\) — reviewers navigate with find_\* only$/);
+    // One line, however the provider's error was shaped.
+    assert.equal(unavailable[0].message.includes("\n"), false);
+  } finally {
+    ctx.memory.close();
+    repo.cleanup();
+  }
+});
+
+test("findIssues: the structural map is prompt content, so a usage-less session's fallback estimate charges it (structural map)", async () => {
+  const repo = structureRepo();
+  const ctx = await structureContext(repo);
+  const run = async (maps, options) => {
+    const prompts = [];
+    const factory = new FakeSessionFactory({ reviewerScript: structureReviewer(prompts) });
+    const outcome = await findIssues({ repoRoot: repo.dir, memory: ctx.memory, codeMap: structuralCodeMap(ctx.codeMap, maps), factory, options });
+    return { estimatedTokens: outcome.estimatedTokens, prompts };
+  };
+  try {
+    // The baseline keeps a structural index (so the prompt differs by the section alone) but knows no changed file.
+    const bare = await run({}, { maxRounds: 1 });
+    const mapped = await run(STRUCTURE_SYMBOLS, { maxRounds: 1 });
+    const section = mapped.prompts[0].slice(mapped.prompts[0].indexOf(STRUCTURE_HEADER), mapped.prompts[0].indexOf("\n\nPROCESS\n\n"));
+    assert.deepEqual(section.split("\n\n").slice(1, -1), STRUCTURE_FILE_LINES);
+    // The prompt grew by the section and its blank-line separator; the estimate by the section at chars/4, exactly as every other fallback text is charged.
+    assert.equal(mapped.prompts[0].length - bare.prompts[0].length, section.length + 2);
+    assert.equal(mapped.estimatedTokens - bare.estimatedTokens, Math.ceil(section.length / 4));
+
+    // The angle fan-out charges each of its usage-less sessions the same way.
+    const fanBare = await run({}, { angles: ["correctness", "security"], maxRounds: 1 });
+    const fanMapped = await run(STRUCTURE_SYMBOLS, { angles: ["correctness", "security"], maxRounds: 1 });
+    assert.equal(fanMapped.prompts.length, 2);
+    assert.equal(fanMapped.estimatedTokens - fanBare.estimatedTokens, 2 * Math.ceil(section.length / 4));
+  } finally {
+    ctx.memory.close();
+    repo.cleanup();
+  }
+});
+
+test("findIssues: a coverage pass session receives the same structural map, from the same single build (structural map)", async () => {
+  const repo = structureRepo();
+  const ctx = await structureContext(repo);
+  const codeMap = structuralCodeMap(ctx.codeMap);
+  const prompts = [];
+  const factory = new FakeSessionFactory({
+    // The discovery round pages nothing, so a coverage pass follows (ADR 0025); the pass reads its delivered hunks' regions at head, as its finish_round requires.
+    reviewerScript: async (tool, promptText) => {
+      prompts.push(promptText);
+      if (promptText.includes("COVERAGE PASS")) {
+        await tool("read_code").execute({ path: "src/pay.ts" });
+        await tool("read_code").execute({ path: "src/ledger.ts" });
+      }
+      await tool("finish_round").execute(PASS_FINISH);
+    },
+  });
+  try {
+    const outcome = await findIssues({ repoRoot: repo.dir, memory: ctx.memory, codeMap, factory, options: { maxRounds: 2 } });
+    assert.equal(prompts.length, 2, "a discovery round, then one coverage pass");
+    assert.equal(prompts[0].includes("COVERAGE PASS"), false);
+    assert.match(prompts[1], /COVERAGE PASS 1: earlier rounds ended without reading 2 of 2 diff hunk\(s\)/);
+    // A pass is a change-mode reviewer session: it gets the map the discovery round got, unchanged.
+    for (const prompt of prompts) assert.deepEqual(structureBlocks(prompt).slice(1, -1), STRUCTURE_FILE_LINES);
+    // Binding section order once all three exist (ADR 0004 Part IV, ADR 0026, ADR 0025): the map before the delivered hunks, those before the pass's process rules.
+    const pass = prompts[1];
+    assert.ok(pass.indexOf("ACCOUNT FOR EVERY CHANGED FILE") < pass.indexOf(STRUCTURE_HEADER));
+    assert.ok(pass.indexOf(STRUCTURE_HEADER) < pass.indexOf("COVERAGE PASS 1:"));
+    assert.ok(pass.indexOf("=== END UNREAD DIFF ===") < pass.indexOf("\n\nPROCESS\n\nWork through every delivered hunk"));
+    // Still one build for the whole run.
+    assert.deepEqual(codeMap.calls.fileSymbols, ["src/ledger.ts", "src/pay.ts"]);
+    assert.equal(codeMap.calls.callers.length, 3);
+    assert.equal(outcome.stoppedBecause, "reviewer signaled completion");
+  } finally {
+    ctx.memory.close();
+    repo.cleanup();
+  }
+});

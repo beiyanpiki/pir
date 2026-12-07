@@ -11,7 +11,7 @@ import { buildMemoryPack, matchIssueHistory } from "../memory/retrieval.js";
 import { runTranscriptDir, transcriptsEnabled } from "../agents/transcripts.js";
 import type { AgentSessionFactory, SessionUsage } from "../agents/types.js";
 import { ReviewerRoundError, runReviewerRound, type ReviewerRoundResult } from "../agents/reviewer.js";
-import { resolveAngleIds, coveragePassLines, type AngleDef, type CoveragePassContext } from "../agents/prompts.js";
+import { resolveAngleIds, coveragePassLines, structureLines, type AngleDef, type CoveragePassContext } from "../agents/prompts.js";
 import { runVerifier } from "../agents/verifier.js";
 import { loadBuiltInPacks, resolveLanguagePacks, type ActivePack } from "../plugins/index.js";
 import { applyProjectRules, loadProjectRules, type ProjectRulesSummary } from "../rules/project-rules.js";
@@ -23,6 +23,7 @@ import { calculateInformationGain, shouldStop } from "./convergence.js";
 import { expandFrontier } from "./frontier.js";
 import { applyVerdict, computeRunVerdict, createReviewState, reportedCount, type RoundInfo, type RunVerdict } from "./review-state.js";
 import { ChangeCoverage, COVERAGE_PASS_MAX_CHARS, COVERAGE_PASS_MAX_HUNKS, type CoveragePassChunk } from "./change-coverage.js";
+import { buildChangeStructure, type ChangeStructure } from "./change-structure.js";
 import { buildFanoutIdMap, fanoutSessionCandidates, foldFanoutIdMaps, mergeFanoutFailures, reassignFanoutDisplayIds, runFanoutRound, settleFanoutSession, type FanoutFailure, type FanoutIdMapSession, type FanoutSuccess } from "./fanout.js";
 import { userBackgroundRecord, type UserBackground } from "./user-background.js";
 import type { VerifiedFinding } from "../findings/types.js";
@@ -612,6 +613,45 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
       message: `project rules: ${manifestProjectRules.rules} rule(s) for ${manifestProjectRules.matchedFiles} file(s), hash ${manifestProjectRules.hash.slice(0, 12)}${manifestProjectRules.builtinSuppressed ? ", built-in language guidance withheld" : ""}`,
     });
   }
+  // ADR 0026: the structural map of the change — which definitions each
+  // changed file touches and who calls them — is computed once here, before
+  // any reviewer session exists, and handed to every change-mode session of
+  // the run: real sessions barely reached for find_* on their own (about 15
+  // calls in ~3,100), and a change is most often broken where its edited
+  // symbols are used. The index is unpinned, so the prompt labels the map as
+  // navigation, never evidence. A degraded provider is skipped whole —
+  // nothing changes for those runs, down to the provider calls — and any
+  // other failure leaves the map out: the review goes on exactly as before,
+  // reviewers navigating with find_* only.
+  let structure: ChangeStructure | null = null;
+  // The rendered section, shared by every session: it is prompt content too,
+  // so a usage-less session's fallback estimate charges it (F-7/F-9 pattern).
+  let structureSection: string | undefined;
+  // Why the map is missing when the index could have supplied one; null when it was built, or when nothing was attempted (degraded provider).
+  let structureMissing: string | null = null;
+  try {
+    if (deps.codeMap.structuralQueries) {
+      structure = await buildChangeStructure(changeSet, deps.codeMap);
+      structureMissing = structure ? null : "no changed file indexed";
+      // Empty when no changed file kept a changed symbol: then there is no section and nothing to charge.
+      structureSection = structure ? structureLines(structure.context).join("\n\n") || undefined : undefined;
+    }
+  } catch (error) {
+    // The last line of defense: the map only ever degrades, so this is an unknown unknown — and still not the review's problem.
+    structure = null;
+    structureSection = undefined;
+    structureMissing = error instanceof Error ? error.message : String(error);
+  }
+  if (structure) {
+    onProgress({
+      type: "info",
+      message: `structural map: ${structure.stats.indexedFiles}/${structure.stats.files} changed file(s) indexed, ${structure.stats.symbols} changed symbol(s), ${structure.stats.changedSites} caller site(s) inside the change${structure.truncated ? " (truncated)" : ""}`,
+    });
+  } else if (structureMissing !== null) {
+    // One progress line: a provider error can carry the CLI's multi-line stderr.
+    const reason = structureMissing.replace(/\s+/g, " ").trim().slice(0, 200);
+    onProgress({ type: "info", message: `structural map unavailable (${reason}) — reviewers navigate with find_* only` });
+  }
   let needsReview = true;
   // ADR 0025: coverage passes scheduled so far — each pass's 1-based number.
   let coveragePasses = 0;
@@ -700,6 +740,7 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
                 languageGuidance: reviewerLanguageGuidance,
                 projectRules: projectRuleApplication.section || undefined,
                 ...(background ? { userBackground: background } : {}),
+                structure: structure?.context,
                 transcriptFile: transcriptDir ? path.join(transcriptDir, file) : undefined,
                 onSessionEvent: sink.session({ sessionKind: "reviewer", role: "code reviewer", model: options.model, round: state.round, angle: angle.id,
                   ...(transcriptDir ? { transcriptFile: file } : {}) }),
@@ -712,9 +753,10 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
           // exist (F-122 pattern); a sibling angle failing must not discard
           // the reads that already landed. F-7/F-9: the rendered PROJECT RULES
           // section is prompt content too, so a usage-less session's fallback
-          // estimate charges it with the rest.
+          // estimate charges it with the rest — and so is the structural map
+          // every angle session received (ADR 0026).
           for (const { ok } of oks) {
-            settleFanoutSession(ok, budget, changeCoverage, memoryPack.text, reviewerLanguageGuidance, background?.text, projectRuleApplication.section);
+            settleFanoutSession(ok, budget, changeCoverage, memoryPack.text, reviewerLanguageGuidance, background?.text, projectRuleApplication.section, structureSection);
           }
           const allCandidates = [
             ...oks.flatMap(({ ok }) => ok.candidates),
@@ -803,6 +845,7 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
           languageGuidance: reviewerLanguageGuidance,
           projectRules: projectRuleApplication.section || undefined,
           ...(background ? { userBackground: background } : {}),
+          structure: structure?.context,
           ...(pass ? { coveragePass: pass } : {}),
           transcriptFile: transcriptDir ? path.join(transcriptDir, reviewerFile) : undefined,
           onSessionEvent: sink.session({ sessionKind: "reviewer", role: "code reviewer", model: options.model, round: state.round,
@@ -814,7 +857,7 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
         for (const hunk of result.coverageEvidence?.hunks ?? []) changeCoverage.recordHunk(hunk.path, hunk.hunkIndex, hunk.lines);
         for (const read of result.coverageEvidence?.reads ?? []) changeCoverage.recordRead(read.path, read.range);
         // ADR 0025: the delivered diff is prompt content too, so a usage-less pass session's fallback estimate charges its rendered section (F-7/F-9, the PROJECT RULES precedent).
-        budget.chargeSession(result.usage, "reviewer", memoryPack.text, reviewerLanguageGuidance, background?.text, projectRuleApplication.section, pass ? coveragePassLines(pass).join("\n\n") : undefined, result.assistantText, result.summary);
+        budget.chargeSession(result.usage, "reviewer", memoryPack.text, reviewerLanguageGuidance, background?.text, projectRuleApplication.section, pass ? coveragePassLines(pass).join("\n\n") : undefined, result.assistantText, result.summary, structureSection);
         if (!result.submitted) throw new Error("reviewer did not call finish_round");
         const dedup = deduplicateCandidates(result.candidates, state.known);
         freshCount = dedup.fresh.length;
