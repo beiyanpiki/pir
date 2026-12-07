@@ -1,20 +1,34 @@
 import type { ChangeSet } from "../changes/change-set.js";
+import type { DiffHunk } from "../changes/diff.js";
 
 /**
  * Change-mode coverage ledger (stage 1 — observational; ADR 0003 §2).
  *
  * The denominator is the reviewed diff: every hunk of every changed file.
- * A hunk counts as covered when the reviewer saw its content through one of
- * two deliberate channels — raw diff lines paged from `get_change`
- * (`recordHunk`) or a head-revision `read_code` window intersecting the
- * hunk's new-side interval (`recordRead`). Overview/hunk-index listings and
+ * A hunk counts as covered when its content reached a reviewer session
+ * through one of three deliberate channels:
+ *
+ * 1. Raw diff lines returned by `get_change` (`recordHunk`): paged
+ *    explicitly with `path` + `hunkIndex`, or inlined whole by a listing —
+ *    the file overview or the hunk-index listing (#180; dogfood F-229).
+ * 2. A head-revision `read_code` window intersecting the hunk's new-side
+ *    interval (`recordRead`).
+ * 3. A coverage pass (ADR 0025): the supervisor inlines the hunk's raw
+ *    lines in a reviewer session's prompt, and they are recorded through
+ *    `recordHunk` the moment that session was prompted — they are the same
+ *    lines a `get_change` page would have returned. A hunk larger than one
+ *    pass is continued across passes at line granularity and counts as
+ *    covered only once its last lines land.
+ *
+ * Body-less listings (file labels, bare hunk headers, omitted notices) and
  * mechanically collected candidate evidence are deliberately not reads: an
  * account of "did the reviewer read the change" must not be padded by
  * navigation or tooling side effects.
  *
  * Deleted-side hunks have no head-side interval ([+0,0] headers): they count
- * toward the totals and are coverable only by paging their raw lines.
- * Renames are accounted under their new path.
+ * toward the totals and are coverable only through a raw-lines channel — a
+ * `get_change` page or a coverage pass. Renames are accounted under their
+ * new path.
  */
 
 export interface ChangeCoverageCounts {
@@ -34,6 +48,43 @@ export interface ChangeCoverageSummary extends ChangeCoverageCounts {
   files: ChangeCoverageFile[];
 }
 
+/** One hunk's part a coverage pass delivers: its header and a contiguous run of its raw diff lines — the whole hunk, a leading slice, or the continuation of a hunk an earlier pass started. */
+export interface CoveragePassHunk {
+  path: string;
+  hunkIndex: number;
+  header: string;
+  /** The raw lines delivered in this pass: the hunk's from `offset` on, unless `remainingLines` is positive. */
+  lines: string[];
+  /** Raw lines of this hunk this pass left undelivered; the next pass continues there (zero once the hunk is delivered whole). */
+  remainingLines: number;
+  /** Raw lines of this hunk earlier passes already delivered (zero when this pass starts at the hunk's first line). */
+  offset: number;
+  newStart: number;
+  newLineCount: number;
+}
+
+/** One coverage pass's delivery: a bounded run of unread hunks, plus the ledger counts that frame it. */
+export interface CoveragePassChunk {
+  /** Unread hunks in change-set file order, then hunk index. */
+  hunks: CoveragePassHunk[];
+  hunksTotal: number;
+  filesTotal: number;
+  /** Unread hunks before this pass is prompted, and once it has been. */
+  unreadBefore: number;
+  unreadAfter: number;
+}
+
+/**
+ * Coverage pass bounds (ADR 0025). `COVERAGE_PASS_MAX_CHARS` is the raw
+ * diff one pass may inline into a prompt: the same bound the summarize
+ * prompt puts on its inline diff (`SUMMARIZE_DIFF_CHARS`) and the review
+ * tools put on one output, so a pass costs about one large tool result.
+ * `COVERAGE_PASS_MAX_HUNKS` caps the hunk count as well, so many tiny
+ * hunks cannot crowd the prompt either.
+ */
+export const COVERAGE_PASS_MAX_CHARS = 24_000;
+export const COVERAGE_PASS_MAX_HUNKS = 40;
+
 /** New-side line interval of one hunk, inclusive; null = no head-side lines. */
 interface HunkRegion {
   start: number;
@@ -51,7 +102,11 @@ const MAX_SUMMARY_FILES = 200;
 
 export class ChangeCoverage {
   private readonly regions = new Map<string, Array<HunkRegion | null>>();
+  /** Raw hunks per accounted file, in change-set order — what a coverage pass delivers. */
+  private readonly bodies = new Map<string, readonly DiffHunk[]>();
   private readonly paged = new Set<string>();
+  /** Raw lines delivered so far, per hunk a pass could only partly deliver; a whole hunk needs no entry here. */
+  private readonly partial = new Map<string, number>();
   private readonly reads = new Map<string, ReadRange[]>();
 
   constructor(changeSet: ChangeSet) {
@@ -66,13 +121,30 @@ export class ChangeCoverage {
           hunk.newLineCount > 0 ? { start: hunk.newStart, end: hunk.newStart + hunk.newLineCount - 1 } : null,
         ),
       );
+      // A pass never inlines an excluded file's body. The change-mode filter
+      // already emptied its hunks; recording that here too keeps the ledger
+      // itself unable to deliver one, whatever change set it is handed.
+      if (!file.excluded) this.bodies.set(file.path, file.hunks);
     }
   }
 
-  recordHunk(path: string, hunkIndex: number): void {
+  /**
+   * Raw diff lines of one hunk reached a session. Without `lines` the hunk
+   * is whole: a `get_change` page or a listing that inlines it covers a hunk
+   * exactly as before. With `lines` a coverage pass delivered a leading
+   * part of a hunk too large for one pass (ADR 0025), so the count
+   * accumulates and the hunk is covered only once its last line lands.
+   */
+  recordHunk(path: string, hunkIndex: number, lines?: number): void {
     const regions = this.regions.get(path);
     if (!regions || hunkIndex < 0 || hunkIndex >= regions.length) return;
-    this.paged.add(`${path}\u0000${hunkIndex}`);
+    const key = `${path}\u0000${hunkIndex}`;
+    const total = this.bodies.get(path)?.[hunkIndex]?.lines.length ?? 0;
+    if (lines === undefined || lines >= total) {
+      this.paged.add(key);
+      return;
+    }
+    this.partial.set(key, (this.partial.get(key) ?? 0) + lines);
   }
 
   /** Head-revision `read_code` window; intersections mark hunks covered. */
@@ -112,8 +184,9 @@ export class ChangeCoverage {
   }
 
   /**
-   * Uncovered hunks in file order, up to `limit` — the focus-list source for
-   * the forced coverage round (stage 2).
+   * Uncovered hunks in file order, up to `limit`. The run loop no longer
+   * reads this list — coverage passes plan through `nextCoveragePass`
+   * (ADR 0025) — but it stays the plain listing over the same ledger.
    */
   unreadHunks(limit: number): Array<{ path: string; hunkIndex: number }> {
     const out: Array<{ path: string; hunkIndex: number }> = [];
@@ -127,12 +200,121 @@ export class ChangeCoverage {
     return out;
   }
 
+  /**
+   * Plan the next coverage pass (ADR 0025): the unread hunks one fresh
+   * reviewer session receives inlined. Hunks are walked in change-set file
+   * order, then hunk index, and packed while the chunk stays within
+   * `maxHunks` hunks and `maxChars` characters (each part sized as the
+   * hunk's header plus the raw lines it delivers). A part that does not fit
+   * a non-empty chunk opens the next pass, so a pass is always a prefix of
+   * what is undelivered and the session is never told to read ahead.
+   *
+   * A hunk too large for one pass is continued at line granularity: the
+   * first pass delivers the longest leading slice of whole lines that fits,
+   * and each later pass resumes at the first line still undelivered — the
+   * remainder whole when it fits, otherwise its own leading slice. The
+   * first undelivered part is always taken even when it alone exceeds
+   * `maxChars`, so every pass makes progress (a new hunk, or at least one
+   * further line) and the passes end. Planning touches nothing: delivered
+   * lines count only once `recordHunk` replays them from the session that
+   * received them. Null when nothing is undelivered.
+   */
+  nextCoveragePass(options: { maxChars: number; maxHunks: number }): CoveragePassChunk | null {
+    const counts = this.counts();
+    const unreadBefore = counts.hunksTotal - counts.hunksCovered;
+    if (unreadBefore === 0) return null;
+    const hunks: CoveragePassHunk[] = [];
+    let used = 0;
+    const chunk = (): CoveragePassChunk => ({
+      hunks, hunksTotal: counts.hunksTotal, filesTotal: counts.filesTotal,
+      unreadBefore,
+      // A hunk this pass only continues is still unread once the pass was prompted.
+      unreadAfter: unreadBefore - hunks.filter((hunk) => hunk.remainingLines === 0).length,
+    });
+    for (const [path, bodies] of this.bodies) {
+      for (let hunkIndex = 0; hunkIndex < bodies.length; hunkIndex++) {
+        if (this.isCovered(path, hunkIndex)) continue;
+        const hunk = bodies[hunkIndex]!;
+        const offset = this.partial.get(`${path}\u0000${hunkIndex}`) ?? 0;
+        const pending = hunk.lines.slice(offset);
+        const size = hunkChars(hunk.header, pending);
+        // A non-empty chunk stops at the first part it cannot take: the hunk
+        // cap, the character bound, or both. The next pass opens with it.
+        if (hunks.length > 0 && (hunks.length >= options.maxHunks || used + size > options.maxChars)) return chunk();
+        const fits = used + size <= options.maxChars;
+        const lines = fits ? pending : leadingSlice(hunk, pending, options.maxChars);
+        hunks.push({ path, hunkIndex, header: hunk.header, lines, remainingLines: pending.length - lines.length, offset, newStart: hunk.newStart, newLineCount: hunk.newLineCount });
+        used += hunkChars(hunk.header, lines);
+      }
+    }
+    return hunks.length > 0 ? chunk() : null;
+  }
+
   private isCovered(path: string, index: number): boolean {
-    if (this.paged.has(`${path}\u0000${index}`)) return true;
+    const key = `${path}\u0000${index}`;
+    if (this.paged.has(key)) return true;
+    // Checked before the head-region test: a deletion-only hunk has no region, yet its raw lines still arrive slice by slice.
+    const delivered = this.partial.get(key);
+    if (delivered !== undefined && delivered >= (this.bodies.get(path)?.[index]?.lines.length ?? 0)) return true;
     const region = this.regions.get(path)![index];
     if (!region) return false;
-    return (this.reads.get(path) ?? []).some((read) =>
-      region.start <= (read.end ?? Number.POSITIVE_INFINITY) && region.end >= read.start,
-    );
+    return (this.reads.get(path) ?? []).some((read) => intersects(read, region));
   }
+}
+
+/** Characters one delivered part occupies in the prompt: the hunk's header and each raw line, one newline each. */
+function hunkChars(header: string, lines: readonly string[]): number {
+  return header.length + lines.reduce((sum, line) => sum + line.length + 1, 0);
+}
+
+/** Closes a line that was cut to the pass bound, so the prefix never passes for the whole line. */
+const TRUNCATED_LINE_MARK = " …[line truncated]";
+
+/**
+ * The leading slice of the lines a pass could not take whole: as many whole
+ * raw lines as fit in `maxChars` beside the header. When not even the first
+ * line fits, that line is still delivered — cut to `maxChars` characters
+ * and visibly marked — because a pass must make progress. Line granularity
+ * is the ledger's unit too: the cut line counts as delivered, and only a
+ * line longer than the whole bound leaves anything unsaid.
+ */
+function leadingSlice(hunk: Pick<DiffHunk, "header">, pending: readonly string[], maxChars: number): string[] {
+  const lines: string[] = [];
+  let used = hunk.header.length;
+  for (const line of pending) {
+    if (used + line.length + 1 > maxChars) break;
+    lines.push(line);
+    used += line.length + 1;
+  }
+  const first = pending[0];
+  if (lines.length === 0 && first !== undefined) {
+    lines.push(first.length <= maxChars ? first : `${first.slice(0, Math.max(0, maxChars - TRUNCATED_LINE_MARK.length))}${TRUNCATED_LINE_MARK}`);
+  }
+  return lines;
+}
+
+/** Whether a read window and a new-side interval share a line; an open-ended read runs to the end of the file. */
+function intersects(read: ReadRange, region: HunkRegion): boolean {
+  return region.start <= (read.end ?? Number.POSITIVE_INFINITY) && region.end >= read.start;
+}
+
+/**
+ * Pure: the distinct paths of `hunks` (those with new-side lines) that no
+ * head read window intersects — a coverage pass's completion check (ADR
+ * 0025). Paths come out in first-mention order. A hunk with no new-side
+ * lines (deletion-only, a `+0,0` header) has no head region to read and is
+ * exempt.
+ */
+export function hunksUncoveredByReads(
+  hunks: ReadonlyArray<{ path: string; newStart: number; newLineCount: number }>,
+  reads: ReadonlyArray<{ path: string; range: { startLine: number; endLine: number | null } }>,
+): string[] {
+  const uncovered: string[] = [];
+  for (const hunk of hunks) {
+    if (hunk.newLineCount <= 0 || uncovered.includes(hunk.path)) continue;
+    const region: HunkRegion = { start: hunk.newStart, end: hunk.newStart + hunk.newLineCount - 1 };
+    const read = reads.some((entry) => entry.path === hunk.path && intersects({ start: entry.range.startLine, end: entry.range.endLine }, region));
+    if (!read) uncovered.push(hunk.path);
+  }
+  return uncovered;
 }
