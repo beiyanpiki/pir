@@ -19,14 +19,15 @@ and [`docs/for-llm.md`](../for-llm.md).
 | [0007](0007-aacr-benchmarks-and-verifier-calibration.md) | AACR benchmarks and verifier calibration | accepted; the field-order experiment not adopted |
 | [0008](0008-structured-verifier-rejection-grounds.md) | Structured verifier rejection grounds | accepted |
 | [0010](0010-project-rules-and-introspection.md) | Layered project rule file and rule introspection | accepted |
-| [0011](0011-deferred-and-rejected-directions.md) | Deferred and rejected directions — slicing, session audit, non-borrows | accepted; slicing and session-audit rejected, non-borrows recorded |
-| [0016](0016-invocation-inputs-outputs-and-long-runs.md) | Invocation inputs, outputs and long-running execution | accepted; audit resume is a no-go |
+| [0011](0011-deferred-and-rejected-directions.md) | Deferred and rejected directions — slicing, session audit, non-borrows | accepted; slicing and session-audit rejected, non-borrows recorded; Part I's slicing decision replaced by ADR 0027 on 2026-12-08 |
+| [0016](0016-invocation-inputs-and-long-runs.md) | Invocation inputs, outputs and long-running execution | accepted; audit resume is a no-go |
 | [0023](0023-gitea-pr-webhook-integration.md) | Gitea PR-review webhook integration on `pir serve` | accepted |
 | [0024](0024-parallel-server-reviews.md) | Bounded parallel review admission on `pir serve` | accepted |
 | [0025](0025-coverage-passes.md) | Coverage passes — delivering unread diff hunks until the change is covered | accepted |
 | [0026](0026-structural-map-of-the-change.md) | Structural map of the change | accepted |
+| [0027](0027-slice-fan-out-of-a-large-change.md) | Slice fan-out of a large change | accepted |
 
-New records take the next unused number — currently **0027**. Numbers are
+New records take the next unused number — currently **0028**. Numbers are
 never reused: a superseded decision is marked as such in its own file and
 linked from the replacement, and a rejected one stays with its revisit
 conditions.

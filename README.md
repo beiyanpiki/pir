@@ -213,6 +213,7 @@ results carry `run.maxFindings` (`null` when unlimited) plus an explicit
 change reviews; audits are bounded by work units and the optional
 `--max-tokens` budget, with no default token ceiling. `find` has no default token ceiling either (ADR 0006, as amended): an absent `--max-tokens` and `--max-tokens unlimited` both mean no ceiling, and rounds and the findings cap still bound the run. `--max-tokens N` sets one hard whole-run ceiling in measured total tokens; it is checked between sessions and also refuses new verifier admissions, so pending candidates stay unverified. The stop is reported in `stoppedBecause` and leaves the usual `incomplete` (exit 3 under `--fail-on`).
 Coverage passes are scheduled outside `--max-rounds`: when a change review is about to stop with diff hunks that no reviewer session read, `find` runs further reviewer sessions that deliver those hunks inline until the diff is covered or an exhausted `--max-tokens`/wall-clock budget, the `--max-findings` cap or a pending verification queue stops them (ADR 0025).
+A large change is split into slices before discovery starts instead, each delivered to the session that owns it — see `--slices` below (ADR 0027).
 `--plugins auto` is the default; use `--plugins none` or a comma separated
 list of built-in packs to override detection. The shipped Frontend, Go and
 TypeScript packs support both modes; the frontend pack auto-activates on
@@ -260,6 +261,8 @@ token/wall-clock budget; later rounds stay general with the merged focus.
 Cross-angle near-duplicates (same entity, near-identical claim — even with
 different category labels) collapse at the merge, finding ids are reassigned
 uniquely, and each angle transcript records its id map. v1 keeps the same memory pack across angles.
+
+`--slices <auto|off>` (default `auto`, find-only) reviews a large change in slices. When the reviewed diff is over 48,000 characters, or over 24 files with at least 12,000, round 1 runs one reviewer session per slice of the diff instead of one general session: files that belong together stay together — a definition with the call sites the change touches, a test with the source it tests — up to 16 slices, at most 4 sessions at a time, each owning its files with their diff delivered in its prompt and required to read them at head before finishing. The slices' candidates are deduplicated across slices and verified together under one `--max-findings` cap; `--angles` is skipped on a change that fans out. Because every slice records what its own files hold, a large change usually yields more candidates than one general session finds, and the cap counts across all of them: on a 66-file change the default cap of 10 was reached with 8 candidates left unverified and the run reported `incomplete`. Raise `--max-findings`, or pass `--max-findings unlimited`, when every candidate must be verified. A slice whose session fails is retried once; one that fails twice is reported — the run ends incomplete and names the slice, its files and the error — instead of failing the review. `--slices off` restores the single general session, and a change below the threshold is reviewed as before (ADR 0027).
 
 Change reviews compare the merge base of the selected refs to head. An
 explicit `--base HEAD` limits a working-tree review to uncommitted work.
