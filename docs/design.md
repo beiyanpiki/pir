@@ -131,6 +131,8 @@ hooks. Settings are assembled in memory and the built-in tool allowlist
 contains only read operations. The SDK model runtime still reads authorized
 model credentials and selected model/thinking preferences.
 
+Those settings carry a fixed retry policy (ADR 0028): a model request that fails with a transient provider error is retried at most five times, waiting 10, 20, 40, 60 and 60 seconds, while a quota or billing limit still fails at once. `createReviewSettings` sets it from internal constants — no flag, and no project or global setting changes it — so every session built on the factory has it. The SDK's retry events are reduced in `createRunEventSink` to one bounded progress line per retry, which reaches the caller's progress channel and the run-event bus like any other `info` progress.
+
 Repository content, tool output, and retrieved memory enter these sessions as
 untrusted evidence. Installed pir language packs are a separate source of
 review guidance. Agents have structured submission tools but no source-edit,
