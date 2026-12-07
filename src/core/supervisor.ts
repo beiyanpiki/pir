@@ -437,9 +437,11 @@ async function drainVerifications(
     if (state.pending.length <= inFlight) return null;
     if (admitted >= limits.maxVerifications) return null;
     if (limits.maxFindings !== null && reportedCount(state) >= limits.maxFindings) return null;
-    // budget grace (ADR 0006): only the hard ceilings (explicit --max-tokens,
-    // wall clock) refuse a pending verification. The default role ceilings do
-    // not — finishing what was already found is the point of the grace.
+    // Only the hard ceilings (explicit --max-tokens, wall clock) refuse a
+    // pending verification. The default role ceilings and their grace are
+    // gone (ADR 0006 amendment, dogfood F-231), so every ceiling is hard and
+    // this is the same set the loop head stops on; it stays the drain's
+    // named gate.
     if (budget.hardExhausted()) return null;
     // No oversubscription: every in-flight candidate holds a findings slot.
     if (limits.maxFindings !== null && reportedCount(state) + inFlight >= limits.maxFindings) return "wait";
@@ -958,7 +960,8 @@ export interface AuditOptions {
   skipGlobs?: string[];
   /**
    * Explicit whole-run token ceiling (`--max-tokens`); `null` ("unlimited")
-   * removes it. Audit has no default ceiling — the budget's defaults are find-only.
+   * removes it. Audit has no default ceiling — and neither does find since
+   * the ADR 0006 amendment: both modes build the same budget shape.
    */
   maxTokens?: number | null;
   maxWallClockMs?: number;
