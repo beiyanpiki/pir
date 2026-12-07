@@ -235,3 +235,20 @@ test("line-corrected events carry both ranges on the emitting session (snippet a
     unsubscribe();
   }
 });
+
+test("session events carry a slice session's position, the slice count and the retry marker (ADR 0027)", () => {
+  const received = [];
+  const sink = createRunEventSink("run-slice", "proj-1");
+  const unsubscribe = onRunEvent((event) => received.push(event));
+  try {
+    sink.session({ sessionKind: "reviewer", role: "code reviewer", round: 1, slice: 2, sliceTotal: 3, sliceRetry: true }).sessionStarted("prompt");
+    sink.session({ sessionKind: "reviewer", role: "code reviewer", round: 1, slice: 3, sliceTotal: 3 }).sessionStarted("prompt");
+    sink.session({ sessionKind: "reviewer", role: "code reviewer", round: 1 }).sessionStarted("prompt");
+    const starts = received.filter((event) => event.kind === "session-start");
+    assert.deepEqual(starts.map(({ slice, sliceTotal, sliceRetry }) => [slice, sliceTotal, sliceRetry]), [[2, 3, true], [3, 3, undefined], [undefined, undefined, undefined]]);
+    // A session that is not a slice's carries none of the three keys: its event is shaped exactly as before.
+    for (const key of ["slice", "sliceTotal", "sliceRetry"]) assert.equal(key in starts[2], false, key);
+  } finally {
+    unsubscribe();
+  }
+});

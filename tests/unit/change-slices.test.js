@@ -393,3 +393,13 @@ test("planSlices: the input's own objects are never mutated, so planning twice c
   plan(files, map(...entries));
   assert.equal(JSON.stringify({ files, entries }), snapshot);
 });
+
+test("the public index exports the planner and its bounds (ADR 0027)", async () => {
+  const index = await import("../../dist/index.js");
+  const functions = ["isLargeChange", "planSlices", "sliceFilesOf"];
+  const bounds = ["MAX_SLICES", "SLICE_FANOUT_MIN_CHARS", "SLICE_FANOUT_MIN_FILES", "SLICE_FANOUT_MIN_FILES_CHARS", "SLICE_INLINE_MAX_CHARS", "SLICE_MAX_FILES", "SLICE_TARGET_CHARS"];
+  for (const name of functions) assert.equal(typeof index[name], "function", name);
+  for (const name of bounds) assert.equal(typeof index[name], "number", name);
+  assert.equal(index.SLICE_FANOUT_MIN_CHARS, SLICE_FANOUT_MIN_CHARS, "the same constants, not copies");
+  assert.equal(index.planSlices, planSlices);
+});

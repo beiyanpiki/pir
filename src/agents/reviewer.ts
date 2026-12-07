@@ -60,15 +60,23 @@ export class ReviewerRoundError extends Error {
   readonly usage?: SessionUsage;
   /** coverage ledger: the failed session's coverage evidence, so its reads still land. */
   readonly coverageEvidence?: { hunks: Array<{ path: string; hunkIndex: number; lines?: number }>; reads: Array<{ path: string; range: { startLine: number; endLine: number | null } }> };
-  /** Angle fan-out: candidates were merged across parallel angles, so recovery must dedup with the same cross-angle relaxation (dogfood F-140). */
+  /**
+   * Angle fan-out: candidates were merged across parallel angles, so recovery must dedup with the same cross-angle relaxation (dogfood F-140). Named for the fan-out that introduced it; it means "merged across parallel sessions" for every fan-out.
+   */
   readonly crossAngle: boolean;
+  /**
+   * Slice fan-out (ADR 0027): the supervisor already charged the sessions
+   * behind this error and replayed what the ledger keeps of their evidence,
+   * so the run-failure path must neither charge nor replay again.
+   */
+  readonly settled: boolean;
 
   constructor(
     cause: unknown,
     candidates: CandidateFinding[],
     usage?: SessionUsage,
     coverageEvidence?: { hunks: Array<{ path: string; hunkIndex: number; lines?: number }>; reads: Array<{ path: string; range: { startLine: number; endLine: number | null } }> },
-    options?: { crossAngle?: boolean },
+    options?: { crossAngle?: boolean; settled?: boolean },
   ) {
     super(cause instanceof Error ? cause.message : String(cause), { cause });
     this.name = "ReviewerRoundError";
@@ -76,6 +84,7 @@ export class ReviewerRoundError extends Error {
     this.usage = usage ? { ...usage } : undefined;
     this.coverageEvidence = coverageEvidence;
     this.crossAngle = options?.crossAngle === true;
+    this.settled = options?.settled === true;
   }
 }
 

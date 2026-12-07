@@ -95,6 +95,16 @@ export interface SlicePlanInput {
   structure?: StructureContext | null;
 }
 
+/** A slice of the fan-out whose review did not complete: both of its sessions failed, or its retry was not started under an exhausted budget. Coverage passes still deliver its diff, but no session investigated it. */
+export interface SliceFailure {
+  /** 1-based position of the slice in the plan. */
+  slice: number;
+  /** The files the slice owns: the files whose review is missing. */
+  files: string[];
+  /** The failure's message on one line, bounded. */
+  error: string;
+}
+
 /** The files a slice plan is built from: every file the coverage ledger accounts for — not excluded, with hunks — each with the size of its diff as the ledger inlines it. */
 export function sliceFilesOf(files: readonly ChangedFile[]): SliceFile[] {
   return files

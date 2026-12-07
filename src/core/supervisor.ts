@@ -11,7 +11,7 @@ import { buildMemoryPack, matchIssueHistory } from "../memory/retrieval.js";
 import { runTranscriptDir, transcriptsEnabled } from "../agents/transcripts.js";
 import type { AgentSessionFactory, SessionUsage } from "../agents/types.js";
 import { ReviewerRoundError, runReviewerRound, type ReviewerRoundResult } from "../agents/reviewer.js";
-import { resolveAngleIds, coveragePassLines, structureLines, type AngleDef, type CoveragePassContext } from "../agents/prompts.js";
+import { resolveAngleIds, coveragePassLines, sliceLines, structureLines, type AngleDef, type CoveragePassContext, type SliceContext } from "../agents/prompts.js";
 import { runVerifier } from "../agents/verifier.js";
 import { loadBuiltInPacks, resolveLanguagePacks, type ActivePack } from "../plugins/index.js";
 import { applyProjectRules, loadProjectRules, type ProjectRulesSummary } from "../rules/project-rules.js";
@@ -22,9 +22,10 @@ import { CoverageLedger, type CoverageSummary } from "./coverage.js";
 import { calculateInformationGain, shouldStop } from "./convergence.js";
 import { expandFrontier } from "./frontier.js";
 import { applyVerdict, computeRunVerdict, createReviewState, reportedCount, type RoundInfo, type RunVerdict } from "./review-state.js";
-import { ChangeCoverage, COVERAGE_PASS_MAX_CHARS, COVERAGE_PASS_MAX_HUNKS, type CoveragePassChunk } from "./change-coverage.js";
-import { buildChangeStructure, type ChangeStructure } from "./change-structure.js";
-import { buildFanoutIdMap, fanoutSessionCandidates, foldFanoutIdMaps, mergeFanoutFailures, reassignFanoutDisplayIds, runFanoutRound, settleFanoutSession, type FanoutFailure, type FanoutIdMapSession, type FanoutOutcome, type FanoutSuccess } from "./fanout.js";
+import { ChangeCoverage, COVERAGE_PASS_MAX_CHARS, COVERAGE_PASS_MAX_HUNKS, hunkChars, type CoveragePassChunk } from "./change-coverage.js";
+import { buildChangeStructure, type ChangeStructure, type StructureContext } from "./change-structure.js";
+import { isLargeChange, planSlices, sliceFilesOf, SLICE_INLINE_MAX_CHARS, type Slice, type SliceFailure, type SlicePlan } from "./change-slices.js";
+import { ANGLE_FANOUT_FAILURE_LABEL, buildFanoutIdMap, SLICE_FANOUT_FAILURE_LABEL, fanoutSessionCandidates, foldFanoutIdMaps, mergeFanoutFailures, reassignFanoutDisplayIds, runFanoutRound, settleFailedFanoutSession, settleFanoutSession, type FanoutFailure, type FanoutIdMapSession, type FanoutOutcome, type FanoutSuccess } from "./fanout.js";
 import { userBackgroundRecord, type UserBackground } from "./user-background.js";
 import type { VerifiedFinding } from "../findings/types.js";
 import type { FindingRow } from "../memory/finding-store.js";
@@ -73,6 +74,13 @@ export interface FindOptions {
    * one general session. Later rounds stay single general-session.
    */
   angles?: string[];
+  /**
+   * ADR 0027: slice fan-out of a large change. `auto` (the default) splits
+   * round 1 into one reviewer session per slice of the diff when the reviewed
+   * change is large, and leaves everything as it was otherwise; `off` never
+   * fans out. Audit mode has no change to slice and ignores it.
+   */
+  slices?: "auto" | "off";
   /**
    * Separate verifier model (ADR 0003): `<provider>/<model>` or a fuzzy id
    * (see `pir models`). Reviewer sessions keep `model`; verifier sessions
@@ -143,6 +151,13 @@ export interface FindOutcome {
   /** Language packs whose guidance was injected into reviewer/verifier prompts. */
   plugins: ActivePack[];
   transcriptDir?: string;
+  /**
+   * ADR 0027: the slices of the fan-out whose review did not complete — both
+   * of a slice's sessions failed, or its retry was not started under an
+   * exhausted budget. Empty when the change did not fan out or every slice
+   * completed; a non-empty list makes the run `incomplete`.
+   */
+  sliceFailures: SliceFailure[];
 }
 
 const DEFAULT_MAX_ROUNDS = 2;
@@ -253,7 +268,8 @@ function mapSessionFindingIds(
   for (const ref of refs) {
     const sourceIds = ref.sessionKind === "verifier"
       ? (ref.displayId ? [ref.displayId] : [])
-      : ref.angle !== undefined
+      // A parallel session — an angle's or a slice's — shares its round with siblings that collide on F-<round><seq>, so only its own id map says which candidates are its own.
+      : ref.angle !== undefined || ref.slice !== undefined
         ? (ref.idMap?.map((entry) => entry.to) ?? [])
         : findings
         .filter((finding) => finding.round === ref.round)
@@ -485,13 +501,14 @@ async function drainVerifications(
 }
 
 /**
- * ADR 0025: shape a planned coverage pass for the reviewer prompt — the
- * ledger's flat hunk list grouped by file in its own order, each file
- * labelled with its change status. The chunk is a prefix of the ledger's
- * file order, so a file's hunks are contiguous, but grouping by path keeps
- * that a property of the output rather than an assumption about the input.
+ * A planned chunk's flat hunk list grouped by file in its own order, each file
+ * labelled with its change status — the shape a coverage pass and a slice
+ * session both receive as delivered hunks. The chunk is a prefix of the
+ * ledger's file order, so a file's hunks are contiguous, but grouping by path
+ * keeps that a property of the output rather than an assumption about the
+ * input.
  */
-function coveragePassContext(chunk: CoveragePassChunk, index: number, fileStatus: ReadonlyMap<string, string>): CoveragePassContext {
+function deliveredFiles(chunk: CoveragePassChunk, fileStatus: ReadonlyMap<string, string>): CoveragePassContext["files"] {
   const files = new Map<string, { path: string; status: string; hunks: Array<CoveragePassContext["files"][number]["hunks"][number]> }>();
   for (const { path, hunkIndex, header, lines, remainingLines, offset, newStart, newLineCount } of chunk.hunks) {
     let file = files.get(path);
@@ -501,7 +518,12 @@ function coveragePassContext(chunk: CoveragePassChunk, index: number, fileStatus
     }
     file.hunks.push({ hunkIndex, header, lines, remainingLines, offset, newStart, newLineCount });
   }
-  return { index, hunksDelivered: chunk.hunks.length, hunksTotal: chunk.hunksTotal, unreadBefore: chunk.unreadBefore, unreadAfter: chunk.unreadAfter, files: [...files.values()] };
+  return [...files.values()];
+}
+
+/** ADR 0025: shape a planned coverage pass for the reviewer prompt. */
+function coveragePassContext(chunk: CoveragePassChunk, index: number, fileStatus: ReadonlyMap<string, string>): CoveragePassContext {
+  return { index, hunksDelivered: chunk.hunks.length, hunksTotal: chunk.hunksTotal, unreadBefore: chunk.unreadBefore, unreadAfter: chunk.unreadAfter, files: deliveredFiles(chunk, fileStatus) };
 }
 
 /** One parallel reviewer round, composed from its settled sessions into what the loop consumes. */
@@ -515,23 +537,33 @@ interface FanoutComposition {
 }
 
 /**
- * Compose a parallel reviewer round in the order its bookkeeping fixed (dogfood F-122…F-148), so that order lives once and the next supervisor-side fan-out cannot drift from it:
+ * Compose a parallel reviewer round in the order its bookkeeping fixed (dogfood F-122…F-148). The angle fan-out (ADR 0003) and the slice fan-out (ADR 0027) both go through here, so neither can drift from it:
  *
  * 1. every merged candidate — the completed sessions' and the failed sessions' recovered ones — is reassigned a unique runtime displayId, before anything can throw or persist one (F-134);
- * 2. every session's transcript id map is built from the ids its candidates carried before, failed sessions' included (F-138);
- * 3. a round with a failed session throws here: the merged candidates are collapsed the way recovery will collapse them, the maps are folded onto that collapse (F-137, F-147), and one `ReviewerRoundError` leaves naming every failed unit (F-131);
- * 4. otherwise the candidates are collapsed across the parallel sessions (F-132, the more severe occurrence surviving, F-135), the maps are folded onto the survivors (F-137, F-139), and the round's result, its fresh candidates and its summaries are returned.
+ * 2. every session's transcript id map is built from the ids its candidates carried before (F-138);
+ * 3. a round that fails throws here: the merged candidates are collapsed the way recovery will collapse them, the maps are folded onto that collapse (F-147), and one `ReviewerRoundError` leaves naming every failed unit (F-131);
+ * 4. otherwise the candidates are collapsed across the parallel sessions (F-132, F-135), the maps are folded onto the survivors (F-137, F-139), and the round's result, its fresh candidates and its summaries are returned.
  *
- * The caller settles each session as it completes, mutates the run's state from what comes back and drains the verifications.
+ * The caller settles each session as it completes, mutates the run's state from what comes back, drains the verifications and decides what a failure means: the angle fan-out fails on any, the slice fan-out retries and records and fails only when every slice failed.
  */
 function composeFanoutRound(input: {
   /** Every session that contributed candidates, with its transcript ref — a failed session's recovered candidates included. */
   sessions: ReadonlyArray<FanoutIdMapSession>;
-  /** Every settled outcome of the round, in requested order: the order equal severities keep their ids in. */
+  /** Every settled outcome whose candidates take part in the merge: completed sessions first, failed ones after — the order equal severities keep their ids in. */
   settled: ReadonlyArray<FanoutOutcome<ReviewerRoundResult>>;
+  /** The failed units whose failure fails the round; the failed outcomes of `settled` when absent. */
+  failures?: ReadonlyArray<FanoutFailure>;
+  /** The round survives its failures, because the caller handled them: only their recovered candidates take part. */
+  tolerateFailures: boolean;
+  /** How a failed round names itself in its merged error. */
+  failureLabel: string;
+  /** The caller already charged the failed sessions and replayed what the ledger keeps, so the merged error carries neither. */
+  failureSettled?: boolean;
   /** This round's strict dedup baseline: everything accumulated in earlier rounds. */
   known: CandidateFinding[];
   round: number;
+  /** The prefix of a unit's `nextFocus` entries, such as `[slice 3] `; absent leaves them unlabelled. */
+  focusPrefix?: (id: string) => string;
 }): FanoutComposition {
   const oks = input.settled.filter((it): it is FanoutSuccess<ReviewerRoundResult> => "ok" in it);
   const errs = input.settled.filter((it): it is FanoutFailure => "err" in it);
@@ -544,10 +576,11 @@ function composeFanoutRound(input: {
     const idMap = buildFanoutIdMap(candidates, oldIds);
     if (ref && idMap.length > 0) ref.idMap = idMap;
   }
-  if (errs.length > 0) {
+  const failures = input.failures ?? errs;
+  if (!input.tolerateFailures && failures.length > 0) {
     const failureDedup = deduplicateCandidates(allCandidates, input.known, { crossAngle: true });
     foldFanoutIdMaps(input.sessions, failureDedup.duplicates, allCandidates, oldIds);
-    throw mergeFanoutFailures(errs, failureDedup.fresh);
+    throw mergeFanoutFailures(failures, failureDedup.fresh, { label: input.failureLabel, ...(input.failureSettled ? { settled: true } : {}) });
   }
   const dedup = deduplicateCandidates(allCandidates, input.known, { crossAngle: true });
   foldFanoutIdMaps(input.sessions, dedup.duplicates, allCandidates, oldIds);
@@ -555,7 +588,7 @@ function composeFanoutRound(input: {
     result: {
       candidates: allCandidates,
       summary: oks.map(({ id, ok }) => `[${id}] ${ok.summary}`).join("\n"),
-      nextFocus: [...new Set(oks.flatMap(({ ok }) => ok.nextFocus))].slice(0, 16),
+      nextFocus: [...new Set(oks.flatMap(({ id, ok }) => ok.nextFocus.map((focus) => `${input.focusPrefix?.(id) ?? ""}${focus}`)))].slice(0, 16),
       needsMoreRounds: oks.some(({ ok }) => ok.needsMoreRounds),
       assistantText: "",
       submitted: true,
@@ -570,6 +603,65 @@ function composeFanoutRound(input: {
         ...(ok.unresolvedQuestions ?? []).map((line) => `Unresolved: ${line}`),
         ...(ok.blockers ?? []).map((line) => `Blocked: ${line}`)].join("\n"))
       .join("\n").slice(0, 6000),
+  };
+}
+
+/** One slice error message on one line and bounded: a provider error can carry the CLI's multi-line stderr. */
+function sliceErrorText(error: unknown, max = 200): string {
+  return (error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").trim().slice(0, max);
+}
+
+/** One slice of the fan-out with everything its sessions need, and the record of every session run for it. */
+interface FanoutSlice {
+  slice: Slice;
+  /** What its sessions receive: the files they own and the hunks delivered inline. */
+  context: SliceContext;
+  /** Raw diff characters the slice's prompt delivers. */
+  deliveredChars: number;
+  /** The rendered slice section: prompt content, charged to a session without measured usage (F-7/F-9). */
+  section: string;
+  /** Every session run for this slice, in attempt order — the first, then the retry when there was one. A slice not started under an exhausted budget has one entry and no ref. */
+  attempts: Array<{ ref?: RunSessionRef; outcome: FanoutOutcome<ReviewerRoundResult> }>;
+}
+
+/**
+ * Prepare the slice fan-out of a large change (ADR 0027), or null when the change does not fan out: the option is off, or the reviewed diff is below the threshold.
+ *
+ * Every slice's delivery is planned here — before any session exists, from an untouched ledger — so a slice's prompt carries the same hunks whatever the order the sessions run in: its own files' unread hunks, packed by the coverage ledger's own rules under the slice inline cap. What the cap leaves out stays unread for the coverage passes after the fan-out.
+ */
+function prepareSliceFanout(
+  changeSet: ChangeSet,
+  coverage: Pick<ChangeCoverage, "nextCoveragePass">,
+  structure: StructureContext | null,
+  mode: "auto" | "off" | undefined,
+): { plan: SlicePlan; slices: FanoutSlice[] } | null {
+  if (mode === "off") return null;
+  const files = sliceFilesOf(changeSet.files);
+  if (!isLargeChange({ files: files.length, chars: files.reduce((sum, file) => sum + file.chars, 0) })) return null;
+  const plan = planSlices({ files, structure });
+  const fileStatus = new Map(changeSet.files.map((file) => [file.path, file.status]));
+  return {
+    plan,
+    slices: plan.slices.map((slice) => {
+      // No hunk bound of its own: a slice is bounded by its files, and the inline cap bounds what it delivers.
+      const chunk = coverage.nextCoveragePass({ maxChars: SLICE_INLINE_MAX_CHARS, maxHunks: Number.POSITIVE_INFINITY, paths: new Set(slice.files.map((file) => file.path)) })
+        ?? { hunks: [], hunksTotal: 0, filesTotal: 0, unreadBefore: 0, unreadAfter: 0 };
+      const context: SliceContext = {
+        index: slice.index,
+        total: plan.slices.length,
+        files: slice.files.map(({ path, status }) => ({ path, status })),
+        delivery: deliveredFiles(chunk, fileStatus),
+        // A hunk delivered only in part is still to come: a later pass continues it.
+        hunksUndelivered: slice.hunks - chunk.hunks.filter((hunk) => hunk.remainingLines === 0).length,
+      };
+      return {
+        slice,
+        context,
+        deliveredChars: chunk.hunks.reduce((sum, hunk) => sum + hunkChars(hunk.header, hunk.lines), 0),
+        section: sliceLines(context).join("\n\n"),
+        attempts: [],
+      };
+    }),
   };
 }
 
@@ -727,6 +819,118 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
   const fileStatus = new Map(changeSet.files.map((file) => [file.path, file.status]));
   const errors = { verificationErrors: 0, uncertaintyReasons: {} as Partial<Record<UncertaintyReason, number>> };
 
+  // ADR 0027: a large change fans round 1 out over the slices of its diff. The plan and every slice's delivery are fixed here, before any session exists, so no session's prompt depends on another's timing.
+  const sliceFanout = prepareSliceFanout(changeSet, changeCoverage, structure?.context ?? null, options.slices);
+  const sliceFailures: SliceFailure[] = [];
+  /** The fan-out's two progress lines, said once — when round 1 actually fans out, not when a ceiling already spent ends the run before it. */
+  const announceSliceFanout = (): void => {
+    if (!sliceFanout) return;
+    const { plan } = sliceFanout;
+    const largest = plan.slices.reduce((largest, slice) => (slice.chars > largest.chars ? slice : largest));
+    onProgress({ type: "info", message: `slice fan-out: ${plan.files} reviewed file(s), ${plan.chars} diff characters → ${plan.slices.length} slice(s), largest ${largest.chars} characters in ${largest.files.length} file(s)` });
+    // Both occupy round 1. A change large enough to slice is served by slices — one session per part of the diff, each with that part in its prompt — and the angles are skipped.
+    if (angles.length > 0) {
+      onProgress({ type: "info", message: `slice fan-out: --angles is skipped for this review — on a large change slices take precedence over the angle fan-out (requested: ${angles.map((angle) => angle.id).join(", ")})` });
+    }
+  };
+  /**
+   * Round 1's slice fan-out: one reviewer session per slice, at most MAX_FANOUT_CONCURRENCY at a time, every session charged and replayed the moment it settles. A slice that fails is retried once with a fresh session; one that fails twice is recorded and the review goes on, its diff left for the coverage passes. Only a round in which every slice failed throws — the merged failure a failing reviewer round has always produced. The session list comes back in slice order whatever the pool's timing.
+   */
+  const runSliceFanout = sliceFanout
+    ? async (): Promise<{ composed: FanoutComposition; slices: NonNullable<RoundInfo["slices"]> }> => {
+      const { slices: targets } = sliceFanout;
+      const total = targets.length;
+      const idOf = (slice: Slice): string => `slice ${slice.index}`;
+      const lastError = (target: FanoutSlice): unknown => {
+        const last = target.attempts.at(-1)!.outcome;
+        return "err" in last ? last.err : undefined;
+      };
+      /** One session for one slice. Its transcript ref and its outcome are recorded with the slice, and it is settled — charged, and replayed for what the ledger keeps — before it returns. */
+      const attempt = async (target: FanoutSlice, retry: boolean): Promise<FanoutOutcome<ReviewerRoundResult>> => {
+        const { slice, context } = target;
+        const name = `reviewer-r${state.round}-slice-${slice.index}${retry ? "-retry" : ""}.json`;
+        const ref: RunSessionRef = { file: name, transcriptFile: name, sessionKind: "reviewer", round: state.round, slice: slice.index, sliceTotal: total, ...(retry ? { sliceRetry: true as const } : {}) };
+        onProgress({ type: "info", message: `slice ${slice.index}/${total}${retry ? " (retry)" : ""}: ${slice.files.length} file(s), ${target.deliveredChars} diff characters delivered inline${context.hunksUndelivered > 0 ? ` (${context.hunksUndelivered} hunk(s) left for coverage passes)` : ""}` });
+        let outcome: FanoutOutcome<ReviewerRoundResult>;
+        try {
+          const ok = await runReviewerRound({
+            factory: deps.factory, ctx: toolCtx, memoryPack: memoryPack.text, round: state.round,
+            maxRounds, maxFindings, findingsRemaining: maxFindings === null ? null : maxFindings - reportedCount(state),
+            verificationCapacity: maxVerifications, focus: state.focus, priorSummary: state.priorSummary,
+            investigationFeedback: state.investigationFeedback, model: options.model,
+            known: state.known,
+            languageGuidance: reviewerLanguageGuidance,
+            projectRules: projectRuleApplication.section || undefined,
+            ...(background ? { userBackground: background } : {}),
+            structure: structure?.context,
+            // A slice session is never an angle session and never a coverage pass: it carries its slice, and the ordinary reviewer tools with it.
+            slice: context,
+            transcriptFile: transcriptDir ? path.join(transcriptDir, name) : undefined,
+            onSessionEvent: sink.session({ sessionKind: "reviewer", role: "code reviewer", model: options.model, round: state.round, slice: slice.index, sliceTotal: total,
+              ...(retry ? { sliceRetry: true as const } : {}),
+              ...(transcriptDir ? { transcriptFile: name } : {}) }),
+          });
+          // The fallback strings a general round passes, and the two sections this prompt carries that a general one does not: its slice diff and the structural map.
+          settleFanoutSession(ok, budget, changeCoverage, memoryPack.text, reviewerLanguageGuidance, background?.text, projectRuleApplication.section, target.section, structureSection);
+          outcome = { id: idOf(slice), ok };
+        } catch (err) {
+          // A failed attempt is settled here too — its head reads stand and its measured usage is charged (dogfood F-122) — but not the diff it delivered: that review did not complete, and the retry or a coverage pass delivers the same hunks again.
+          settleFailedFanoutSession(err, budget, changeCoverage, sliceErrorText(err));
+          outcome = { id: idOf(slice), err };
+        }
+        target.attempts.push({ ref, outcome });
+        return outcome;
+      };
+      await runFanoutRound(targets.map((target) => ({
+        id: idOf(target.slice),
+        run: async (): Promise<ReviewerRoundResult> => {
+          // Budgets are checked between sessions, as everywhere else: an exhausted ceiling starts no further slice, and no retry. Such a slice counts as failed — nothing investigated it.
+          const exhausted = budget.exhausted();
+          if (exhausted !== null) {
+            const err = new Error(`not started: ${exhausted}`);
+            onProgress({ type: "info", message: `slice ${target.slice.index}/${total}: not started — ${exhausted}` });
+            target.attempts.push({ outcome: { id: idOf(target.slice), err } });
+            throw err;
+          }
+          const first = await attempt(target, false);
+          if ("ok" in first) return first.ok;
+          const stopped = budget.exhausted();
+          if (stopped !== null) {
+            onProgress({ type: "info", message: `slice ${target.slice.index}/${total}: failed (${sliceErrorText(first.err)}) — not retried: ${stopped}` });
+            throw first.err;
+          }
+          onProgress({ type: "info", message: `slice ${target.slice.index}/${total}: failed (${sliceErrorText(first.err)}) — retrying once with a fresh session` });
+          const second = await attempt(target, true);
+          if ("ok" in second) return second.ok;
+          onProgress({ type: "info", message: `slice ${target.slice.index}/${total}: failed again (${sliceErrorText(second.err)}) — its diff is left for coverage passes; the review ends incomplete` });
+          throw second.err;
+        },
+      })), MAX_FANOUT_CONCURRENCY);
+      const attempts = targets.flatMap((target) => target.attempts);
+      for (const { ref } of attempts) if (ref && transcriptDir) sessionFiles.push(ref);
+      const failed = targets.filter((target) => lastError(target) !== undefined);
+      for (const target of failed) {
+        sliceFailures.push({ slice: target.slice.index, files: target.slice.files.map((file) => file.path), error: sliceErrorText(lastError(target)) });
+      }
+      return {
+        // Every attempt takes part — a retried slice's failed first session included: its recorded candidates are validated evidence like any session's, and its transcript keeps its id map.
+        composed: composeFanoutRound({
+          sessions: attempts.map(({ ref, outcome }) => ({ ref, candidates: fanoutSessionCandidates(outcome) })),
+          settled: attempts.map(({ outcome }) => outcome),
+          failures: failed.map((target) => ({ id: idOf(target.slice), err: lastError(target) })),
+          // One failed slice must not fail a review of twelve: only a round in which every slice failed does.
+          tolerateFailures: failed.length < targets.length,
+          failureLabel: SLICE_FANOUT_FAILURE_LABEL,
+          failureSettled: true,
+          known: state.known,
+          round: state.round,
+          focusPrefix: (id) => `[${id}] `,
+        }),
+        slices: { total, failed: failed.map((target) => target.slice.index) },
+      };
+    }
+    : undefined;
+
   try {
     while (true) {
       if (maxFindings !== null && reportedCount(state) >= maxFindings) {
@@ -765,6 +969,18 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
 
       let result: ReviewerRoundResult | undefined;
       let freshCount = 0;
+      // ADR 0027: the slice fan-out of this round, when this round was one.
+      let roundSlices: RoundInfo["slices"];
+      // What a composed parallel round — angles or slices — changes in the run's state: its fresh candidates join the knowledge and the queue, and the next round inherits its verdict and its summaries. One place, so the two fan-outs cannot diverge.
+      const adoptComposition = (composed: FanoutComposition): ReviewerRoundResult => {
+        freshCount = composed.fresh.length;
+        state.known.push(...composed.fresh);
+        state.pending.push(...composed.fresh);
+        state.pending.sort((a, b) => SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity]);
+        needsReview = composed.result.needsMoreRounds;
+        state.priorSummary = composed.priorSummary;
+        return composed.result;
+      };
       // Drain existing work before paying for another discovery session. A
       // scheduled pass is the one exception to the needsReview gate: it runs
       // precisely because discovery stopped, with an empty queue (ADR 0025).
@@ -772,8 +988,9 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
         // Angle fan-out: round 1 with --angles fans out one specialized reviewer session
         // per angle instead of one general session (every budget-affordable
         // angle runs, at most MAX_FANOUT_CONCURRENCY at a time; later rounds
-        // stay general with the merged focus).
-        const roundAngles = !coveragePass && state.round === 1 && angles.length > 0
+        // stay general with the merged focus). A change that fans out by
+        // slices takes round 1 instead (ADR 0027).
+        const roundAngles = !coveragePass && state.round === 1 && sliceFanout === null && angles.length > 0
           ? angles.slice(0, angleFanoutCount(angles.length, budget, options))
           : [];
         if (roundAngles.length > 0 && roundAngles.length < angles.length) {
@@ -826,20 +1043,21 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
           for (const { ok } of oks) {
             settleFanoutSession(ok, budget, changeCoverage, memoryPack.text, reviewerLanguageGuidance, background?.text, projectRuleApplication.section, structureSection);
           }
-          // Unique runtime ids, transcript id maps, the collapse across angles and — when an angle failed — the merged failure that fails the run: composed in the order the dogfood regressions F-122…F-148 fixed. Any failed angle fails the round.
-          const composed = composeFanoutRound({
+          // Unique runtime ids, transcript id maps, the collapse across angles and — when an angle failed — the merged failure that fails the run: composed once, in the order the dogfood regressions F-122…F-148 fixed. Any failed angle fails the round.
+          result = adoptComposition(composeFanoutRound({
             sessions: settled.map((it) => ({ ref: refs.find((entry) => entry.angle === it.id), candidates: fanoutSessionCandidates(it) })),
             settled,
+            tolerateFailures: false,
+            failureLabel: ANGLE_FANOUT_FAILURE_LABEL,
             known: state.known,
             round: state.round,
-          });
-          freshCount = composed.fresh.length;
-          state.known.push(...composed.fresh);
-          state.pending.push(...composed.fresh);
-          state.pending.sort((a, b) => SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity]);
-          needsReview = composed.result.needsMoreRounds;
-          state.priorSummary = composed.priorSummary;
-          result = composed.result;
+          }));
+        } else if (runSliceFanout && !coveragePass && state.round === 1) {
+          // ADR 0027: round 1 of a large change is one reviewer session per slice. Every session was charged and replayed as it settled; what is left is the same composition the angle fan-out gets — a round in which every slice failed still fails the run.
+          announceSliceFanout();
+          const fanned = await runSliceFanout();
+          roundSlices = fanned.slices;
+          result = adoptComposition(fanned.composed);
         } else {
         // ADR 0025: a pass is always this single general session — angle fan-out is discovery's — with its own transcript name so it never collides with a discovery round of the same number.
         const pass = coveragePass;
@@ -899,6 +1117,7 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
         reviewerRan: result !== undefined, summary: result?.summary ?? "Verified queued candidates",
         coverage: changeCoverage.counts(),
         ...(coveragePass ? { coveragePass: true } : {}),
+        ...(roundSlices ? { slices: roundSlices } : {}),
       });
       deps.memory.findings.touchRun(run.id);
       if (result) expandFrontier(state, result, drained.feedbackVerdicts);
@@ -912,16 +1131,16 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
     }
   } catch (error) {
     if (error instanceof ReviewerRoundError) {
-      // A fan-out failure carries candidates merged across angles, so
-      // recovery dedups with the same cross-angle relaxation the success
-      // path used (dogfood F-140); single-session errors keep strict dedup.
+      // A fan-out failure carries candidates merged across parallel sessions — angles or slices — so recovery dedups with the same cross-angle relaxation the success path used (dogfood F-140); single-session errors keep strict dedup.
       const recovered = deduplicateCandidates(error.candidates, state.known, { crossAngle: error.crossAngle }).fresh;
       state.known.push(...recovered);
       state.pending.push(...recovered);
-      budget.chargeSession(error.usage, "reviewer", error.message);
-      // The failed round's deliberate reads still count toward the ledger.
-      for (const hunk of error.coverageEvidence?.hunks ?? []) changeCoverage.recordHunk(hunk.path, hunk.hunkIndex, hunk.lines);
-      for (const read of error.coverageEvidence?.reads ?? []) changeCoverage.recordRead(read.path, read.range);
+      // The failed round's usage and deliberate reads still count toward the run — unless the fan-out that failed already settled its sessions (ADR 0027): charging again would double them, and replaying would count a failed slice's delivered diff.
+      if (!error.settled) {
+        budget.chargeSession(error.usage, "reviewer", error.message);
+        for (const hunk of error.coverageEvidence?.hunks ?? []) changeCoverage.recordHunk(hunk.path, hunk.hunkIndex, hunk.lines);
+        for (const read of error.coverageEvidence?.reads ?? []) changeCoverage.recordRead(read.path, read.range);
+      }
     }
     const failureRows = [
       ...state.verified.map((finding) => deps.memory.findings.insert(finding, run.id)),
@@ -951,6 +1170,7 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
       files: changeSet.files.map(changedFileSummary),
       ...(manifestProjectRules ? { projectRules: manifestProjectRules } : {}),
       ...(background ? { background: userBackgroundRecord(background) } : {}),
+      ...(sliceFailures.length > 0 ? { sliceFailures } : {}),
     });
     throw error;
   }
@@ -961,8 +1181,9 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
   // (completion, max findings) is never misreported as the cause.
   const ceiling = budget.ceilingHit();
   const budgetStop = ceiling && ceiling.reason === state.stoppedBecause ? { kind: ceiling.kind, reason: ceiling.reason } : null;
+  // ADR 0027: a slice whose review did not complete makes the run incomplete — its diff was delivered by coverage passes, but no session investigated it.
   const incomplete = state.pending.length > 0 || errors.verificationErrors > 0 ||
-    (needsReview && state.stoppedBecause !== "reviewer signaled completion");
+    (needsReview && state.stoppedBecause !== "reviewer signaled completion") || sliceFailures.length > 0;
   const persisted = state.verified.map((f) => deps.memory.findings.insert(f, run.id));
   const pendingFindings = state.pending.map((candidate) => deps.memory.findings.insert({ ...candidate, status: "candidate", memoryMatches: [] }, run.id));
   mapSessionFindingIds(sessionFiles, [...persisted, ...pendingFindings], [...state.verified, ...state.pending]);
@@ -973,7 +1194,8 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
     confirmed: state.verified.filter((f) => f.status === "confirmed").length,
     rejected: state.verified.filter((f) => f.status === "rejected").length,
     uncertain: state.verified.filter((f) => f.status === "uncertain").length,
-    status: incomplete ? "incomplete" : "completed", notes: `${state.stoppedBecause ?? "completed"}; ${state.pending.length} pending`,
+    status: incomplete ? "incomplete" : "completed",
+    notes: `${state.stoppedBecause ?? "completed"}; ${state.pending.length} pending${sliceFailures.length > 0 ? `; ${sliceFailures.length} slice(s) failed: ${sliceFailures.map((failure) => failure.slice).join(", ")}` : ""}`,
   });
   onProgress({ type: "done", message: `stopped: ${state.stoppedBecause ?? "completed"}; ${state.pending.length} pending` });
   sink.runEnded({
@@ -997,6 +1219,7 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
     files: changeSet.files.map(changedFileSummary),
     ...(manifestProjectRules ? { projectRules: manifestProjectRules } : {}),
     ...(background ? { background: userBackgroundRecord(background) } : {}),
+    ...(sliceFailures.length > 0 ? { sliceFailures } : {}),
   });
   return {
     base, head, changeSet, rounds: state.rounds, findings: persisted, pendingFindings,
@@ -1006,6 +1229,7 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
     memoryPackTokens: memoryPack.approxTokens, runId: run.id, maxFindings,
     minConfidence, lowConfidenceFindings, runVerdict,
     plugins: languagePacks.active,
+    sliceFailures,
     ...(transcriptDir ? { transcriptDir } : {}),
   };
 }

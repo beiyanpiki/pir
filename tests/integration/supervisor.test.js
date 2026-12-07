@@ -1516,6 +1516,7 @@ test("findIssues: passes repeat until a diff too large for one pass is covered (
     assert.equal(outcome.incomplete, false);
   }
   // 20-line hunks are bound by characters instead: each pass inlines close to the cap, never beyond it.
+  // The diff is one file of about 84,000 characters: large enough to fan out by slices under the default (ADR 0027), so the passes are pinned here with `slices: "off"` — this is the pass packing, not the fan-out.
   {
     const repo = setupLargeRepo(60, 20);
     const events = [];
@@ -1527,7 +1528,7 @@ test("findIssues: passes repeat until a diff too large for one pass is covered (
       },
       verifierScript: confirmAll,
     });
-    const outcome = await run(repo, factory, { maxRounds: 1 }, events);
+    const outcome = await run(repo, factory, { maxRounds: 1, slices: "off" }, events);
     const delivered = reviewerPrompts.slice(1).map(deliveredHunks);
     assert.ok(delivered.length >= 3, `several passes are needed (${delivered.length})`);
     assert.equal(delivered.flat().length, 60, "every hunk is delivered exactly once");

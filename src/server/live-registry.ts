@@ -20,6 +20,10 @@ export interface LiveSessionState {
   displayId?: string;
   /** Angle fan-out: the specialized finder angle this reviewer session runs as. */
   angle?: string;
+  /** ADR 0027: this reviewer session is one slice of a large change (1-based), how many slices the change was split into, and whether it is the retry of a slice whose first session failed. */
+  slice?: number;
+  sliceTotal?: number;
+  sliceRetry?: true;
   transcriptFile?: string;
   prompt: string;
   startedAt: number;
@@ -167,6 +171,9 @@ export class LiveRegistry {
         ...(event.attempt !== undefined ? { attempt: event.attempt } : {}),
         ...(event.displayId !== undefined ? { displayId: event.displayId } : {}),
         ...(event.angle !== undefined ? { angle: event.angle } : {}),
+        ...(event.slice !== undefined ? { slice: event.slice } : {}),
+        ...(event.sliceTotal !== undefined ? { sliceTotal: event.sliceTotal } : {}),
+        ...(event.sliceRetry !== undefined ? { sliceRetry: event.sliceRetry } : {}),
         ...(event.transcriptFile !== undefined ? { transcriptFile: event.transcriptFile } : {}),
         prompt: event.prompt,
         startedAt: event.ts,

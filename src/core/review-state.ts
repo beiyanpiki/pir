@@ -17,6 +17,12 @@ export interface RoundInfo {
   coverage?: ChangeCoverageCounts;
   /** ADR 0025: this round was a coverage pass — it delivered still-unread diff hunks inline instead of discovering freely. */
   coveragePass?: boolean;
+  /**
+   * ADR 0027: this round was the slice fan-out of a large change — round 1
+   * split into one reviewer session per slice. `failed` holds the 1-based
+   * positions of the slices whose review did not complete.
+   */
+  slices?: { total: number; failed: number[] };
   summary: string;
 }
 

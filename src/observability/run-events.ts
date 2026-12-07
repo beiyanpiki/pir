@@ -63,6 +63,10 @@ export type RunEvent =
       attempt?: number;
       displayId?: string;
       angle?: string;
+      /** ADR 0027: this reviewer session is one slice of a large change (1-based), how many slices the change was split into, and whether it is the retry of a slice whose first session failed. */
+      slice?: number;
+      sliceTotal?: number;
+      sliceRetry?: true;
       /** Basename of the persisted transcript, when capture is enabled. */
       transcriptFile?: string;
       prompt: string;
@@ -253,6 +257,10 @@ export interface SessionMeta {
   displayId?: string;
   /** Angle fan-out: the specialized finder angle this reviewer session runs as. */
   angle?: string;
+  /** ADR 0027: this reviewer session is one slice of a large change (1-based), how many slices the change was split into, and whether it is the retry of a slice whose first session failed. */
+  slice?: number;
+  sliceTotal?: number;
+  sliceRetry?: true;
   /** Basename only; never expose the server's transcript directory. */
   transcriptFile?: string;
 }
@@ -330,6 +338,9 @@ export function createRunEventSink(runId: string, projectId: string): RunEventSi
             ...(meta.attempt !== undefined ? { attempt: meta.attempt } : {}),
             ...(meta.displayId !== undefined ? { displayId: meta.displayId } : {}),
             ...(meta.angle !== undefined ? { angle: meta.angle } : {}),
+            ...(meta.slice !== undefined ? { slice: meta.slice } : {}),
+            ...(meta.sliceTotal !== undefined ? { sliceTotal: meta.sliceTotal } : {}),
+            ...(meta.sliceRetry !== undefined ? { sliceRetry: meta.sliceRetry } : {}),
             ...(meta.transcriptFile !== undefined ? { transcriptFile: meta.transcriptFile } : {}),
             prompt,
           });
@@ -420,6 +431,9 @@ export function createRunEventSink(runId: string, projectId: string): RunEventSi
               ...(meta.attempt !== undefined ? { attempt: meta.attempt } : {}),
               ...(meta.displayId !== undefined ? { displayId: meta.displayId } : {}),
               ...(meta.angle !== undefined ? { angle: meta.angle } : {}),
+              ...(meta.slice !== undefined ? { slice: meta.slice } : {}),
+              ...(meta.sliceTotal !== undefined ? { sliceTotal: meta.sliceTotal } : {}),
+              ...(meta.sliceRetry !== undefined ? { sliceRetry: meta.sliceRetry } : {}),
               ...(meta.transcriptFile !== undefined ? { transcriptFile: meta.transcriptFile } : {}),
               prompt: "",
             });
@@ -460,6 +474,10 @@ export interface RunSessionRef {
   angle?: string;
   /** ADR 0025: this reviewer session was a coverage pass, delivering still-unread diff hunks inline. */
   coveragePass?: true;
+  /** ADR 0027: this reviewer session was one slice of a large change — its 1-based position and how many slices there were — and whether it was the retry of a slice whose first session failed. */
+  slice?: number;
+  sliceTotal?: number;
+  sliceRetry?: true;
   /**
    * Angle fan-out: collector-assigned displayIds inside this session's transcript → the
    * supervisor-reassigned unique ids (parallel angle sessions collide on
@@ -515,6 +533,12 @@ export interface RunManifest {
    * persisted; absent when the run had no background (the default).
    */
   background?: import("../core/user-background.js").UserBackgroundRecord;
+  /**
+   * ADR 0027: the slices of the fan-out whose review did not complete, with
+   * their files and the failure — present only when a slice failed, and
+   * alongside `rounds[].slices`, which names the round that fanned out.
+   */
+  sliceFailures?: import("../core/change-slices.js").SliceFailure[];
   /** Audit mode: coverage ledger summary and work-unit states. */
   coverage?: CoverageSummary;
   units?: Array<{ id: string; module: string; state: string; reason?: string; files: number; attempts: number }>;
