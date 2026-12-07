@@ -79,12 +79,13 @@ test("sliceFilesOf: only reviewed files — not excluded, with hunks — each si
   ]);
 });
 
-test("the parameter set: a slice targets 32,000 characters and 16 files, inlines at most 48,000, and eight sessions run at a time", () => {
-  assert.deepEqual([SLICE_TARGET_CHARS, SLICE_MAX_FILES, SLICE_INLINE_MAX_CHARS, SLICE_FANOUT_CONCURRENCY, MAX_SLICES], [32_000, 16, 48_000, 8, 16]);
+test("the parameter set: a slice targets 32,000 characters and 16 files, inlines at most 48,000, and four sessions run at a time", () => {
+  assert.deepEqual([SLICE_TARGET_CHARS, SLICE_MAX_FILES, SLICE_INLINE_MAX_CHARS, SLICE_FANOUT_CONCURRENCY, MAX_SLICES], [32_000, 16, 48_000, 4, 16]);
   assert.ok(COVERAGE_PASS_MAX_CHARS < SLICE_TARGET_CHARS, "a slice packs more than one coverage pass delivers: a session reads its diff once, in its prompt");
   assert.ok(SLICE_TARGET_CHARS < SLICE_INLINE_MAX_CHARS, "target < inline cap, so a slice packed to the target is always delivered whole");
   assert.ok(SLICE_INLINE_MAX_CHARS <= SLICE_FANOUT_MIN_CHARS, "inline cap ≤ fan-out threshold");
-  assert.ok(MAX_SLICES <= 2 * SLICE_FANOUT_CONCURRENCY, "a change never needs more than two waves");
+  // Four is the angle fan-out's cap and the account's measured limit, not a target: eight drew 429s beside a sibling run (ADR 0027).
+  assert.equal(SLICE_FANOUT_CONCURRENCY, 4);
 });
 
 // ---------------------------------------------------------------------------

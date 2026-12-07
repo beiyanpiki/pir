@@ -148,7 +148,7 @@ ${MODEL_TIMEOUT_HELP}
                       at least 12,000), round 1 runs one reviewer session per
                       slice of the diff — files that belong together stay
                       together — each with its slice delivered in the prompt,
-                      at most 8 at a time; --angles is then skipped, and a
+                      at most 4 at a time; --angles is then skipped, and a
                       slice that fails twice is reported, not thrown.
                       auto (default) or off; find only
   --plugins <list>    language packs injecting language-specific review

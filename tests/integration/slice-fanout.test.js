@@ -285,7 +285,7 @@ test("slice fan-out: a large change reports its plan in one progress line — by
 // Round 1: one session per slice
 // ---------------------------------------------------------------------------
 
-test("slice fan-out: round 1 is one session per slice, at most eight at once, each owning its own files and delivering only their diff", async () => {
+test("slice fan-out: round 1 is one session per slice, at most four at once, each owning its own files and delivering only their diff", async () => {
   // Nineteen files: nine slices of two and one of one — more slices than the pool holds, so the cap is exercised.
   const repo = setupSliceRepo(Array(19).fill(null));
   const chars = diffChars(repo);
@@ -306,7 +306,7 @@ test("slice fan-out: round 1 is one session per slice, at most eight at once, ea
   assert.equal(prompts.length, 10, "one session per slice, and no other reviewer session");
   const slices = prompts.map(sliceOf);
   assert.deepEqual(slices.map((slice) => [slice.index, slice.total]), Array.from({ length: 10 }, (_, index) => [index + 1, 10]), "sessions are dispatched and listed in slice order");
-  // The pool is exactly full: eight sessions overlap, and the ninth waits for one of them.
+  // The pool is exactly full: four sessions overlap, and the fifth waits for one of them.
   assert.equal(peak, SLICE_FANOUT_CONCURRENCY, `exactly the slice pool's width runs at once (peak ${peak})`);
   // Every file is owned by exactly one slice, contiguous in path order.
   const owned = slices.flatMap((slice) => slice.files);
@@ -634,7 +634,7 @@ test("slice fan-out: a slice that fails is retried once with a fresh session, an
     assert.equal(slice2Sessions, 2, "one retry, no more");
     const chars = diffChars(repo);
     assert.equal(factory.reviewerPrompts.length, 4, "two slices once, one slice twice");
-    // Three slices and a pool of eight: the three sessions start together, in slice order, and the retry follows the failure.
+    // Three slices and a pool of four: the three sessions start together, in slice order, and the retry follows the failure.
     assert.deepEqual(sliceLinesOf(events), [
       expectedSliceLine(chars, 1, 3, [F(0), F(1)]),
       expectedSliceLine(chars, 2, 3, [F(2), F(3)]),
@@ -776,23 +776,23 @@ test("slice fan-out: a lone slice that fails twice fails the run with its own ca
 });
 
 test("slice fan-out: an exhausted budget starts no further slice; such a slice counts as failed, and no pass follows it", async () => {
-  // Nineteen files, ten slices. Eight sessions start at once; each charges 100 tokens, so the 100-token ceiling is spent once the first of them completes, and the two slices freed workers pick up are not started.
+  // Nineteen files, ten slices. Four sessions start at once; each charges 100 tokens, so the 100-token ceiling is spent once the first of them completes, and every slice a freed worker picks up after that is not started.
   const repo = setupSliceRepo(Array(19).fill(null));
   const factory = new FakeSessionFactory({ reviewer: cooperative, usage: 100 });
   const events = [];
   const outcome = await run(repo, factory, { maxRounds: 1, maxTokens: 100 }, events);
   assert.equal(factory.reviewerPrompts.length, SLICE_FANOUT_CONCURRENCY, "the first wave ran; the slices freed workers picked up were not started");
   assert.ok(sliceLinesOf(events).some((message) => /^slice \d\/10: not started — token budget exhausted \(/.test(message)));
-  assert.equal(sliceLinesOf(events).length, 10, "eight started, two did not");
-  assert.deepEqual(outcome.rounds[0].slices, { total: 10, failed: [9, 10] }, "the slices that could not start are the last two, whatever the timing");
-  assert.deepEqual(outcome.sliceFailures.map((failure) => [failure.slice, failure.files.length]), [[9, 2], [10, 1]]);
+  assert.equal(sliceLinesOf(events).length, 10, "four started, six did not");
+  assert.deepEqual(outcome.rounds[0].slices, { total: 10, failed: [5, 6, 7, 8, 9, 10] }, "the slices that could not start are the ones after the first wave, whatever the timing");
+  assert.deepEqual(outcome.sliceFailures.map((failure) => [failure.slice, failure.files.length]), [[5, 2], [6, 2], [7, 2], [8, 2], [9, 2], [10, 1]]);
   assert.match(outcome.sliceFailures[0].error, /^not started: token budget exhausted \(/);
-  // The ceiling is final: the slices that ran completed, the last two's diff is left unread, and the budget refuses the pass that would deliver it.
-  assert.deepEqual(outcome.rounds[0].coverage, coverage(19, 16));
+  // The ceiling is final: the slices that ran completed, the rest's diff is left unread, and the budget refuses the pass that would deliver it.
+  assert.deepEqual(outcome.rounds[0].coverage, coverage(19, 8));
   assert.deepEqual(passEvents(events), []);
   assert.equal(outcome.stoppedBecause, "reviewer signaled completion", "the exit reason keeps its precedence: completion outranks the ceiling");
   assert.equal(outcome.incomplete, true);
-  assert.equal(outcome.usage.totalTokens, 800);
+  assert.equal(outcome.usage.totalTokens, 400);
 });
 
 // ---------------------------------------------------------------------------

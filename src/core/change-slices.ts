@@ -50,19 +50,23 @@ export const SLICE_TARGET_CHARS = 32_000;
 export const SLICE_MAX_FILES = 16;
 
 /**
- * At most this many slices: two waves at the fan-out's concurrency, and up to
- * 16 × 32,000 characters of inline diff, more than any change measured so far.
+ * At most this many slices: four waves at the fan-out's concurrency of four,
+ * and up to 16 × 32,000 characters of inline diff, more than any change
+ * measured so far.
  */
 export const MAX_SLICES = 16;
 
 /**
- * How many slice sessions run at a time. Twice the angle fan-out's cap: a
- * slice session is self-contained — its diff is in its prompt, so it never
- * queues on a sibling's pages — and the reviewer phase is as long as the
- * slowest wave, so the pool decides how many waves a large change costs. The
- * first parameter set ran four at a time.
+ * How many slice sessions run at a time: the angle fan-out's cap. A slice
+ * session is self-contained — its diff is in its prompt — and the reviewer
+ * phase is as long as the slowest wave, so a wider pool would shorten a large
+ * change; but the limit is the provider account's, not this module's. Eight
+ * were measured once on the development account and lost: run beside one
+ * single-session review, eight slice sessions drew `429` (code 1302) on five
+ * of their first eight sessions and starved that sibling run until it failed.
+ * Four ran for fifty minutes beside a sibling arm without one retry.
  */
-export const SLICE_FANOUT_CONCURRENCY = 8;
+export const SLICE_FANOUT_CONCURRENCY = 4;
 
 /**
  * The most diff one slice's prompt inlines: the target plus half again, so a

@@ -905,7 +905,7 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
           onProgress({ type: "info", message: `slice ${target.slice.index}/${total}: failed again (${sliceErrorText(second.err)}) — its diff is left for coverage passes; the review ends incomplete` });
           throw second.err;
         },
-        // The slice pool is its own: twice the angle fan-out's cap, since a slice session's diff is already in its prompt.
+        // The slice pool's width is the provider account's limit before it is this module's choice: the angle fan-out's cap, after eight was measured and lost to rate limits (ADR 0027).
       })), SLICE_FANOUT_CONCURRENCY);
       const attempts = targets.flatMap((target) => target.attempts);
       for (const { ref } of attempts) if (ref && transcriptDir) sessionFiles.push(ref);
