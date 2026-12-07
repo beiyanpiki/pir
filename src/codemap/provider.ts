@@ -67,6 +67,10 @@ export class DegradedCodeMap implements CodeMapProvider {
     throw new CodeMapError(`structural queries unavailable (${this.reason})`, "not_initialized");
   }
 
+  async fileSymbols(): Promise<never> {
+    throw new CodeMapError(`structural queries unavailable (${this.reason})`, "not_initialized");
+  }
+
   async affectedTests(): Promise<{ changedFiles: string[]; affectedTests: string[] }> {
     return { changedFiles: [], affectedTests: [] };
   }

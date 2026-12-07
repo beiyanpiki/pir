@@ -4,6 +4,8 @@ import type {
   CodeMapProvider,
   CodeSymbol,
   FileSummary,
+  FileSymbol,
+  FileSymbolMap,
   IndexStatus,
 } from "./types.js";
 
@@ -170,10 +172,135 @@ export async function codegraphSync(repoRoot: string): Promise<void> {
   classifyExit(["sync"], result);
 }
 
+// ---- file symbol map: `codegraph node -p <root> -f <path> --symbols-only` ----
+//
+// `node` prints text — there is no JSON mode (`-j` is rejected, exit 1) — and
+// this is its whole grammar (codegraph's handleFileView; identical in 1.6.2 and
+// the pinned 1.6.4 apart from the ` · test file` header label, 1.6.4 only):
+//
+//   **<filePath>**[ · test file] — <N> symbol|symbols, <depSummary>
+//   (blank line)
+//   **Symbols**
+//   - `<name>` (<kind>)[ <signature, runs of whitespace collapsed>] — :<startLine>
+//   - … +<K> more                      only when the file has more than 200 nodes
+//   (blank line)
+//   > Drop `symbolsOnly` (or pass `offset`/`limit`) to read the source, like Read.
+//
+// A file with no symbols prints `_No indexed symbols in this file._` instead of
+// the **Symbols** block. `<depSummary>` is `used by <M> file|files: <up to 8
+// paths joined by ", ">[, +<K> more]` or `no other indexed file depends on it`.
+// Everything else `node` may print for a file is a lookup outcome, not a map.
+
+/** codegraph decorates `node` output with this when its cwd is another git worktree than the indexed root (the notice's closing advice differs per version). */
+const WORKTREE_NOTICE_PREFIX = "⚠ CodeGraph results below come from a different git worktree (";
+/** End of a result codegraph cut at its 15,000-character cap; replaces the footer. */
+const TRUNCATED_MARKER = "... (output truncated)";
+const NO_INDEXED_FILE_RE = /^No indexed file matches ".*"\. Codegraph indexes source files; configs\/docs it doesn't parse won't appear — Read those directly\.$/;
+const AMBIGUOUS_FILE_RE = /^".*" matches \d+ indexed files — pass a longer path:$/;
+const FILE_HEADER_RE = /^\*\*(.+?)\*\*(?: · test file)? — (\d+) symbols?, (.+)$/;
+const NO_DEPENDENTS = "no other indexed file depends on it";
+const USED_BY_RE = /^used by \d+ files?: (.*)$/;
+const USED_BY_MORE_RE = /, \+\d+ more$/;
+const SYMBOLS_HEADING = "**Symbols**";
+const NO_INDEXED_SYMBOLS = "_No indexed symbols in this file._";
+const SYMBOL_LINE_END_RE = /^(.*) — :(\d+)$/;
+const SYMBOL_LINE_BODY_RE = /^- `(.*?)` \((\w+)\)(?: (.*))?$/;
+const MORE_SYMBOLS_RE = /^- … \+(\d+) more$/;
+const SYMBOLS_FOOTER = "> Drop `symbolsOnly` (or pass `offset`/`limit`) to read the source, like Read.";
+
+function unexpectedFileSymbols(path: string, line: string): CodeMapError {
+  const shown = line.length > 200 ? `${line.slice(0, 200)}…` : line;
+  return new CodeMapError(`codegraph node produced unexpected output for ${path}: ${shown || "(empty output)"}`, "bad_output");
+}
+
+function parseSymbolLine(line: string, path: string): FileSymbol {
+  // Right to left: the ` — :<line>` suffix is structural, while the name and
+  // the collapsed signature are arbitrary text that may themselves contain
+  // `` ` (word) `` or even ` — :12`; the kind is the first `(<word>)` after
+  // the name's closing backtick.
+  const end = SYMBOL_LINE_END_RE.exec(line);
+  const body = end ? SYMBOL_LINE_BODY_RE.exec(end[1] ?? "") : null;
+  if (!end || !body) throw unexpectedFileSymbols(path, line);
+  return { name: body[1] ?? "", kind: body[2] ?? "", startLine: Number(end[2]) };
+}
+
+/**
+ * Pure parser for the symbol map `codegraph node --symbols-only` prints for
+ * `path`. An unknown file is a valid answer (`indexed: false`); anything that
+ * is neither a map nor a recorded lookup outcome — an ambiguous short path, a
+ * truncated listing, a header count the listing does not add up to, a line
+ * that leaves the grammar — is `bad_output`, so a format change fails loudly
+ * instead of yielding a plausible partial map. A file with more than 200 nodes
+ * is not partial in that sense: codegraph lists its first 200 and counts the
+ * rest, and the count is dropped here.
+ */
+export function parseFileSymbols(text: string, path: string): FileSymbolMap {
+  let lines = text.replace(/\n+$/, "").split("\n");
+  // `node` is the only subcommand this adapter uses that decorates stdout:
+  // codegraph runs in pir's own cwd, so every review of another checkout
+  // (`--cwd`) gets this one-line notice plus a blank line ahead of the
+  // payload. The JSON subcommands put nothing but JSON on stdout.
+  if (lines[0]?.startsWith(WORKTREE_NOTICE_PREFIX)) lines = lines.slice(2);
+  const first = lines[0] ?? "";
+  // The listing is cut at a line boundary well before its end for files with
+  // long signatures, so what remains is a prefix of the symbol list: not "the
+  // symbols this file defines", and misleading to answer partially (later
+  // symbols would look absent and their lines unowned).
+  if (lines.at(-1) === TRUNCATED_MARKER) {
+    throw new CodeMapError(
+      `codegraph node output for ${path} was truncated at codegraph's 15,000-character limit: the file's symbol map is too large to read whole`,
+      "bad_output",
+    );
+  }
+  if (NO_INDEXED_FILE_RE.test(first)) return { path, indexed: false, symbols: [], usedBy: [] };
+  if (AMBIGUOUS_FILE_RE.test(first)) {
+    // codegraph lists up to 25 candidates: keep them so the caller can pass a longer path.
+    throw new CodeMapError(`codegraph node could not resolve ${path}: ${lines.join("\n")}`, "bad_output");
+  }
+  const header = FILE_HEADER_RE.exec(first);
+  if (!header || lines[1] !== "") throw unexpectedFileSymbols(path, first);
+  const depSummary = header[3] ?? "";
+  let usedBy: string[] = [];
+  if (depSummary !== NO_DEPENDENTS) {
+    const used = USED_BY_RE.exec(depSummary);
+    if (!used) throw unexpectedFileSymbols(path, first);
+    // Only the first 8 dependents are listed; the `+K more` tail is a count, not a path.
+    usedBy = (used[1] ?? "").replace(USED_BY_MORE_RE, "").split(", ").filter(Boolean);
+  }
+  const symbols: FileSymbol[] = [];
+  let omitted = 0;
+  let i = 2;
+  if (lines[i] === SYMBOLS_HEADING) {
+    for (i += 1; lines[i] !== undefined && lines[i] !== ""; i++) {
+      const line = lines[i] ?? "";
+      // The tail closes the listing: the remaining nodes are a count only.
+      const more = MORE_SYMBOLS_RE.exec(line);
+      if (more) {
+        omitted = Number(more[1]);
+        i += 1;
+        break;
+      }
+      symbols.push(parseSymbolLine(line, path));
+    }
+  } else if (lines[i] === NO_INDEXED_SYMBOLS) {
+    i += 1;
+  } else {
+    throw unexpectedFileSymbols(path, lines[i] ?? "");
+  }
+  // The blank line and the footer must close the map, and nothing may follow.
+  if (lines[i] !== "" || lines[i + 1] !== SYMBOLS_FOOTER || lines[i + 2] !== undefined) {
+    throw unexpectedFileSymbols(path, lines[i] ?? "");
+  }
+  // The header count is the one redundancy in the format: listed plus omitted must add up to it, or a line was lost or the grammar changed.
+  if (Number(header[2]) !== symbols.length + omitted) throw unexpectedFileSymbols(path, first);
+  return { path: header[1] ?? "", indexed: true, symbols, usedBy };
+}
+
 /**
  * Adapter over the external `codegraph` CLI. Process-level isolation only:
- * every call spawns the CLI and consumes its `--json` output; nothing is
- * imported from the codegraph package.
+ * every call spawns the CLI and consumes its `--json` output (or, for the
+ * file symbol map, the recorded text grammar above); nothing is imported from
+ * the codegraph package.
  */
 export class CodeGraphCliAdapter implements CodeMapProvider {
   readonly kind = "codegraph" as const;
@@ -274,5 +401,14 @@ export class CodeGraphCliAdapter implements CodeMapProvider {
 
   async fileOverview(): Promise<FileSummary[]> {
     return runJson<FileSummary[]>(["files", "-p", this.repoRoot, "-j"]);
+  }
+
+  async fileSymbols(path: string): Promise<FileSymbolMap> {
+    // The whole map in one call: codegraph lists at most 200 symbols within
+    // 15,000 characters, and the parser rejects a truncated listing rather
+    // than returning its prefix.
+    const result = await execCodegraph(["node", "-p", this.repoRoot, "-f", path, "--symbols-only"], {});
+    classifyExit(["node"], result);
+    return parseFileSymbols(result.stdout, path);
   }
 }

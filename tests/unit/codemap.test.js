@@ -1,13 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, chmodSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createCodeMap } from "../../dist/codemap/provider.js";
-import { CodeGraphCliAdapter, CodeMapError, codegraphInit, codegraphSync } from "../../dist/codemap/codegraph-cli.js";
+import { CodeGraphCliAdapter, CodeMapError, codegraphInit, codegraphSync, parseFileSymbols } from "../../dist/codemap/codegraph-cli.js";
 
-// Option specs mirroring `codegraph --help` for 1.6.0, the version the image
-// installs (Dockerfile pins @colbymchenry/codegraph@1.6.0). The fake CLI below
+// Option specs mirroring `codegraph --help` for 1.6.4, the version the image
+// installs (Dockerfile pins @colbymchenry/codegraph@1.6.4). The fake CLI below
 // rejects any option a real commander-built CLI would reject, so a flag the
 // adapter is not allowed to use fails here exactly like in production
 // (`error: unknown option '-p'`, exit 1) instead of being silently accepted.
@@ -18,7 +18,8 @@ import { CodeGraphCliAdapter, CodeMapError, codegraphInit, codegraphSync } from 
 // with the real commander wordings (`missing required argument`, `too many
 // arguments`), mirroring the usage lines: status/sync/init/uninit take an
 // optional [path], query/callers/callees/impact take a required <search>/
-// <symbol>, affected takes variadic [files...], files takes none.
+// <symbol>, node an optional [name], affected takes variadic [files...],
+// files takes none.
 const CLI_SPEC = {
   init: { value: [], bool: ["-y", "--yes", "--force", "--incremental", "--language", "--exclude", "--no-gitignore"], positional: "path?" },
   uninit: { value: [], bool: ["--yes"], positional: "path?" },
@@ -28,12 +29,15 @@ const CLI_SPEC = {
   callers: { value: ["-p", "--path", "-l", "--limit"], bool: ["-j", "--json"], positional: "symbol!" },
   callees: { value: ["-p", "--path", "-l", "--limit"], bool: ["-j", "--json"], positional: "symbol!" },
   impact: { value: ["-p", "--path", "-d", "--depth"], bool: ["-j", "--json"], positional: "symbol!" },
+  node: { value: ["-p", "--path", "-f", "--file", "--offset", "--limit"], bool: ["--symbols-only"], positional: "name?" },
   affected: { value: ["-p", "--path", "-d", "--depth", "-f", "--filter"], bool: ["--stdin", "-j", "--json", "-q", "--quiet"], positional: "files*" },
   files: { value: ["-p", "--path", "--filter", "--pattern", "--format", "--max-depth"], bool: ["-j", "--json", "--no-metadata"], positional: null },
 };
 
 // handler per subcommand: { json: value } prints JSON, { stdout: text } prints
-// raw text, { exit: n, stderr: text } fails like the real CLI would.
+// raw text, { exit: n, stderr: text } fails like the real CLI would. Any
+// handler may add `argvLog: "<file>"`: the fake then records the exact argv
+// it accepted there, so a test can assert what the adapter passed.
 function makeFakeCodegraph(handlers) {
   const binDir = mkdtempSync(path.join(tmpdir(), "pir-fakebin-"));
   const script = path.join(binDir, "codegraph");
@@ -71,6 +75,7 @@ if (positionals.length > max) {
   process.exit(1);
 }
 if (readStdin) { try { require("node:fs").readFileSync(0, "utf8"); } catch {} }
+if (handler.argvLog) require("node:fs").writeFileSync(handler.argvLog, JSON.stringify({ sub, rest }));
 if (handler.exit !== undefined) {
   if (handler.stderr) process.stderr.write(handler.stderr);
   process.exit(handler.exit);
@@ -298,4 +303,195 @@ test("the fake CLI enforces positional arity like commander (regression guard fo
     code: 1,
     stderr: "error: too many arguments for 'files'. Expected 0 arguments but got 1.",
   });
+});
+
+// ---- file symbol maps (the 1.6.4 surface) ----
+//
+// Text below was recorded from the real 1.6.2 CLI on this repository (the
+// pinned 1.6.4 emits the same grammar) and shortened to the lines each case
+// needs. `node` is the one subcommand that decorates stdout: whenever its cwd
+// is a different git worktree than the indexed root it prefixes a one-line
+// notice, whose closing advice differs between versions.
+const NOTICE_162 = '⚠ CodeGraph results below come from a different git worktree (/repo), not where you\'re working (/wt) — they may reflect another branch, and symbols changed only here are missing. Run "codegraph init -i" here for a worktree-local index.';
+const NOTICE_164 = '⚠ CodeGraph results below come from a different git worktree (/repo), not where you\'re working (/wt) — they may reflect another branch, and symbols changed only here are missing. The user can run "codegraph init" in this worktree for a worktree-local index.';
+const SYMBOLS_FOOTER = "> Drop `symbolsOnly` (or pass `offset`/`limit`) to read the source, like Read.";
+// Recorded output for src/core/change-coverage.ts, shortened to five of its 29 symbol lines (the header count is adjusted to match: the parser checks it).
+const CHANGE_COVERAGE = [
+  "**src/core/change-coverage.ts** — 5 symbols, used by 6 files: src/core/review-state.ts, src/core/supervisor.ts, src/codemap/codegraph-cli.ts, src/changes/git.ts, tests/unit/change-coverage.test.js, tests/integration/supervisor.test.js",
+  "",
+  "**Symbols**",
+  "- `ChangeCoverageCounts` (interface) — :20",
+  "- `hunksTotal` (property) number hunksTotal — :21",
+  "- `MAX_SUMMARY_FILES` (constant) = 200 — :50",
+  "- `recordRead` (method) (path: string, range: { startLine: number; endLine: number | null }): void — :79",
+  "- `unreadHunks` (method) (limit: number): Array<{ path: string; hunkIndex: number }> — :118",
+  "",
+  SYMBOLS_FOOTER,
+];
+// `console.log` adds the trailing newline the real CLI emits.
+const printed = (lines) => `${lines.join("\n")}\n`;
+const argvLogPath = () => path.join(tmpdir(), `pir-fakebin-argv-${process.pid}-${Math.random()}.json`);
+const loggedArgv = (file) => JSON.parse(readFileSync(file, "utf8"));
+
+test("parseFileSymbols reads the node --symbols-only grammar", () => {
+  const map = parseFileSymbols(printed(CHANGE_COVERAGE), "src/core/change-coverage.ts");
+  assert.deepStrictEqual(map, {
+    path: "src/core/change-coverage.ts",
+    indexed: true,
+    symbols: [
+      { name: "ChangeCoverageCounts", kind: "interface", startLine: 20 },
+      { name: "hunksTotal", kind: "property", startLine: 21 },
+      { name: "MAX_SUMMARY_FILES", kind: "constant", startLine: 50 },
+      { name: "recordRead", kind: "method", startLine: 79 },
+      { name: "unreadHunks", kind: "method", startLine: 118 },
+    ],
+    usedBy: ["src/core/review-state.ts", "src/core/supervisor.ts", "src/codemap/codegraph-cli.ts", "src/changes/git.ts", "tests/unit/change-coverage.test.js", "tests/integration/supervisor.test.js"],
+  });
+  // codegraph resolves a short request against its index: the map describes the file it resolved, under the index's own spelling.
+  assert.equal(parseFileSymbols(printed(CHANGE_COVERAGE), "change-coverage.ts").path, "src/core/change-coverage.ts");
+
+  for (const notice of [NOTICE_162, NOTICE_164]) {
+    const noticed = parseFileSymbols(printed([notice, "", ...CHANGE_COVERAGE]), "src/core/change-coverage.ts");
+    assert.equal(noticed.path, "src/core/change-coverage.ts", "the notice is not part of the header path");
+    assert.equal(noticed.symbols.length, 5);
+  }
+
+  // 1.6.4 labels test files in the header; the label is not part of the path.
+  const testFile = parseFileSymbols(printed([
+    "**tests/unit/codemap.test.js** · test file — 2 symbols, used by 1 file: src/a.ts", "", "**Symbols**",
+    "- `fake` (function) (spec: string): string — :10", "- `CLI_SPEC` (constant) — :22", "", SYMBOLS_FOOTER,
+  ]), "tests/unit/codemap.test.js");
+  assert.deepStrictEqual(testFile, {
+    path: "tests/unit/codemap.test.js", indexed: true,
+    symbols: [{ name: "fake", kind: "function", startLine: 10 }, { name: "CLI_SPEC", kind: "constant", startLine: 22 }],
+    usedBy: ["src/a.ts"],
+  });
+
+  // More than 200 nodes (recorded: a 300-symbol file): the listing stops and the rest are only counted.
+  const capped = parseFileSymbols(printed([
+    "**src/many.ts** — 300 symbols, no other indexed file depends on it", "", "**Symbols**",
+    "- `fn1` (function) (a: number, b: string): number — :1", "- `fn2` (function) (a: number, b: string): number — :2", "- … +298 more", "", SYMBOLS_FOOTER,
+  ]), "src/many.ts");
+  assert.deepStrictEqual(capped, {
+    path: "src/many.ts", indexed: true,
+    symbols: [{ name: "fn1", kind: "function", startLine: 1 }, { name: "fn2", kind: "function", startLine: 2 }],
+    usedBy: [],
+  });
+
+  // No symbols at all is an indexed file with an empty map, not a missing one.
+  const empty = parseFileSymbols(printed(["**src/empty.ts** — 0 symbols, used by 1 file: src/b.ts", "", "_No indexed symbols in this file._", "", SYMBOLS_FOOTER]), "src/empty.ts");
+  assert.deepStrictEqual(empty, { path: "src/empty.ts", indexed: true, symbols: [], usedBy: ["src/b.ts"] });
+
+  // Only the first 8 dependents are listed; the `+K more` tail is a count, not a path.
+  const usedBy = parseFileSymbols(printed([
+    "**src/core/mod.ts** — 1 symbol, used by 9 files: a.ts, b.ts, c.ts, d.ts, e.ts, f.ts, g.ts, h.ts, +1 more", "", "**Symbols**", "- `mod` (function) — :1", "", SYMBOLS_FOOTER,
+  ]), "src/core/mod.ts");
+  assert.deepStrictEqual(usedBy.usedBy, ["a.ts", "b.ts", "c.ts", "d.ts", "e.ts", "f.ts", "g.ts", "h.ts"]);
+
+  // Unknown file: a valid answer, reported as not indexed under the requested path.
+  assert.deepStrictEqual(
+    parseFileSymbols('No indexed file matches "docs/README.md". Codegraph indexes source files; configs/docs it doesn\'t parse won\'t appear — Read those directly.\n', "docs/README.md"),
+    { path: "docs/README.md", indexed: false, symbols: [], usedBy: [] },
+  );
+
+  // Names and signatures are arbitrary text: parse from the right, and take the kind from the first `(<word>)` after the name.
+  const tricky = parseFileSymbols(printed([
+    "**src/kinds.ts** — 4 symbols, no other indexed file depends on it", "", "**Symbols**",
+    "- `Id` (type_alias) string | number — :3",
+    "- `Green` (enum_member) — :7",
+    "- `weird` (function) { a: `t` (u) — :12 } — :30",
+    "- `spaced` (function)  — :31",
+    "", SYMBOLS_FOOTER,
+  ]), "src/kinds.ts");
+  assert.deepStrictEqual(tricky.symbols, [
+    { name: "Id", kind: "type_alias", startLine: 3 },
+    { name: "Green", kind: "enum_member", startLine: 7 },
+    { name: "weird", kind: "function", startLine: 30 },
+    { name: "spaced", kind: "function", startLine: 31 },
+  ]);
+});
+
+test("parseFileSymbols rejects output that leaves the grammar with bad_output", () => {
+  const badOutput = (text, path = "src/a.ts") =>
+    assert.throws(() => parseFileSymbols(text, path), (err) => err instanceof CodeMapError && err.kind === "bad_output", text.slice(0, 60));
+
+  // An ambiguous short path names its candidates so the caller can pass a longer one.
+  assert.throws(
+    () => parseFileSymbols('"same.ts" matches 2 indexed files — pass a longer path:\n\n- pkg/deep/same.ts\n- pkg/same.ts\n', "same.ts"),
+    (err) => err instanceof CodeMapError && err.kind === "bad_output" && /pass a longer path/.test(err.message) && /pkg\/deep\/same\.ts/.test(err.message) && /pkg\/same\.ts/.test(err.message),
+  );
+  // codegraph caps a result at 15,000 characters: a file with long signatures is cut mid-listing and the marker replaces the footer.
+  assert.throws(
+    () => parseFileSymbols(printed(["**src/big.ts** — 120 symbols, no other indexed file depends on it", "", "**Symbols**", "- `big1` (function) (arg: string): void — :1", "", "... (output truncated)"]), "src/big.ts"),
+    (err) => err instanceof CodeMapError && err.kind === "bad_output" && /truncated/.test(err.message),
+  );
+  // An initialized index with nothing in it.
+  badOutput("No files indexed. Run `codegraph index` first.\n");
+
+  for (const text of [
+    "hello\n", "", "\n", "\n\n",
+    // No header.
+    printed(["**Symbols**", "- `a` (function) — :1", "", SYMBOLS_FOOTER]),
+    printed(["", ...CHANGE_COVERAGE]),
+    // No blank line after the header.
+    printed([CHANGE_COVERAGE[0], "**Symbols**", ...CHANGE_COVERAGE.slice(2)]),
+    // The header's dependency summary has an unknown shape.
+    printed(["**src/a.ts** — 1 symbol, used by nobody", "", "**Symbols**", "- `a` (function) — :1", "", SYMBOLS_FOOTER]),
+    // No Symbols block under a non-zero header.
+    printed(["**src/a.ts** — 1 symbol, no other indexed file depends on it", "", "- `a` (function) — :1", "", SYMBOLS_FOOTER]),
+    printed(["**src/a.ts** — 3 symbols, no other indexed file depends on it", "", "_No indexed symbols in this file._", "", SYMBOLS_FOOTER]),
+    // The header count does not match what was listed.
+    printed(["**src/a.ts** — 2 symbols, no other indexed file depends on it", "", "**Symbols**", "- `a` (function) — :1", "", SYMBOLS_FOOTER]),
+    printed(["**src/a.ts** — 1 symbol, no other indexed file depends on it", "", "**Symbols**", "- `a` (function) — :1", "- `b` (function) — :2", "", SYMBOLS_FOOTER]),
+    // A line that is not a symbol where a symbol is expected.
+    printed(["**src/a.ts** — 1 symbol, no other indexed file depends on it", "", "**Symbols**", "- not a symbol", "", SYMBOLS_FOOTER]),
+    printed(["**src/a.ts** — 1 symbol, no other indexed file depends on it", "", "**Symbols**", "- `a` (function) — :1", "call site line 3", "", SYMBOLS_FOOTER]),
+    printed(["**src/a.ts** — 1 symbol, no other indexed file depends on it", "", "**Symbols**", "- `a` (function)", "", SYMBOLS_FOOTER]),
+    // The `+K more` tail closes the listing.
+    printed(["**src/a.ts** — 300 symbols, no other indexed file depends on it", "", "**Symbols**", "- … +299 more", "- `b` (function) — :2", "", SYMBOLS_FOOTER]),
+    // No footer, or content after it.
+    printed(["**src/a.ts** — 1 symbol, no other indexed file depends on it", "", "**Symbols**", "- `a` (function) — :1", ""]),
+    printed(["**src/a.ts** — 1 symbol, no other indexed file depends on it", "", "**Symbols**", "- `a` (function) — :1", "", SYMBOLS_FOOTER, "", "(Note: 2 file(s) elsewhere in this project are pending index sync but were not referenced above:)"]),
+    // A line ahead of the payload that is not the recorded cross-worktree notice.
+    printed([NOTICE_162.replace("come from a different git worktree", "were served from a stale index"), "", ...CHANGE_COVERAGE]),
+  ]) badOutput(text);
+});
+
+test("fileSymbols passes exactly the flags codegraph 1.6.4 accepts for node", async () => {
+  const argvLog = argvLogPath();
+  const { binDir } = makeFakeCodegraph({ node: { stdout: printed(CHANGE_COVERAGE), argvLog } });
+  await withPath(binDir, async () => {
+    const map = await new CodeGraphCliAdapter("/tmp/repo").fileSymbols("src/core/change-coverage.ts");
+    assert.equal(map.symbols.length, 5);
+    // `node` has no JSON mode: -p/-f/--symbols-only with no positional name is the whole surface this call needs.
+    assert.deepStrictEqual(loggedArgv(argvLog), { sub: "node", rest: ["-p", "/tmp/repo", "-f", "src/core/change-coverage.ts", "--symbols-only"] });
+  });
+});
+
+test("fileSymbols classifies node's not-initialized and failure exits like the JSON commands", async () => {
+  const missing = makeFakeCodegraph({
+    node: { exit: 1, stderr: "CodeGraph isn't available here — no .codegraph/ index exists in /tmp/repo. (The project owner can enable CodeGraph with 'codegraph init'.)\n" },
+  });
+  await withPath(missing.binDir, async () => {
+    await assert.rejects(
+      () => new CodeGraphCliAdapter("/tmp/repo").fileSymbols("src/a.ts"),
+      (err) => err instanceof CodeMapError && err.kind === "not_initialized",
+    );
+  });
+  const crashed = makeFakeCodegraph({ node: { exit: 1, stderr: "error: unknown option '--symbols-only'\n" } });
+  await withPath(crashed.binDir, async () => {
+    // An older CLI without --symbols-only fails loudly as `failed`, not as a usable empty map.
+    await assert.rejects(
+      () => new CodeGraphCliAdapter("/tmp/repo").fileSymbols("src/a.ts"),
+      (err) => err instanceof CodeMapError && err.kind === "failed" && /unknown option '--symbols-only'/.test(err.message),
+    );
+  });
+});
+
+test("DegradedCodeMap.fileSymbols reports structural queries unavailable like its siblings", async () => {
+  const { DegradedCodeMap } = await import("../../dist/codemap/provider.js");
+  await assert.rejects(
+    () => new DegradedCodeMap("/tmp/repo", "codegraph CLI not available").fileSymbols("src/a.ts"),
+    (err) => err instanceof CodeMapError && err.kind === "not_initialized" && err.message === "structural queries unavailable (codegraph CLI not available)",
+  );
 });

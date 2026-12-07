@@ -11,6 +11,29 @@ export interface CodeSymbol {
   score?: number;
 }
 
+/** One definition listed by a file's symbol map. */
+export interface FileSymbol {
+  name: string;
+  kind: string;
+  startLine: number;
+}
+
+/**
+ * The symbols one file defines and the indexed files that use it — the
+ * per-file view a change's structural map is built from. `path` is the path
+ * the map describes: the index's own spelling when `indexed`, the requested
+ * path otherwise.
+ */
+export interface FileSymbolMap {
+  path: string;
+  /** False when no indexed file matches the requested path (unknown, or a file codegraph does not parse). */
+  indexed: boolean;
+  /** Definitions in source order; no nesting information. A file with more than 200 nodes lists the first 200 only. */
+  symbols: FileSymbol[];
+  /** Indexed files that depend on this one (codegraph lists the first 8). */
+  usedBy: string[];
+}
+
 export interface FileSummary {
   path: string;
   language: string;
@@ -53,6 +76,14 @@ export interface CodeMapProvider {
   dependents(symbol: string, opts?: { depth?: number }): Promise<CodeSymbol[]>;
   affectedTests(files: string[]): Promise<AffectedTests>;
   fileOverview(): Promise<FileSummary[]>;
+  /**
+   * Symbols defined in one file and the indexed files using it; `indexed` is
+   * false when the path is not an indexed file. Optional only because
+   * bootstrap's inline no-structure context (memory/bootstrap.ts) predates it
+   * — both real providers implement it, and callers fall back to "not
+   * indexed" when a provider does not.
+   */
+  fileSymbols?(path: string): Promise<FileSymbolMap>;
 }
 
 export function symbolKeyOf(symbol: CodeSymbol): string {
