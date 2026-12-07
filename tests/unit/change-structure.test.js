@@ -337,6 +337,37 @@ test("a throwing callers for one symbol skips that symbol; the others keep their
   assert.equal(structure.truncated, false, "a provider failure is not a cut");
 });
 
+test("malformed provider answers degrade like failed ones: a non-list, a null row or an unreadable row skips its symbol or file", async () => {
+  const set = changeSet(file("src/a.ts", hunk(1, 6)));
+  // A non-list answer, a null row and a row with no call line: no site from the first two, a start-line site from the third.
+  const odd = fakeCodeMap({
+    maps: { "src/a.ts": [sym("a1", "function", 1), sym("a2", "function", 3), sym("a3", "function", 5)] },
+    callers: (symbol) => {
+      if (symbol === "a1") return Promise.resolve({ not: "a list" });
+      if (symbol === "a2") return Promise.resolve([null, row("late", "src/old.ts", 44)]);
+      return Promise.resolve([undefined]);
+    },
+  });
+  const structure = await buildChangeStructure(set, odd);
+  assert.deepEqual(structure.context.files[0].sites, [{ symbol: "a2", name: "late", path: "src/old.ts", line: 44, changed: false }]);
+  assert.equal(structure.truncated, false);
+
+  // A symbol row that cannot be read skips its file — not the build.
+  const unreadable = fakeCodeMap({ maps: {} });
+  unreadable.fileSymbols = async (path) => ({
+    path, indexed: true, usedBy: [],
+    symbols: [{ get startLine() { throw new Error("malformed index row"); }, name: "a", kind: "function" }],
+  });
+  assert.equal(await buildChangeStructure(set, unreadable), null, "the only changed file is left out, so there is no map");
+  const partial = await buildChangeStructure(
+    changeSet(file("src/a.ts", hunk(1, 6)), file("src/b.ts", hunk(1, 6))),
+    { ...fakeCodeMap({ maps: { "src/b.ts": [sym("b", "function", 1)] } }), fileSymbols: async (path) => (path === "src/a.ts"
+      ? { path, indexed: true, symbols: [{ get startLine() { throw new Error("malformed index row"); } }], usedBy: [] }
+      : { path, indexed: true, symbols: [sym("b", "function", 1)], usedBy: [] }) },
+  );
+  assert.deepEqual(names(partial), [["src/b.ts", ["b"]]]);
+});
+
 test("fileSymbols: a throwing lookup skips that file; a provider without the method treats every file as not indexed", async () => {
   const maps = { "src/a.ts": [sym("a", "function", 1)], "src/b.ts": [sym("b", "function", 1)] };
   const set = changeSet(file("src/a.ts", hunk(1, 3)), file("src/b.ts", hunk(1, 3)));

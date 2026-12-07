@@ -115,7 +115,8 @@ export function changedSymbolExtents(
   // against a symbol that precedes it.
   const ordered = symbols
     .map((symbol, index) => ({ symbol, index }))
-    .filter(({ symbol }) => symbol.startLine >= 1)
+    // `>= 1` also drops a malformed entry (null, NaN): none of those has a line.
+    .filter(({ symbol }) => symbol?.startLine >= 1)
     .sort((a, b) => a.symbol.startLine - b.symbol.startLine || a.index - b.index)
     .map(({ symbol }) => symbol);
   return ordered.map((symbol, index) => {
@@ -215,56 +216,56 @@ export async function buildChangeStructure(
   const candidates = eligible.slice(0, limits.maxFiles);
   if (candidates.length < eligible.length) truncated = true;
 
-  // Pass 1 — each file's symbol map. `fileSymbols` is optional only because one inline bootstrap context lacks it; absent, throwing, unsolved or past the deadline all leave the file out of the map.
-  const maps = await pooled(candidates, limits.concurrency, () => true, deadline, async (file): Promise<FileSymbolMap | null> => {
+  // Pass 1 — each file's symbol map, reduced to its ranked changed symbols here, where a malformed row skips its file like a failed lookup does. `fileSymbols` is optional only because one inline bootstrap context lacks it; absent, throwing, unsolved or past the deadline all leave the file out of the map.
+  const listed = await pooled(candidates, limits.concurrency, () => true, deadline, async (file): Promise<StructureFile | null> => {
     const read = codeMap.fileSymbols;
     const map = read ? await read.call(codeMap, file.path) : null;
-    return map && map.indexed && Array.isArray(map.symbols) ? map : null;
+    if (!map || !map.indexed || !Array.isArray(map.symbols)) return null;
+    return { path: file.path, symbols: changedSymbols(file, map.symbols), sites: [] };
   });
-  if (maps.dispatched < candidates.length) truncated = true;
+  if (listed.dispatched < candidates.length) truncated = true;
 
-  // `context.files` holds every indexed file, symbols or not: the map is as
-  // complete as its bounds made it, and the progress line reports the ratio.
-  // The overall symbol budget is spent in file order, so it is deterministic.
+  // `context.files` holds every indexed file, symbols or not: the map is as complete as its bounds made it, and the progress line reports the ratio. The caps are applied in file order, so the overall symbol budget is spent deterministically.
   let symbolsLeft = limits.maxSymbols;
   const files: StructureFile[] = [];
-  maps.results.forEach((map, index) => {
-    if (!map) return;
-    const path = candidates[index]!.path;
-    const ranked = changedSymbols(candidates[index]!, map.symbols);
-    const symbols = ranked.slice(0, Math.min(limits.maxSymbolsPerFile, symbolsLeft));
-    if (symbols.length < ranked.length) truncated = true;
-    symbolsLeft -= symbols.length;
-    files.push({ path, symbols, sites: [] });
-  });
+  for (const entry of listed.results) {
+    if (!entry) continue;
+    const kept = Math.min(limits.maxSymbolsPerFile, symbolsLeft);
+    if (entry.symbols.length > kept) truncated = true;
+    entry.symbols = entry.symbols.slice(0, kept);
+    symbolsLeft -= entry.symbols.length;
+    files.push(entry);
+  }
   if (files.length === 0) return null;
 
-  // Pass 2 — callers of every changed symbol, `file` pinning a common name to its definition in this file. One claim is one call, so `maxRelationCalls` is never overshot under concurrency.
+  // Pass 2 — callers of every changed symbol, `file` pinning a common name to its definition in this file. One claim is one call, so `maxRelationCalls` is never overshot under concurrency. Rows are reduced to sites here, where a malformed one skips its symbol like a failed call does.
+  const changedPaths = new Set(changeSet.files.map((file) => file.path));
   const targets = files.flatMap((file) => file.symbols.map((symbol) => ({ file, symbol })));
   let relationCalls = 0;
-  const callers = await pooled(targets, limits.concurrency, () => {
+  const sites = await pooled(targets, limits.concurrency, () => {
     if (relationCalls >= limits.maxRelationCalls) return false;
     relationCalls += 1;
     return true;
-  }, deadline, ({ file, symbol }) => codeMap.callers(symbol.name, { file: file.path, limit: limits.maxCallersPerSymbol }));
-  if (callers.dispatched < targets.length) truncated = true;
-
-  const changedPaths = new Set(changeSet.files.map((file) => file.path));
-  const seen = new Map(files.map((file) => [file, new Set<string>()]));
-  callers.results.forEach((rows, index) => {
-    // A failed or timed-out call is undefined; a provider answering with anything but a list is treated the same way — it contributes no site, and never throws here, outside the pool's guard.
-    if (!Array.isArray(rows)) return;
-    const { file, symbol } = targets[index]!;
-    for (const caller of rows) {
+  }, deadline, async ({ file, symbol }): Promise<StructureSite[]> => {
+    const rows = await codeMap.callers(symbol.name, { file: file.path, limit: limits.maxCallersPerSymbol });
+    if (!Array.isArray(rows)) return [];
+    return rows.flatMap((caller) => {
       // A row without a file names no site a reviewer could open.
-      if (!caller.filePath) continue;
-      const line = caller.callLine ?? caller.startLine;
-      // One site per (symbol, caller file, line), whatever order the rows arrived in.
-      const key = `${symbol.name}|${caller.filePath}|${line}`;
-      const sitesSeen = seen.get(file)!;
-      if (sitesSeen.has(key)) continue;
-      sitesSeen.add(key);
-      file.sites.push({ symbol: symbol.name, name: caller.name, path: caller.filePath, line, changed: changedPaths.has(caller.filePath) });
+      if (!caller?.filePath) return [];
+      return [{ symbol: symbol.name, name: caller.name, path: caller.filePath, line: caller.callLine ?? caller.startLine, changed: changedPaths.has(caller.filePath) }];
+    });
+  });
+  if (sites.dispatched < targets.length) truncated = true;
+
+  sites.results.forEach((rows, index) => {
+    const file = targets[index]!.file;
+    // One site per (symbol, caller file, line), whatever order the rows arrived in.
+    const seen = new Set(file.sites.map((site) => `${site.symbol}|${site.path}|${site.line}`));
+    for (const site of rows ?? []) {
+      const key = `${site.symbol}|${site.path}|${site.line}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      file.sites.push(site);
     }
   });
   for (const file of files) {

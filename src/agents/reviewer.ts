@@ -1,6 +1,7 @@
 import type { AgentSessionFactory, SessionUsage } from "./types.js";
 import { READONLY_BUILTIN_TOOLS } from "./types.js";
 import { auditReviewerPrompt, reviewerPrompt, type AngleDef, type CoveragePassContext, type UserBackgroundContext } from "./prompts.js";
+import type { StructureContext } from "../core/change-structure.js";
 import type { CandidateFinding } from "../findings/types.js";
 import type { RepoSnapshot } from "../changes/snapshot.js";
 import { changedFileSummary } from "../changes/change-set.js";
@@ -127,6 +128,13 @@ export interface ReviewerDeps {
   known?: readonly CandidateFinding[];
   /** Audit mode: current-state review of one work unit (no diff attribution). */
   audit?: ReviewerAuditScope;
+  /**
+   * ADR 0026: the structural map of the change, computed once by the
+   * supervisor. Change-mode reviewer sessions only — the audit prompt has no
+   * change to map; absent (degraded index, nothing indexed) leaves the
+   * prompt byte-identical.
+   */
+  structure?: StructureContext;
   /**
    * ADR 0025: this session is a coverage pass and receives these unread
    * hunks inline. Change mode only; never combined with `audit` or `angle`.
@@ -261,6 +269,8 @@ export async function runReviewerRound(deps: ReviewerDeps): Promise<ReviewerRoun
           // ADR 0004 Part IV: the same change-set projection the envelope and the
           // manifest carry — the reviewer gets the map, not just the diff.
           ...(sessionCtx.changeSet ? { changedFiles: sessionCtx.changeSet.files.map(changedFileSummary) } : {}),
+          // ADR 0026: the same map for every change-mode session of the run; the key is absent, not undefined-valued, so the prompt stays byte-identical without one.
+          ...(deps.structure ? { structure: deps.structure } : {}),
           // ADR 0025: a pass carries its delivered hunks in the prompt itself.
           ...(deps.coveragePass ? { coveragePass: deps.coveragePass } : {}),
         });
