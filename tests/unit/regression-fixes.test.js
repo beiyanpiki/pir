@@ -95,23 +95,34 @@ test("F-14: applyFeedback validates decision before writing anything", async () 
   }
 });
 
-test("Default budget: find applies the documented default token ceilings; audit keeps the unlimited default", async () => {
-  // Default budget (ADR 0006) deliberately supersedes 82505f9's "no default token budget"
-  // policy for find: unbounded runaway cost on large change sets outweighed
-  // "different problems need different amounts", and `--max-tokens unlimited`
-  // restores that policy explicitly (risk R8's escape hatch). Audit keeps the
-  // pre-budget semantics by construction — its Budget is built without role
-  // ceilings — so a future refactor cannot silently cap a multi-day sweep.
-  // The behavioral halves of this pin live in tests/unit/budget.test.js and
-  // tests/integration/token-budget.test.js.
+test("Default budget: find has no default token ceilings; no code path sets role ceilings", async () => {
+  // Default budget (ADR 0006) had superseded 82505f9's "no default token
+  // budget" policy for find with 1.2M reviewer + 0.8M verifier prompt-side
+  // ceilings. The 2026-12-07 amendment removes them again — in production a
+  // large reviewer session's prompt tokens are ~94% re-reads of its own
+  // context, so a thorough review of a medium or large change crossed the
+  // ceilings before the diff had been read — restoring that policy by
+  // default: an absent `--max-tokens` and `--max-tokens unlimited` both mean
+  // no ceiling, and only an explicit `--max-tokens N` bounds a run, with its
+  // hard, whole-run semantics unchanged. Audit never had a default; find now
+  // builds the same budget shape, so this pins that no code path can set a
+  // role ceiling. The behavioral halves of this pin live in
+  // tests/unit/budget.test.js and tests/integration/token-budget.test.js.
   const { readFileSync } = await import("node:fs");
   const source = readFileSync(new URL("../../src/core/supervisor.ts", import.meta.url), "utf8");
-  assert.match(source, /DEFAULT_FIND_REVIEWER_INPUT_TOKENS/);
-  assert.match(source, /DEFAULT_FIND_VERIFIER_INPUT_TOKENS/);
+  assert.doesNotMatch(source, /DEFAULT_FIND_REVIEWER_INPUT_TOKENS|DEFAULT_FIND_VERIFIER_INPUT_TOKENS/);
+  assert.doesNotMatch(source, /reviewerTokens|verifierTokens/, "no code path sets role ceilings");
+  assert.doesNotMatch(source, /gracefulExhausted/, "no stop defers for a graceful ceiling: a stop is a stop");
   assert.doesNotMatch(source, /DEFAULT_MAX_TOKENS/);
+  // find and audit build the Budget the same way: only an explicit number sets a token ceiling.
+  const find = source.slice(source.indexOf("export async function findIssues"), source.indexOf("export async function auditIssues"));
   const audit = source.slice(source.indexOf("export async function auditIssues"));
-  assert.ok(audit.length > 0, "the audit section is present");
-  assert.doesNotMatch(audit, /reviewerTokens|verifierTokens/, "audit must not gain the default ceilings");
+  assert.ok(find.length > 0 && audit.length > 0, "both review modes are present");
+  for (const [label, section] of [["find", find], ["audit", audit]]) {
+    assert.match(section, /maxTokens: options\.maxTokens == null \? undefined : positiveInteger\(options\.maxTokens, "maxTokens"\)/, `${label} sets a token ceiling only from an explicit --max-tokens N`);
+  }
+  const budget = readFileSync(new URL("../../src/core/budget.ts", import.meta.url), "utf8");
+  assert.doesNotMatch(budget, /DEFAULT_FIND_|reviewerTokens|verifierTokens|reviewer-tokens|verifier-tokens/, "the role ceilings are gone from the Budget");
 });
 
 // --- batch-1 dogfood (issue #42): F-38 retry pacing, F-39 page consistency ---

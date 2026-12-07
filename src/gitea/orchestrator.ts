@@ -174,6 +174,26 @@ function commitStatusInput(
 }
 
 /**
+ * The `find` argv for one PR review. `maxTokens` is the lane's opt-in token
+ * bound (dogfood F-230): `find` has no default token ceiling (ADR 0006,
+ * amended 2026-12-07) and a webhook review has no command line an operator
+ * could add the flag to, so without a policy value the review runs with no
+ * token ceiling — rounds and maxFindings still cap it. A policy value is
+ * passed through unchanged and keeps the flag's hard semantics.
+ */
+export function giteaFindArgv(
+  worktree: string,
+  args: { base: string; head: string; policy: GiteaTriggerPolicy },
+): string[] {
+  const modelArgs = args.policy.model ? ["--model", args.policy.model] : [];
+  const tokenArgs = args.policy.maxTokens == null ? [] : ["--max-tokens", String(args.policy.maxTokens)];
+  return [
+    "--cwd", worktree, "find", "--base", args.base, "--head", args.head, "--json",
+    "--max-findings", String(args.policy.maxFindings), ...tokenArgs, ...modelArgs,
+  ];
+}
+
+/**
  * Default runner: two in-process executor calls against the materialized
  * worktree, with the project's central db. `find` must succeed (exit 0;
  * `--fail-on` defaults to none, so findings never raise the code — exit 3
@@ -185,10 +205,7 @@ export const defaultGiteaReviewRunner: GiteaReviewRunner = async (worktree, args
   const modelArgs = args.policy.model ? ["--model", args.policy.model] : [];
   const execOptions = { cwdGuard: worktree, dbPath: args.dbPath, onLog: args.onLog };
 
-  const find = await executePirCommand(
-    ["--cwd", worktree, "find", "--base", args.base, "--head", args.head, "--json", "--max-findings", String(args.policy.maxFindings), ...modelArgs],
-    execOptions,
-  );
+  const find = await executePirCommand(giteaFindArgv(worktree, args), execOptions);
   if (find.code !== 0) {
     let detail = "";
     try {

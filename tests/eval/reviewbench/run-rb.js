@@ -309,9 +309,9 @@ async function mirrorRunToState(runDir, runId, env) {
 function runPir(cli, checkout, entry, options, runDir, env) {
   const args = ["find", "--base", entry.base, "--head", entry.head, "--model", options.model,
     "--max-rounds", String(options.maxRounds),
-    // "unlimited" must be passed explicitly: with the default budget (ADR 0006), find applies
-    // default token ceilings when the flag is absent, so omitting it would
-    // silently cap a benchmark run.
+    // "unlimited" is passed explicitly so a run's limits are on its command line: find has
+    // had no default token ceiling since the 2026-12-07 ADR 0006 amendment, but a
+    // baseline CLI built before it would silently cap a run when the flag is absent.
     ...(options.maxTokens === "unlimited" ? ["--max-tokens", "unlimited"] : ["--max-tokens", String(options.maxTokens)]),
     "--max-findings", String(options.maxFindings), "--json", "--quiet", "--local", "--cwd", checkout];
   mkdirSync(path.join(runDir, "home"), { recursive: true });

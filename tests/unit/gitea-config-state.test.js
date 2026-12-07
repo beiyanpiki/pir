@@ -42,6 +42,7 @@ test("gitea config: minimal file gets every default", (t) => {
   writeGiteaJson(dir, MINIMAL);
   const config = loadGiteaConfig(dir);
   assert.deepEqual(config.defaults, DEFAULT_GITEA_TRIGGER_POLICY);
+  assert.equal(config.defaults.maxTokens, null, "webhook reviews have no token ceiling unless the policy sets one");
   assert.equal(config.commentLanguage, "en");
   assert.equal(config.statusOnFindings, "success");
   assert.deepEqual(config.repos, {});
@@ -54,7 +55,7 @@ test("gitea config: defaults merge over the built-in ones", (t) => {
     ...MINIMAL,
     commentLanguage: "zh-CN",
     statusOnFindings: "failure",
-    defaults: { baseBranches: ["main", "release/2.0"], maxFindings: 3, model: "zai-coding-cn/glm-5.3:max" },
+    defaults: { baseBranches: ["main", "release/2.0"], maxFindings: 3, maxTokens: 2_000_000, model: "zai-coding-cn/glm-5.3:max" },
   });
   const config = loadGiteaConfig(dir);
   assert.equal(config.commentLanguage, "zh-CN");
@@ -63,6 +64,7 @@ test("gitea config: defaults merge over the built-in ones", (t) => {
     ...DEFAULT_GITEA_TRIGGER_POLICY,
     baseBranches: ["main", "release/2.0"],
     maxFindings: 3,
+    maxTokens: 2_000_000,
     model: "zai-coding-cn/glm-5.3:max",
   });
 });
@@ -105,6 +107,8 @@ test("gitea config: unknown keys, bad shapes and bad values are loud", (t) => {
   bad({ ...MINIMAL, defaults: { skipLabel: ["x"] } }, /unknown key "skipLabel"/);
   bad({ ...MINIMAL, defaults: { maxFindings: 0 } }, /maxFindings/);
   bad({ ...MINIMAL, defaults: { maxFindings: "10" } }, /maxFindings/);
+  bad({ ...MINIMAL, defaults: { maxTokens: 0 } }, /defaults\.maxTokens: expected a positive integer/);
+  bad({ ...MINIMAL, defaults: { maxTokens: "1000000" } }, /defaults\.maxTokens: expected a positive integer/);
   bad({ ...MINIMAL, defaults: { model: 5 } }, /model/);
   bad({ ...MINIMAL, defaults: { baseBranches: "main" } }, /baseBranches/);
   bad({ ...MINIMAL, repos: ["owner/repo"] }, /repos/);
@@ -113,6 +117,39 @@ test("gitea config: unknown keys, bad shapes and bad values are loud", (t) => {
   assert.throws(() => loadGiteaConfig(dir), /not valid JSON/);
   writeGiteaJson(dir, [1, 2]);
   assert.throws(() => loadGiteaConfig(dir), /expected a JSON object/); // valid JSON, wrong shape
+});
+
+test("gitea config: maxTokens is the webhook lane's opt-in token bound — absent means no ceiling, a positive integer is accepted, anything else refuses startup", (t) => {
+  const dir = withTempDir(t);
+  // Absent: `find` has no default token ceiling (ADR 0006, as amended), so a
+  // webhook review runs without one (dogfood F-230).
+  writeGiteaJson(dir, MINIMAL);
+  assert.equal(resolveTriggerPolicy(loadGiteaConfig(dir), "owner/repo").maxTokens, null);
+
+  // A positive integer is accepted at both policy levels and inherits like maxFindings.
+  writeGiteaJson(dir, {
+    ...MINIMAL,
+    defaults: { maxTokens: 2_000_000 },
+    repos: { "owner/bounded": { maxTokens: 750_000 }, "owner/inherits": { skipLabels: [] } },
+  });
+  const config = loadGiteaConfig(dir);
+  assert.equal(resolveTriggerPolicy(config, "owner/other").maxTokens, 2_000_000);
+  assert.equal(resolveTriggerPolicy(config, "owner/inherits").maxTokens, 2_000_000);
+  assert.equal(resolveTriggerPolicy(config, "owner/bounded").maxTokens, 750_000);
+
+  // Anything else is a startup failure naming the key — the maxFindings rule
+  // and wording: no "unlimited", no null (absent already means no ceiling).
+  const rejected = (error) => error instanceof GiteaConfigError && /maxTokens: expected a positive integer/.test(error.message);
+  for (const value of [0, -1, 1.5, "1000000", "unlimited", null, true, Number.MAX_SAFE_INTEGER + 1]) {
+    writeGiteaJson(dir, { ...MINIMAL, defaults: { maxTokens: value } });
+    assert.throws(() => loadGiteaConfig(dir), rejected, `defaults.maxTokens: ${JSON.stringify(value)}`);
+    writeGiteaJson(dir, { ...MINIMAL, repos: { "owner/repo": { maxTokens: value } } });
+    assert.throws(() => loadGiteaConfig(dir), rejected, `repos["owner/repo"].maxTokens: ${JSON.stringify(value)}`);
+  }
+
+  // The docker path goes through the same validation, naming the env source.
+  setGiteaJsonEnv(t, JSON.stringify({ ...MINIMAL, defaults: { maxTokens: "1000000" } }));
+  assert.throws(() => loadGiteaConfig(dir), /\$PIR_GITEA_JSON: defaults\.maxTokens: expected a positive integer/);
 });
 
 // ---------------------------------------------------------------------------
@@ -171,7 +208,7 @@ test("gitea config: unset, empty, or whitespace-only PIR_GITEA_JSON falls back t
 
 const POLICY_CONFIG = {
   ...MINIMAL,
-  defaults: { baseBranches: ["main", "dev"], maxFindings: 5, model: "provider/default-model" },
+  defaults: { baseBranches: ["main", "dev"], maxFindings: 5, maxTokens: 2_000_000, model: "provider/default-model" },
   repos: {
     "owner/watched": { wipPrefixes: ["[NO-MERGE]"], skipLabels: [] },
     "owner/pinned-model": { model: null },
@@ -180,6 +217,7 @@ const POLICY_CONFIG = {
       wipPrefixes: [],
       skipLabels: ["no-review"],
       maxFindings: 1,
+      maxTokens: 3_000_000,
       model: "provider/other-model",
     },
   },
@@ -192,6 +230,7 @@ test("gitea config: resolveTriggerPolicy — no repo entry keeps defaults verbat
     wipPrefixes: DEFAULT_GITEA_TRIGGER_POLICY.wipPrefixes,
     skipLabels: DEFAULT_GITEA_TRIGGER_POLICY.skipLabels,
     maxFindings: 5,
+    maxTokens: 2_000_000,
     model: "provider/default-model",
   });
 });
@@ -203,6 +242,7 @@ test("gitea config: repo override replaces only the keys it sets; arrays replace
   assert.deepEqual(watched.skipLabels, []); // replaced with empty, not merged
   assert.deepEqual(watched.baseBranches, ["main", "dev"]); // untouched key inherits
   assert.equal(watched.maxFindings, 5);
+  assert.equal(watched.maxTokens, 2_000_000);
   assert.equal(watched.model, "provider/default-model");
 });
 
@@ -219,6 +259,7 @@ test("gitea config: full override entry replaces every field", () => {
     wipPrefixes: [],
     skipLabels: ["no-review"],
     maxFindings: 1,
+    maxTokens: 3_000_000,
     model: "provider/other-model",
   });
 });

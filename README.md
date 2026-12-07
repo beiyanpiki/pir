@@ -210,13 +210,7 @@ removes the cap entirely (#57, needs a same-version server remotely). JSON
 results carry `run.maxFindings` (`null` when unlimited) plus an explicit
 `run.maxFindingsMode` of `capped` or `unlimited`. `--max-rounds` applies to
 change reviews; audits are bounded by work units and the optional
-`--max-tokens` budget, with no default token ceiling. `find` defaults to
-1.2M reviewer + 0.8M verifier input tokens (ADR 0006): hitting a ceiling
-starts no new reviewer round but still verifies everything already found,
-then reports the stop in `stoppedBecause` and leaves the usual
-`incomplete` (exit 3 under `--fail-on`). `--max-tokens N` replaces the
-defaults with one explicit whole-run ceiling and `--max-tokens unlimited`
-removes every token ceiling.
+`--max-tokens` budget, with no default token ceiling. `find` has no default token ceiling either (ADR 0006, as amended): an absent `--max-tokens` and `--max-tokens unlimited` both mean no ceiling, and rounds and the findings cap still bound the run. `--max-tokens N` sets one hard whole-run ceiling in measured total tokens; it is checked between sessions and also refuses new verifier admissions, so pending candidates stay unverified. The stop is reported in `stoppedBecause` and leaves the usual `incomplete` (exit 3 under `--fail-on`).
 `--plugins auto` is the default; use `--plugins none` or a comma separated
 list of built-in packs to override detection. The shipped Frontend, Go and
 TypeScript packs support both modes; the frontend pack auto-activates on
@@ -524,10 +518,11 @@ Configuration reference (see `src/gitea/config.ts` for the authoritative validat
 | `defaults.wipPrefixes` | `["WIP:", "[WIP]", "Draft:"]` | case-insensitive title prefixes marking a PR as work-in-progress |
 | `defaults.skipLabels` | `["skip-review"]` | PR labels that opt a PR out of review |
 | `defaults.maxFindings` | `10` | cap passed to the review run's `--max-findings` |
+| `defaults.maxTokens` | `null` | whole-run token ceiling passed to the review run's `--max-tokens` (a positive integer); `find` has no default token ceiling, so webhook reviews run without one unless this is set |
 | `defaults.model` | `null` | model override for the review and summarize sessions; `null` = pir's default |
 | `repos` | `{}` | per-repo overrides keyed by `owner/name` |
 
-Per-repo overrides in `repos` replace only the keys they set; array and scalar values replace wholesale (never merge or concatenate), and an explicit `"model": null` inherits the default model. Unknown keys anywhere are rejected at startup rather than silently ignored.
+Per-repo overrides in `repos` replace only the keys they set; array and scalar values replace wholesale (never merge or concatenate), and an explicit `"model": null` inherits the default model. `maxTokens` inherits the same way, so a repo cannot opt out of a defaults-level ceiling — set the bound per repo instead of in `defaults` to leave the others unbounded. Unknown keys anywhere are rejected at startup rather than silently ignored.
 
 Private repositories: the registered clone must be able to fetch the PR head — either register with the token embedded in the URL (`pir repos add https://<user>:<token>@git.example.com/owner/repo.git`) or configure a git credential helper on the serve host. Treat the token like any other secret: keep it out of command history and logs.
 

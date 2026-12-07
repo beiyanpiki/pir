@@ -369,8 +369,9 @@ export function runCliOnce({ cli, checkout, base, head, maxRounds, model, runDir
   const args = [
     "find", "--base", base, "--head", head,
     "--max-rounds", String(maxRounds),
-    // Explicit unlimited: the default budget (ADR-0006) applies token ceilings when
-    // the flag is absent, which would measure the ceiling instead of the run.
+    // Explicit unlimited: find has had no default token ceiling since the 2026-12-07 ADR-0006
+    // amendment, but passing it keeps a run on an older CLI from measuring that CLI's
+    // ceilings instead of the run.
     "--max-tokens", MAX_TOKENS,
     "--max-findings", MAX_FINDINGS,
     "--json", "--quiet", "--local", "--cwd", checkout, "--plugins", "none",

@@ -246,7 +246,7 @@ Limits:
 | --- | --- |
 | `--max-findings N` | `10`; confirmed plus uncertain reports; ceiling, not target |
 | `--max-rounds N` | `2` for `find`; includes verification-only rounds |
-| `--max-tokens N` | `find`: default ceilings of 1.2M reviewer + 0.8M verifier prompt-side (input) tokens when the flag is absent — a hit starts no new reviewer round but still drains the pending verification backlog, and the stop is recorded in `stoppedBecause`/`budgetStop` with `incomplete` computed as usual; a numeric `N` replaces the defaults with one hard whole-run ceiling in measured total tokens (it also refuses new verifier admissions mid-drain, leaving pending candidates unverified); `unlimited` removes every token ceiling (the opt-out). `audit`: unlimited unless set. All ceilings are checked between sessions |
+| `--max-tokens N` | no default token ceiling for `find` or `audit`: an absent flag and `unlimited` are equivalent, and rounds and the findings cap bound the run. A numeric `N` sets one hard whole-run ceiling in measured total tokens, checked between sessions; it also refuses new verifier admissions mid-drain, leaving pending candidates unverified, and the stop is recorded in `stoppedBecause` (and `budgetStop` in the run manifest) with `incomplete` computed as usual. A remote run follows the executing server's version, so pass `unlimited` explicitly against a server that still applies the removed defaults. The Gitea PR-review webhook lane cannot pass the flag on a command line: its reviews run with no token ceiling unless the trigger policy sets `maxTokens` |
 | `--model-timeout N` | per-task model request timeout in seconds, including reviewer and verifier requests; `0` requests Pi's disabled setting, omitted uses Pi's default |
 | `--verify-concurrency N` | `1` (serial); parallel verifier sessions per verification drain, 1–8; `PIR_VERIFY_CONCURRENCY` env when the flag is absent |
 | `--min-confidence X` | `0` (off); bucket confirmed findings with verifier confidence below this 0–1 threshold into `lowConfidenceFindings` (`PIR_MIN_CONFIDENCE` env when the flag is absent); bucketing never deletes — the findings stay reported and count toward `--max-findings` |
@@ -679,6 +679,7 @@ defaults.baseBranches   ["main"]   watched PR base branches; [] = every base bra
 defaults.wipPrefixes    ["WIP:", "[WIP]", "Draft:"]   case-insensitive WIP title prefixes
 defaults.skipLabels     ["skip-review"]   labels that opt a PR out of review
 defaults.maxFindings    10         --max-findings cap for the review run
+defaults.maxTokens      null       --max-tokens ceiling for the review run; null = no ceiling
 defaults.model          null       model override for review+summarize; null = pir default
 repos                   {}         per-repo overrides keyed by "owner/name"; each key set
                                    replaces wholesale, unset keys inherit from defaults

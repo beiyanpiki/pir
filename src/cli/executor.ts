@@ -99,14 +99,12 @@ Usage:
   --base <ref>        base ref (default: HEAD^)
   --head <ref>        head ref (default: HEAD)
   --max-rounds <n>    discovery/verification loop rounds (default 2)
-  --max-tokens <n>    token ceiling for the run. Unset: the find defaults
-                      apply — 1.2M reviewer + 0.8M verifier input tokens
-                      (ADR 0006); hitting one starts no new reviewer round but
-                      still verifies every pending candidate, so a budget stop
-                      is a controlled truncation, not a lost run. A positive
-                      integer sets one explicit whole-run ceiling instead, and
-                      "unlimited" removes every token ceiling (rounds and
-                      findings still cap; remote needs a same-version server)
+  --max-tokens <n>    optional whole-run token ceiling. There is no default
+                      token ceiling: rounds and the findings cap bound the
+                      run. A positive integer sets one hard whole-run ceiling
+                      (a stop leaves pending candidates unverified), and
+                      "unlimited" is accepted and equivalent to omitting the
+                      flag (remote needs a same-version server)
   --max-findings <n>  cap on reported findings (default 10). A ceiling, not
                       a target: fewer findings is correct when evidence runs
                       out — nothing is padded to reach it. "unlimited"
@@ -1090,10 +1088,11 @@ export function maxFindingsFlag(flags: Map<string, string | boolean>): number | 
 
 /**
  * --max-tokens: positive integer, or the literal "unlimited"
- * (case-insensitive) which removes every token ceiling — including find's
- * default ceilings (ADR 0006). Parsed to null so the supervisor can tell
- * "no ceiling" from every numeric ceiling; undefined means the flag was
- * absent (find applies its defaults, audit stays unlimited).
+ * (case-insensitive) which removes every token ceiling. Parsed to null so
+ * the supervisor can tell the explicit opt-out from every numeric ceiling;
+ * undefined means the flag was absent. Find has no default token ceiling
+ * (ADR 0006, amended 2026-12-07), so null and undefined build the same
+ * unbounded budget — "unlimited" stays accepted for the scripts that pass it.
  */
 export function maxTokensFlag(flags: Map<string, string | boolean>): number | null | undefined {
   const raw = flags.get("--max-tokens");

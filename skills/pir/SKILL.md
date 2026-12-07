@@ -152,8 +152,7 @@ pir memory refresh            # after large refactors
 | `pir skill install [--dir D]` | install this skill (default `~/.agents/skills`) |
 | `pir serve` | run the HTTPS service side (see docs/for-llm.md) |
 
-Reviews run LLM sessions and consume tokens of the configured model. Prefer
-`--max-rounds`/`--max-tokens` defaults; don't loop `find` unattended.
+Reviews run LLM sessions and consume tokens of the configured model. `find` has no default token ceiling — rounds and `--max-findings` are what bound a run — so pass `--max-tokens N` when a run must stay inside a token budget, and don't loop `find` unattended.
 
 ## Troubleshooting
 
