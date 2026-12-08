@@ -1103,6 +1103,7 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
           ...(pass ? { coveragePass: pass } : {}),
           transcriptFile: transcriptDir ? path.join(transcriptDir, reviewerFile) : undefined,
           onSessionEvent: sink.session({ sessionKind: "reviewer", role: "code reviewer", model: options.model, round: state.round,
+            ...(pass ? { coveragePass: true as const } : {}),
             ...(transcriptDir ? { transcriptFile: reviewerFile } : {}) }),
         });
         // Replay the round's coverage evidence the moment it exists: anything
