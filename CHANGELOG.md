@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## v0.10.1 - 2026-12-08
+
+### Highlights
+
+- The web workspace now presents the engine's subagent review sessions as they are (PR #189). A refused terminal call — `finish_round`'s read guard on a coverage pass or a slice, the verifier's evidence gate — renders as the failed row it is, naming what did not happen ("Round not finished", "Candidate not recorded", "Verdict not submitted") instead of a green "Round finished". Coverage pass sessions are labelled in the session rail and the canvas. A slice fan-out that left slices unreviewed is named above the tabs, one line per slice, with the rounds table marking the fan-out. `info`-phase narration — session retry lines, fan-out and coverage-pass announcements — no longer replaces the run page's stage headline. A `find_*` row's hint names the looked-up symbol before the optional file narrow.
+
+### Upgrade notes
+
+The only interface change is on the live observation surface: the `session-start` run event now carries `coveragePass: true` for a coverage pass's session, mirroring the slice fields ADR 0027 introduced. The run manifest and the persisted session refs are unchanged, and no deployment step is required.
+
+本次发布集中在只读网页端：被拒绝的终止调用（如 coverage pass / slice 的 `finish_round` 读取守卫、verifier 的证据门）按失败显示并点名未完成事项；coverage pass 会话在会话栏与画布中标出；分片审查中未完成的 slice 在页面上方逐条列出；会话重试等 `info` 进度行不再顶掉阶段标题。唯一接口变化是 live `session-start` 事件为 coverage pass 会话新增 `coveragePass: true` 字段（与 ADR 0027 的 slice 字段同一做法）；run manifest 与落盘 session ref 不变，无需任何部署步骤。
+
 ## v0.10.0 - 2026-12-08
 
 ### Highlights
