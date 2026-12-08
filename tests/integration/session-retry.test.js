@@ -52,7 +52,9 @@ function replayingFactory({ reviewer, verifier }) {
 }
 
 function setupChangeRepo() {
-  const repo = createTempGitRepo("pir-session-retry-");
+  // Not a `pir-session-` prefix: session-factory.test.js lists the shared temp directory for that
+  // prefix and compares the entries across a session, and test files run in parallel.
+  const repo = createTempGitRepo("pir-retry-");
   repo.write("src/pay.ts", "export function retry(): void {}\n");
   repo.commit("init");
   repo.write("src/pay.ts", "export function retry(): void { consumeQuota(); }\n");

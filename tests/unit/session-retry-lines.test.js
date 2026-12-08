@@ -1,5 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { SettingsManager, createAgentSession } from "@earendil-works/pi-coding-agent";
 // pi-ai is pi-coding-agent's own dependency, not one of pir's: no production code imports it.
 // These tests do, to answer a model request without a model. Nothing here creates a ModelRuntime,
@@ -13,6 +16,18 @@ import { createRunEventSink, describeSessionRetry, hasRunEventListeners, onRunEv
  * through whole sessions whose only stand-in is the model response: pir's factory, the SDK's
  * session, the event tap and the settings are the shipped ones.
  */
+
+/**
+ * A temp directory of this file's own. Every real session below makes a `pir-session-*` directory
+ * in the temp directory, test files run in parallel processes and share that directory, and
+ * session-factory.test.js compares its `pir-session-*` entries across a session of its own: a
+ * session created here at the wrong moment failed that test in CI. os.tmpdir() reads the
+ * environment on every call, so the shipped factory needs no test seam for this.
+ */
+const ownTmp = mkdtempSync(path.join(tmpdir(), "pir-retry-lines-"));
+for (const key of ["TMPDIR", "TMP", "TEMP"]) process.env[key] = ownTmp;
+process.on("exit", () => rmSync(ownTmp, { recursive: true, force: true }));
+const sessionDirs = () => readdirSync(ownTmp).filter((name) => name.startsWith("pir-session-"));
 
 const model = {
   id: "test-model", name: "Offline test model", provider: "offline-test",
@@ -217,6 +232,18 @@ test("compaction's summary call spends the same retry budget, and each of its re
   } finally {
     run.dispose();
   }
+});
+
+test("the real sessions of this file keep their temp directories out of the one the test files share", async () => {
+  const { sessions } = offlineSessions([answered("done")]);
+  const run = await tappedSession(sessions, "run-own-tmp");
+  try {
+    // A live session has exactly one directory, and it is in this file's own temp directory.
+    assert.equal(sessionDirs().length, 1);
+  } finally {
+    run.dispose();
+  }
+  assert.deepEqual(sessionDirs(), []);
 });
 
 test("retry events reduce to one bounded line each, and nothing else is a retry line", () => {
