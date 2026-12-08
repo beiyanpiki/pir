@@ -143,3 +143,20 @@ test("a live failed tool opens its error output by itself", async ({ page }) => 
   await expect(row).toHaveClass(/is-error/);
   await expect(row.locator(".wf-tool-body")).toContainText("ENOENT");
 });
+
+test("a refused finish_round is a failed call although isError stays false", async ({ page }) => {
+  await page.goto(`runs/${projectA}/${liveRun}?tab=workflow`);
+  await expect(page.getByText("No review sessions recorded for this run")).toBeVisible();
+
+  // pir's tool boundary answers the read guard's refusal as plain text with
+  // the error flag unset; the timeline must not read it as a finished round.
+  send(0, { kind: "session-start", seq: 1, ts: Date.now(), runId: liveRun, projectId: projectA, sessionId: "refuse-session", sessionKind: "reviewer", role: "code reviewer", model: "fixture/model", round: 2, prompt: "Coverage pass." });
+  await expect(page.locator(".wf-session")).toHaveCount(1);
+  send(0, { kind: "session-block", seq: 2, ts: Date.now(), runId: liveRun, projectId: projectA, sessionId: "refuse-session", block: { type: "toolCall", id: "refuse-call", name: "finish_round", arguments: { summary: "Read every delivered hunk.", needsMoreRounds: false } } });
+  send(0, { kind: "session-tool-result", seq: 3, ts: Date.now(), runId: liveRun, projectId: projectA, sessionId: "refuse-session", toolCallId: "refuse-call", name: "finish_round", isError: false, result: "ERROR: Coverage pass incomplete: the new-side regions of delivered hunks in these files were not read at head in this session: a.ts. Read each region with read_code (revision head), then call finish_round again.", truncated: false });
+
+  const row = page.locator(".wf-tool").first();
+  await expect(row).toHaveClass(/is-error/);
+  await expect(row.locator(".wf-tool-hint")).toContainText("Round not finished: Coverage pass incomplete");
+  await expect(row.locator(".wf-tool-body")).toContainText("read_code (revision head)");
+});

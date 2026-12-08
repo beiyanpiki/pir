@@ -129,3 +129,20 @@ test("a long transcript mounts in slices and defers offscreen markdown", async (
   expect(smallest).toBeLessThan(40);
   expect(Math.max(...counts)).toBe(40);
 });
+test("a refused terminal call in a persisted transcript renders as failed", async ({ page }) => {
+  const messages = [
+    { role: "user", content: "Coverage pass.", timestamp: 1 },
+    { role: "assistant", content: [{ type: "toolCall", id: "call-refuse", name: "finish_round", arguments: { summary: "Read every delivered hunk." } }], model: "fixture/model", timestamp: 2 },
+    { role: "toolResult", toolCallId: "call-refuse", toolName: "finish_round", isError: false, content: [{ type: "text", text: "ERROR: Slice 2 incomplete: the new-side regions of delivered hunks in these files were not read at head in this session: a.ts. Read each region with read_code (revision head), then call finish_round again." }], timestamp: 3 },
+    { role: "assistant", content: [{ type: "text", text: "Reading the delivered regions now." }], model: "fixture/model", timestamp: 4 },
+  ];
+  await page.route("**/api/runs/**/transcript/**", (route) =>
+    route.fulfill({ json: { prompt: "Coverage pass.", messages, model: "fixture/model", startedAt: "2026-10-28T00:00:00Z", endedAt: "2026-10-28T00:05:00Z" } }),
+  );
+  await page.goto(`runs/${projectA}/${runA}?tab=workflow`);
+  const row = page.locator(".wf-tool").first();
+  await expect(row).toHaveClass(/is-error/);
+  await expect(row.locator(".wf-tool-hint")).toContainText("Round not finished: Slice 2 incomplete");
+  await expect(row.locator(".wf-tool-body")).toContainText("Tool call failed");
+});
+
