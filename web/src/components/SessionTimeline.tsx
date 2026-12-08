@@ -290,6 +290,7 @@ export function SessionTimeline({
               {live?.attempt !== undefined && <><span className="wf-dot">·</span><span>attempt {live.attempt}</span></>}
               {live?.angle && <><span className="wf-dot">·</span><span>angle {live.angle}</span></>}
               {sliceLabel(live) && <><span className="wf-dot">·</span><span>{sliceLabel(live)}</span></>}
+              {live?.coveragePass && <><span className="wf-dot">·</span><span>coverage pass</span></>}
               {startedAt !== undefined && <><span className="wf-dot">·</span><span>{typeof startedAt === "number" ? `started ${relTime(startedAt)}` : fmtTime(Date.parse(String(startedAt)))}</span></>}
             </div>
           </div>

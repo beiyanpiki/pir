@@ -146,3 +146,20 @@ test("a refused terminal call in a persisted transcript renders as failed", asyn
   await expect(row.locator(".wf-tool-body")).toContainText("Tool call failed");
 });
 
+
+test("a persisted coverage pass session is labelled in the rail", async ({ page }) => {
+  await page.route("**/api/runs/*/*", (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.split("/").length > 5) return route.fallback();
+    route.fulfill({ json: detail(runA, { sessions: [
+      { file: "reviewer-r1.json", sessionKind: "reviewer", round: 1 },
+      { file: "reviewer-r2-coverage.json", sessionKind: "reviewer", round: 2, coveragePass: true },
+      { file: "verifier-r2-F-101.json", sessionKind: "verifier", round: 2, displayId: "F-101" },
+    ] }) });
+  });
+  await page.goto(`runs/${projectA}/${runA}?tab=workflow`);
+  await expect(page.locator(".wf-session")).toHaveCount(3);
+  await expect(page.locator(".wf-session").filter({ hasText: "coverage pass" })).toBeVisible();
+  await page.locator(".wf-session").filter({ hasText: "coverage pass" }).click();
+  await expect(page.locator(".wf-title")).toHaveText("coverage pass");
+});

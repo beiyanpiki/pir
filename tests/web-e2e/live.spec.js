@@ -160,3 +160,13 @@ test("a refused finish_round is a failed call although isError stays false", asy
   await expect(row.locator(".wf-tool-hint")).toContainText("Round not finished: Coverage pass incomplete");
   await expect(row.locator(".wf-tool-body")).toContainText("read_code (revision head)");
 });
+
+test("a live coverage pass session is labelled in the rail and the canvas", async ({ page }) => {
+  await page.goto(`runs/${projectA}/${liveRun}?tab=workflow`);
+  await expect(page.getByText("No review sessions recorded for this run")).toBeVisible();
+
+  send(0, { kind: "session-start", seq: 1, ts: Date.now(), runId: liveRun, projectId: projectA, sessionId: "pass-session", sessionKind: "reviewer", role: "code reviewer", model: "fixture/model", round: 2, coveragePass: true, prompt: "Coverage pass 1." });
+  await expect(page.locator(".wf-session")).toHaveCount(1);
+  await expect(page.locator(".wf-session-label")).toHaveText("coverage pass");
+  await expect(page.locator(".wf-subline")).toContainText("coverage pass");
+});

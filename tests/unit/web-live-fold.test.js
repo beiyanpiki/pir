@@ -165,3 +165,10 @@ test("live fold: a slice session's position, the slice count and the retry marke
   assert.deepEqual(picked("s1"), [2, 3, true]);
   assert.deepEqual(picked("s2"), [undefined, undefined, undefined]);
 });
+
+test("live fold: a coverage pass session's mark travels with its session (ADR 0025)", () => {
+  const fold = createLiveFold();
+  const views = fold.append(mergeEvents([], [{ ...start("s1"), coveragePass: true }, start("s2")]));
+  assert.deepEqual(views.map((session) => session.coveragePass), [true, undefined]);
+  assert.equal("coveragePass" in views[1], false, "a discovery session keeps its shape");
+});

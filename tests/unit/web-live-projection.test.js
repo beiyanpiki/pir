@@ -91,3 +91,15 @@ test("a slice session is labelled slice i/K — from its live start or its persi
   assert.equal(sliceLabel(undefined), undefined);
   assert.equal(sliceLabel({ slice: 4 }), "slice 4/?", "a count that never arrived does not hide the position");
 });
+
+test("a coverage pass session is labelled coverage pass — from its live start or its persisted ref (ADR 0025)", async () => {
+  const { workflowSessions, coveragePassLabel } = await import("../../web/src/lib/live-projection.ts");
+  const start = (sessionId, extra) => ({ ...base, sessionId, kind: "session-start", sessionKind: "reviewer", role: "code reviewer", model: null, round: 2, prompt: "p", ...extra });
+  const live = [start("s1", { coveragePass: true }), start("s2")];
+  const refs = [{ file: "reviewer-r1.json", sessionKind: "reviewer", round: 1 }, { file: "reviewer-r3-coverage.json", sessionKind: "reviewer", round: 3, coveragePass: true }];
+  assert.deepEqual(workflowSessions(live, refs).map((session) => session.label), ["coverage pass", "reviewer", "reviewer", "coverage pass"], "live sessions in event order, then the archived ones");
+  // A display id still outranks the pass label, and a pass that is not marked has none.
+  assert.equal(workflowSessions([start("s3", { coveragePass: true, displayId: "F-1" })], [])[0].label, "F-1");
+  assert.equal(coveragePassLabel({ coveragePass: false }), undefined);
+  assert.equal(coveragePassLabel(undefined), undefined);
+});
