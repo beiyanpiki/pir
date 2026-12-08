@@ -92,6 +92,24 @@ export function createIsolatedResourceLoader(systemRole: string, toolSnippets: r
   };
 }
 
+/**
+ * ADR 0028: how long a model call that fails with a transient provider error
+ * waits before it is tried again. The SDK classifies the error: a rate limit,
+ * an overload, a 5xx or a dropped connection is retried; a quota or billing
+ * limit (Z.ai code 1308, `insufficient_quota`, ...) is not, so pir still fails
+ * fast on those. The SDK default is three retries at 2, 4 and 8 seconds — 14
+ * seconds, less than an account-level rate limit shared with concurrent
+ * sessions needs to clear.
+ *
+ * Internal on purpose, like the thinking level: every pir session gets this
+ * policy and no flag or settings file changes it. The waits are the SDK's
+ * backoff, `baseDelayMs * 2^(retry-1)` capped at `maxAgentDelayMs`: 10, 20,
+ * 40, 60 and 60 seconds, 190 seconds at most for a call that never recovers.
+ */
+const SESSION_MAX_RETRIES = 5;
+const SESSION_RETRY_BASE_DELAY_MS = 10_000;
+const SESSION_RETRY_MAX_DELAY_MS = 60_000;
+
 /** Deterministic, memory-only settings; never merge project or global settings. */
 export function createReviewSettings(
   thinkingLevel: SessionThinkingLevel = "medium",
@@ -100,6 +118,12 @@ export function createReviewSettings(
   return SettingsManager.inMemory({
     defaultThinkingLevel: thinkingLevel,
     ...(modelTimeoutMs !== undefined ? { httpIdleTimeoutMs: modelTimeoutMs } : {}),
+    retry: {
+      enabled: true,
+      maxRetries: SESSION_MAX_RETRIES,
+      baseDelayMs: SESSION_RETRY_BASE_DELAY_MS,
+      maxAgentDelayMs: SESSION_RETRY_MAX_DELAY_MS,
+    },
     defaultTools: [],
     packages: [],
     extensions: [],

@@ -265,11 +265,87 @@ export interface SessionMeta {
   transcriptFile?: string;
 }
 
+/** Longest slice of a provider's error text that a retry line repeats, in code points. */
+const MAX_RETRY_REASON_CHARS = 120;
+
+/**
+ * What must not reach a progress line from a provider error: line breaks,
+ * control characters and invisible formatting. The same class the reviewer
+ * prompt applies to repository-controlled paths (ADR 0004 Part IV), because
+ * an error body is untrusted text in the same way.
+ */
+const RETRY_REASON_UNSAFE = /[\u0000-\u001F\u007F-\u009F\u2028\u2029\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF]+/g;
+
+/** A provider error as one short line of plain text: flattened, then cut. */
+function retryReason(message: unknown): string {
+  const text = typeof message === "string" ? message : String(message ?? "");
+  const flat = text.replace(RETRY_REASON_UNSAFE, " ").trim();
+  if (flat.length === 0) return "unknown error";
+  const chars = [...flat];
+  return chars.length > MAX_RETRY_REASON_CHARS ? `${chars.slice(0, MAX_RETRY_REASON_CHARS).join("")}…` : flat;
+}
+
+function retryWait(delayMs: unknown): string {
+  if (typeof delayMs !== "number" || !Number.isFinite(delayMs) || delayMs < 0) return "a moment";
+  if (delayMs < 1000) return "<1s";
+  const seconds = delayMs / 1000;
+  return `${Number.isInteger(seconds) ? seconds : seconds.toFixed(1)}s`;
+}
+
+/**
+ * ADR 0028: the one progress line an SDK retry event is reduced to, or
+ * undefined for any other event. Every scheduled retry is reported — the
+ * turn's own model request (`auto_retry_start`) and the summary call a
+ * compaction makes (`summarization_retry_scheduled`), which spends the same
+ * retry budget — and so is a turn's retry sequence that ends in failure
+ * (`auto_retry_end` with `success: false`). A session that recovers just
+ * carries on, and its next line is whatever it does next. The provider's
+ * error text is quoted only as a short reason, never as the whole payload.
+ */
+export function describeSessionRetry(event: unknown, sessionKind: SessionMeta["sessionKind"]): string | undefined {
+  if (event === null || typeof event !== "object") return undefined;
+  const typed = event as {
+    type?: unknown;
+    attempt?: unknown;
+    maxAttempts?: unknown;
+    delayMs?: unknown;
+    errorMessage?: unknown;
+    success?: unknown;
+    finalError?: unknown;
+  };
+  const subject = typed.type === "auto_retry_start" ? "model request"
+    : typed.type === "summarization_retry_scheduled" ? "context summary"
+    : undefined;
+  if (subject !== undefined) {
+    if (typeof typed.attempt !== "number" || typeof typed.maxAttempts !== "number") return undefined;
+    return `${subject} in ${sessionKind} session failed; retry ${typed.attempt} of ${typed.maxAttempts} in ${retryWait(typed.delayMs)}: ${retryReason(typed.errorMessage)}`;
+  }
+  if (typed.type === "auto_retry_end" && typed.success === false && typeof typed.attempt === "number") {
+    return `${sessionKind} session gave up after ${typed.attempt} ${typed.attempt === 1 ? "retry" : "retries"}: ${retryReason(typed.finalError)}`;
+  }
+  return undefined;
+}
+
+/**
+ * Lines the sink derives from SDK session events, beyond the run-event bus.
+ * The supervisor hands them to its progress channel, so a local run shows a
+ * retry on the CLI and `pir serve` in the job log, whether or not anyone
+ * watches live. Must not throw; a throw is ignored so that reporting a retry
+ * can never fail the review it reports on.
+ */
+export interface RunEventSinkHooks {
+  onInfo?: (message: string) => void;
+}
+
 /** Per-session handle handed to reviewer/verifier rounds by the supervisor. */
 export interface SessionEventEmitter {
   /** Call once with the rendered prompt, right before session.prompt(). */
   sessionStarted(prompt: string): void;
-  /** Raw SDK session event; irrelevant kinds are dropped, nothing is thrown. */
+  /**
+   * Raw SDK session event; irrelevant kinds are dropped, nothing is thrown.
+   * Retry events are reduced to one progress line each (ADR 0028) that goes to
+   * the run's `onInfo` hook and, while someone watches live, to the bus.
+   */
   sdkEvent(event: unknown): void;
   sessionEnded(error?: string, usage?: SessionUsage): void;
   /** Snippet anchoring: one anchor's excerpt located locally and overrode the model's range. */
@@ -299,7 +375,11 @@ export interface RunEventSink {
   runEnded(info: RunEndInfo): void;
 }
 
-export function createRunEventSink(runId: string, projectId: string): RunEventSink {
+export function createRunEventSink(
+  runId: string,
+  projectId: string,
+  hooks: RunEventSinkHooks = {},
+): RunEventSink {
   let seq = 0;
   let sessionCounter = 0;
   const next = (): number => {
@@ -346,6 +426,25 @@ export function createRunEventSink(runId: string, projectId: string): RunEventSi
           });
         },
         sdkEvent(event) {
+          // Retries are reported to the caller even when nobody watches live:
+          // the progress line is the only place a local run shows them.
+          const retryLine = describeSessionRetry(event, meta.sessionKind);
+          if (retryLine !== undefined) {
+            if (hooks.onInfo) {
+              try {
+                hooks.onInfo(retryLine);
+              } catch {
+                // An observer must never fail the review it observes.
+              }
+            }
+            if (hasRunEventListeners()) {
+              emitRunEvent({
+                kind: "progress", runId, projectId, seq: next(), ts: Date.now(),
+                phase: "info", message: retryLine,
+              });
+            }
+            return;
+          }
           if (!hasRunEventListeners()) return;
           // Structural narrowing only: the SDK's event union is not re-declared
           // here, so a future SDK can add event kinds without breaking pir.

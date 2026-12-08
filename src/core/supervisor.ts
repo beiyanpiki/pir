@@ -721,7 +721,8 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
   const state = createReviewState(base, head, maxRounds);
   const transcriptDir = transcriptsEnabled() ? runTranscriptDir(deps.memory.store.dbPath, run.id) : undefined;
   const startedAtMs = Date.now();
-  const sink = createRunEventSink(run.id, deps.memory.identity.projectId);
+  // Retry lines from sessions (ADR 0028) go straight to the caller; the local onProgress below would re-emit their run event.
+  const sink = createRunEventSink(run.id, deps.memory.identity.projectId, { onInfo: (message) => deps.onProgress?.({ type: "info", message }) });
   const sessionFiles: RunSessionRef[] = [];
   sink.runStarted({ mode: "change", base, head, model: options.model ?? null });
   // Progress fans out to the caller AND the observability sink; round-end
@@ -1422,7 +1423,8 @@ export async function auditIssues(deps: AuditDeps): Promise<AuditOutcome> {
   const state = createReviewState("(snapshot)", head, Number.MAX_SAFE_INTEGER);
   const transcriptDir = transcriptsEnabled() ? runTranscriptDir(deps.memory.store.dbPath, run.id) : undefined;
   const startedAtMs = Date.now();
-  const sink = createRunEventSink(run.id, deps.memory.identity.projectId);
+  // Retry lines from sessions (ADR 0028) go straight to the caller; the local onProgress below would re-emit their run event.
+  const sink = createRunEventSink(run.id, deps.memory.identity.projectId, { onInfo: (message) => deps.onProgress?.({ type: "info", message }) });
   const sessionFiles: RunSessionRef[] = [];
   sink.runStarted({ mode: "audit", base: null, head, model: options.model ?? null });
   const onProgress = (event: FindEvent): void => {

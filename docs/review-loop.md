@@ -97,6 +97,8 @@ verdicts become `uncertain` with `missing-verdict`; provider/session failures
 become `uncertain` with `provider-error`. Those execution failures increment
 `verificationErrors`.
 
+A transient provider error does not get that far on its own. Before a session fails, its failed model request is retried: at most five retries, waiting 10, 20, 40, 60 and 60 seconds, without sending the turn again. Only a request that never recovers ends the session, and a quota, plan or billing limit is never retried at all. Each retry is one progress line (ADR 0028).
+
 Tools execute sequentially. The terminal submission (`finish_round` or
 `submit_verdict`) must be the only tool call in its assistant turn, after
 evidence gathering and other collector calls have finished.
@@ -225,6 +227,8 @@ Token budgets are checked between sessions. An in-flight session may exceed
 the remaining budget; pir does not cancel that model turn at the limit.
 `--max-tokens` and other numeric limits must be positive integers, and
 `--max-tokens unlimited` removes every token ceiling.
+
+The wall clock is checked between sessions in the same way, and a session that is waiting out a provider rate limit when it expires is not cut short. Retry waits are wall-clock time (ADR 0028): a run can overshoot a wall-clock budget by the retrying session's remaining waits — up to 190 seconds for the request in flight, and up to that for each request it makes afterwards.
 
 `find` and `audit` have no default token ceiling (ADR 0006, as amended on 2026-12-07): an absent `--max-tokens` and `--max-tokens unlimited` both mean no ceiling, and rounds and the findings cap are what bound a run. An explicit `--max-tokens N` is one hard whole-run ceiling measured on total tokens. It also refuses new verifier admissions mid-drain, so pending candidates stay unverified, and the stop is reported in `stoppedBecause` (and structurally as `budgetStop: {kind, reason}` in the run manifest) while `incomplete` is computed exactly as before. A budget stop is never deferred: the loop ends at the stop and whatever is still queued is reported as pending.
 
