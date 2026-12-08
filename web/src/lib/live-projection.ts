@@ -45,6 +45,19 @@ function terminal(state: ExecutionState): boolean {
   return state === "completed" || state === "incomplete" || state === "failed";
 }
 
+/**
+ * The newest progress event that names a real stage. Retry lines (ADR 0028),
+ * fan-out and coverage-pass announcements ride `phase: "info"` — they are
+ * narration, not the run's stage, and must not replace the headline.
+ */
+export function stageProgress(events: RunEvent[] | null | undefined): Extract<RunEvent, { kind: "progress" }> | undefined {
+  for (let index = (events?.length ?? 0) - 1; index >= 0; index--) {
+    const event = events![index]!;
+    if (event.kind === "progress" && event.phase !== "info") return event;
+  }
+  return undefined;
+}
+
 /** Pure reducer for REST snapshots, SSE events, and transport changes. */
 export function reduceLiveRunProjection(state: LiveRunProjection, action: ProjectionAction): LiveRunProjection {
   if (action.type === "connection") return state.connectionState === action.state ? state : { ...state, connectionState: action.state };

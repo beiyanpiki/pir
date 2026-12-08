@@ -180,3 +180,16 @@ test("a live round whose slices did not complete names them", async ({ page }) =
   await expect(page.getByText("Some slices of this change were not reviewed")).toBeVisible();
   await expect(page.getByText("round 1: 2 of 13 slices did not complete (3, 7)")).toBeVisible();
 });
+
+test("an info progress line does not replace the stage headline", async ({ page }) => {
+  await page.goto(`runs/${projectA}/${liveRun}?tab=overview`);
+  // Wait for the observation stream to attach before publishing.
+  await expect(page.getByRole("heading", { name: "Review in progress" })).toBeVisible();
+  await expect(page.getByText("Live", { exact: true }).first()).toBeVisible();
+  send(0, { kind: "progress", seq: 1, ts: Date.now(), runId: liveRun, projectId: projectA, phase: "verify", round: 1, message: "Verifying F-101" });
+  send(0, { kind: "progress", seq: 2, ts: Date.now(), runId: liveRun, projectId: projectA, phase: "info", message: "model request in reviewer session failed; retry 1 of 5 in 10s: rate limit" });
+  await expect(page.getByRole("heading", { name: "In progress · verify" })).toBeVisible();
+  // The retry line is narration: it shows in the summary and Recent activity, never the headline.
+  await expect(page.getByText("retry 1 of 5 in 10s").first()).toBeVisible();
+  await expect(page.getByRole("heading", { name: "In progress · info" })).toHaveCount(0);
+});

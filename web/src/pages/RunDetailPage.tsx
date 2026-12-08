@@ -19,7 +19,7 @@ import { apiGet } from "../lib/api";
 import { fmtCost, fmtCount, fmtDuration, relTime, shortSha } from "../lib/format";
 import { useApi, useNow } from "../lib/hooks";
 import { useQueryState } from "../lib/query";
-import { workflowSessions } from "../lib/live-projection";
+import { stageProgress, workflowSessions } from "../lib/live-projection";
 import { useLiveRun } from "../lib/use-live-run";
 import { useLiveSessions } from "../lib/use-live-sessions";
 import type { ActiveRunView, CoverageView, ProjectSummary, RunDetail, RunSummary } from "../lib/types";
@@ -128,6 +128,9 @@ export function RunDetailPage() {
   }
 
   const latestProgress = (live.events ?? []).filter((event) => event.kind === "progress").at(-1);
+  // The headline follows the stage, not the narration: retry lines and
+  // announcements ride `phase: "info"` and would otherwise read "In progress · info".
+  const latestStage = stageProgress(live.events);
   const running = execution === "running";
   const title = run.base
     ? `${shortSha(run.base, 8)}…${shortSha(run.head, 8)}`
@@ -143,7 +146,7 @@ export function RunDetailPage() {
   const phaseLabel = projection.end
     ? projection.end.status === "completed" ? "Review finished" : `Review ${projection.end.status}`
     : projection.phase === "done" ? "Review finished"
-    : running ? (latestProgress?.kind === "progress" ? `In progress · ${latestProgress.phase}` : "Review in progress")
+    : running ? (latestStage?.kind === "progress" ? `In progress · ${latestStage.phase}` : "Review in progress")
     : execution === "completed" ? (verdict !== "unknown" ? `Review finished · ${verdict}` : "Review finished")
     : execution === "incomplete" ? "Review incomplete"
     : execution === "failed" ? "Review failed"

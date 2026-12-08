@@ -126,3 +126,19 @@ test("rounds name their kind, and failed slices surface in round order and one l
   assert.equal(lines[1], "slice 5 not reviewed (src/f08.ts): not started: token budget exhausted (max tokens) — 3 hunk(s) of its diff reached no session");
   assert.deepEqual(sliceFailureLines([]), []);
 });
+
+test("stageProgress skips info lines so retries and announcements keep the stage label", async () => {
+  const { stageProgress } = await import("../../web/src/lib/live-projection.ts");
+  const progress = (phase, message, seq) => ({ ...base, seq, kind: "progress", phase, message });
+  const events = [
+    progress("round-start", "review round 1", 1),
+    progress("info", "slice fan-out: 12 reviewed file(s) → 13 slice(s)", 2),
+    progress("info", "model request in reviewer session failed; retry 1 of 5 in 10s: rate limit", 3),
+    progress("verify", "verifying F-101", 4),
+    progress("info", "coverage pass 1: delivering 2 unread diff hunk(s) across 1 file(s)", 5),
+  ];
+  assert.equal(stageProgress(events)?.phase, "verify", "the newest non-info stage wins");
+  assert.equal(stageProgress([progress("info", "retry 2 of 5 in 20s: rate limit", 1)])?.phase, undefined, "only narration means no stage");
+  assert.equal(stageProgress(null), undefined);
+  assert.equal(stageProgress([]), undefined);
+});
