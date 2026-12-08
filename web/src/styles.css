@@ -539,6 +539,14 @@ pre {
   overflow: auto;
 }
 
+/* One line per failed slice (ADR 0027), inside the run page's alert. */
+.pir-slice-failures {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 4px;
+}
+
 /* Workflow — OpenCode-style session rail + conversation timeline. */
 .wf-page {
   min-width: 0;

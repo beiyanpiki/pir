@@ -195,6 +195,8 @@ export interface LiveSessionState {
   attempt?: number;
   displayId?: string;
   angle?: string;
+  /** ADR 0025: this reviewer session is a coverage pass, delivering still-unread diff hunks inline. */
+  coveragePass?: boolean;
   /** ADR 0027: a slice session's 1-based position among the change's slices, and whether it is the retry of a slice whose first session failed. */
   slice?: number;
   sliceTotal?: number;
@@ -274,6 +276,8 @@ export type RunEvent =
       attempt?: number;
       displayId?: string;
       angle?: string;
+      /** ADR 0025: this reviewer session is a coverage pass, delivering still-unread diff hunks inline. */
+      coveragePass?: boolean;
       /** ADR 0027: a slice session's 1-based position among the change's slices, and whether it is the retry of a slice whose first session failed. */
       slice?: number;
       sliceTotal?: number;

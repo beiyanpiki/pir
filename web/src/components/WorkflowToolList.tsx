@@ -12,6 +12,7 @@ import {
 import { useState } from "react";
 import {
   classifyTool,
+  failedResult,
   outcomeTitle,
   toolHint,
   type TimelineTool,
@@ -30,7 +31,7 @@ function CategoryIcon({ category }: { category: ToolCategory }) {
 
 function ToolStatus({ tool }: { tool: TimelineTool }) {
   if (tool.running) return <LoadingOutlined spin className="wf-tool-status is-running" />;
-  if (tool.result?.isError) return <CloseCircleFilled className="wf-tool-status is-error" />;
+  if (failedResult(tool.result)) return <CloseCircleFilled className="wf-tool-status is-error" />;
   return <CheckCircleFilled className="wf-tool-status is-ok" />;
 }
 
@@ -54,15 +55,18 @@ export function WorkflowToolList({ tools }: { tools: TimelineTool[] }) {
 function ToolRow({ tool }: { tool: TimelineTool }) {
   const category = classifyTool(tool.name);
   // Until the reader toggles, the row follows the call's live state: a running
-  // call shows its progress, then folds away when it settles, and a failed call
-  // reveals its error. A user toggle pins the choice (dogfood F-217/F-218/F-219).
+  // call shows its progress, then folds away when it settles, and a failed or
+  // refused call reveals its error. A user toggle pins the choice
+  // (dogfood F-217/F-218/F-219). A refusal travels as plain ERROR text, not
+  // the error flag, so failedResult is the row's one failure test.
   const [userOpen, setUserOpen] = useState<boolean | null>(null);
-  const autoOpen = tool.running || tool.result?.isError === true;
+  const failed = failedResult(tool.result);
+  const autoOpen = tool.running || failed;
   const open = userOpen ?? autoOpen;
   const hint = category === "outcome" ? outcomeTitle(tool) : toolHint(tool);
   return (
     <details
-      className={`wf-tool${tool.result?.isError ? " is-error" : ""}`}
+      className={`wf-tool${failed ? " is-error" : ""}`}
       open={open}
       onToggle={(event) => setUserOpen(event.currentTarget.open)}
     >

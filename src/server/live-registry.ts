@@ -20,6 +20,8 @@ export interface LiveSessionState {
   displayId?: string;
   /** Angle fan-out: the specialized finder angle this reviewer session runs as. */
   angle?: string;
+  /** ADR 0025: this reviewer session is a coverage pass, delivering still-unread diff hunks inline. */
+  coveragePass?: true;
   /** ADR 0027: this reviewer session is one slice of a large change (1-based), how many slices the change was split into, and whether it is the retry of a slice whose first session failed. */
   slice?: number;
   sliceTotal?: number;
@@ -171,6 +173,7 @@ export class LiveRegistry {
         ...(event.attempt !== undefined ? { attempt: event.attempt } : {}),
         ...(event.displayId !== undefined ? { displayId: event.displayId } : {}),
         ...(event.angle !== undefined ? { angle: event.angle } : {}),
+        ...(event.coveragePass !== undefined ? { coveragePass: event.coveragePass } : {}),
         ...(event.slice !== undefined ? { slice: event.slice } : {}),
         ...(event.sliceTotal !== undefined ? { sliceTotal: event.sliceTotal } : {}),
         ...(event.sliceRetry !== undefined ? { sliceRetry: event.sliceRetry } : {}),

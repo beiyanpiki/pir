@@ -129,3 +129,65 @@ test("a long transcript mounts in slices and defers offscreen markdown", async (
   expect(smallest).toBeLessThan(40);
   expect(Math.max(...counts)).toBe(40);
 });
+test("a refused terminal call in a persisted transcript renders as failed", async ({ page }) => {
+  const messages = [
+    { role: "user", content: "Coverage pass.", timestamp: 1 },
+    { role: "assistant", content: [{ type: "toolCall", id: "call-refuse", name: "finish_round", arguments: { summary: "Read every delivered hunk." } }], model: "fixture/model", timestamp: 2 },
+    { role: "toolResult", toolCallId: "call-refuse", toolName: "finish_round", isError: false, content: [{ type: "text", text: "ERROR: Slice 2 incomplete: the new-side regions of delivered hunks in these files were not read at head in this session: a.ts. Read each region with read_code (revision head), then call finish_round again." }], timestamp: 3 },
+    { role: "assistant", content: [{ type: "text", text: "Reading the delivered regions now." }], model: "fixture/model", timestamp: 4 },
+  ];
+  await page.route("**/api/runs/**/transcript/**", (route) =>
+    route.fulfill({ json: { prompt: "Coverage pass.", messages, model: "fixture/model", startedAt: "2026-10-28T00:00:00Z", endedAt: "2026-10-28T00:05:00Z" } }),
+  );
+  await page.goto(`runs/${projectA}/${runA}?tab=workflow`);
+  const row = page.locator(".wf-tool").first();
+  await expect(row).toHaveClass(/is-error/);
+  await expect(row.locator(".wf-tool-hint")).toContainText("Round not finished: Slice 2 incomplete");
+  await expect(row.locator(".wf-tool-body")).toContainText("Tool call failed");
+});
+
+
+test("a persisted coverage pass session is labelled in the rail", async ({ page }) => {
+  await page.route("**/api/runs/*/*", (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.split("/").length > 5) return route.fallback();
+    route.fulfill({ json: detail(runA, { sessions: [
+      { file: "reviewer-r1.json", sessionKind: "reviewer", round: 1 },
+      { file: "reviewer-r2-coverage.json", sessionKind: "reviewer", round: 2, coveragePass: true },
+      { file: "verifier-r2-F-101.json", sessionKind: "verifier", round: 2, displayId: "F-101" },
+    ] }) });
+  });
+  await page.goto(`runs/${projectA}/${runA}?tab=workflow`);
+  await expect(page.locator(".wf-session")).toHaveCount(3);
+  await expect(page.locator(".wf-session").filter({ hasText: "coverage pass" })).toBeVisible();
+  await page.locator(".wf-session").filter({ hasText: "coverage pass" }).click();
+  await expect(page.locator(".wf-title")).toHaveText("coverage pass");
+});
+
+test("a manifest's slice failures are named one line each and the rounds table names the fan-out", async ({ page }) => {
+  await page.route("**/api/runs/*/*", (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.split("/").length > 5) return route.fallback();
+    route.fulfill({ json: detail(runA, {
+      manifest: {
+        schemaVersion: 1, runId: runA, projectId: projectA, mode: "change", status: "incomplete",
+        base: "c".repeat(40), head: "d".repeat(40), model: "fixture/model", startedAt: 1, finishedAt: 2,
+        stoppedBecause: "reviewer signaled completion", incomplete: true, maxFindings: null,
+        rounds: [{ round: 1, candidates: 4, fresh: 2, confirmed: 1, rejected: 0, uncertain: 0, slices: { total: 13, failed: [2, 5] }, summary: "slice fan-out" }],
+        plugins: [], sessions: [], durationMs: 1, estimatedTokens: 0,
+        sliceFailures: [
+          { slice: 2, files: ["src/f02.ts", "src/f03.ts"], error: "reviewer did not call finish_round; round incomplete", unreadHunks: 0 },
+          { slice: 5, files: ["src/f08.ts"], error: "not started: token budget exhausted (max tokens)", unreadHunks: 3 },
+        ],
+      },
+    }) });
+  });
+  await page.goto(`runs/${projectA}/${runA}?tab=overview`);
+  await expect(page.getByText("Some slices of this change were not reviewed")).toBeVisible();
+  await expect(page.getByText("slice 2 not reviewed (src/f02.ts, src/f03.ts): reviewer did not call finish_round; round incomplete — its diff reached coverage passes or other sessions' reads only; no session reviewed it as its own")).toBeVisible();
+  await expect(page.getByText(/3 hunk\(s\) of its diff reached no session/)).toBeVisible();
+
+  await page.getByRole("tab", { name: "Details" }).click();
+  const roundsCard = page.locator(".ant-card").filter({ hasText: "Rounds" });
+  await expect(roundsCard.locator(".ant-table-row").first()).toContainText("13 slices · 2 not reviewed");
+});

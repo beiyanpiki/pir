@@ -49,15 +49,40 @@ function stringValue(value: unknown, max = 160): string | undefined {
 export function toolHint(tool: Pick<TimelineTool, "name" | "args">): string | undefined {
   const args = record(tool.args);
   if (!args) return undefined;
-  for (const key of ["path", "file", "query", "pattern", "symbol", "command", "unitId", "displayId", "findingId", "title", "claim", "verdict", "summary"]) {
+  // The symbol before its file: a find_* row's identity is what was looked
+  // up, and the optional `file` narrow (ADR 0026) is secondary.
+  for (const key of ["path", "query", "pattern", "symbol", "file", "command", "unitId", "displayId", "findingId", "title", "claim", "verdict", "summary"]) {
     const value = stringValue(args[key]);
     if (value) return value;
   }
   return undefined;
 }
 
-export function outcomeTitle(tool: Pick<TimelineTool, "name" | "args">): string {
+/**
+ * A refused or failed call. pir's tool boundary answers refusals and
+ * validation errors as plain text — `ERROR: …` from the collector tools
+ * (finish_round's read guard, the verdict evidence gate, an anchor mismatch)
+ * and `ERROR (<tool>): …` from the review tools — without ever setting the
+ * SDK's error flag, so the text shape is the only signal. Anchored at the
+ * start on purpose: read_code's not-found notice follows a provenance line
+ * and is information, not failure.
+ */
+export function failedResult(result: { text: string; isError: boolean } | undefined): boolean {
+  if (!result) return false;
+  if (result.isError) return true;
+  return /^ERROR(?::| \()/.test(result.text);
+}
+
+export function outcomeTitle(tool: Pick<TimelineTool, "name" | "args" | "result">): string {
   const args = record(tool.args) ?? {};
+  if (failedResult(tool.result)) {
+    const reason = stringValue((tool.result?.text ?? "").replace(/^ERROR(?:: | \([^)]*\): )/, "")) ?? "refused";
+    const what = tool.name === "record_candidate" ? "Candidate not recorded"
+      : tool.name === "submit_verdict" ? "Verdict not submitted"
+      : tool.name === "finish_round" ? "Round not finished"
+      : "Call failed";
+    return `${what}: ${reason}`;
+  }
   const title = stringValue(args.title) ?? stringValue(args.claim);
   const verdict = stringValue(args.verdict) ?? stringValue(args.status);
   const summary = stringValue(args.summary);

@@ -1,5 +1,5 @@
 import type { DerivedSession } from "./live-fold";
-import type { LiveRunEnd, LiveRunMeta, RoundInfo, RunDetail, RunEvent, SessionRef } from "./types";
+import type { LiveRunEnd, LiveRunMeta, RoundInfo, RunDetail, RunEvent, RunManifest, SessionRef } from "./types";
 
 export type ConnectionState = "idle" | "connecting" | "open" | "unavailable" | "closed" | "error" | "unauthorized";
 export type ExecutionState = "unknown" | "running" | "completed" | "incomplete" | "failed";
@@ -43,6 +43,19 @@ function runEnd(end: LiveRunMeta["end"]): LiveRunEnd | null {
 
 function terminal(state: ExecutionState): boolean {
   return state === "completed" || state === "incomplete" || state === "failed";
+}
+
+/**
+ * The newest progress event that names a real stage. Retry lines (ADR 0028),
+ * fan-out and coverage-pass announcements ride `phase: "info"` — they are
+ * narration, not the run's stage, and must not replace the headline.
+ */
+export function stageProgress(events: RunEvent[] | null | undefined): Extract<RunEvent, { kind: "progress" }> | undefined {
+  for (let index = (events?.length ?? 0) - 1; index >= 0; index--) {
+    const event = events![index]!;
+    if (event.kind === "progress" && event.phase !== "info") return event;
+  }
+  return undefined;
 }
 
 /** Pure reducer for REST snapshots, SSE events, and transport changes. */
@@ -201,6 +214,36 @@ export function sliceLabel(session: { slice?: number; sliceTotal?: number; slice
   return `slice ${session.slice}/${session.sliceTotal ?? "?"}${session.sliceRetry ? " (retry)" : ""}`;
 }
 
+/** ADR 0025: how the timeline names a coverage pass session; any other session has no such label. */
+export function coveragePassLabel(session: { coveragePass?: boolean } | undefined): string | undefined {
+  return session?.coveragePass ? "coverage pass" : undefined;
+}
+
+/** ADR 0027: what kind of round a recorded round was — a coverage pass, a slice fan-out (naming the slices that did not complete), or undefined for an ordinary round. */
+export function roundKind(round: Pick<RoundInfo, "coveragePass" | "slices">): string | undefined {
+  if (round.coveragePass) return "coverage pass";
+  if (round.slices) {
+    const slices = round.slices.total === 1 ? "1 slice" : `${round.slices.total} slices`;
+    const failed = round.slices.failed.length;
+    return failed > 0 ? `${slices} · ${failed} not reviewed` : slices;
+  }
+  return undefined;
+}
+
+/** ADR 0027: the rounds whose slice fan-out left slices without a review, in round order. */
+export function failedSliceRounds(rounds: RoundInfo[]): Array<{ round: number; total: number; failed: number[] }> {
+  return rounds
+    .filter((round) => (round.slices?.failed.length ?? 0) > 0)
+    .map((round) => ({ round: round.round, total: round.slices!.total, failed: [...round.slices!.failed] }));
+}
+
+/** ADR 0027: one line per failed slice, in the wording the CLI report uses — what became of the slice's diff is part of the account. */
+export function sliceFailureLines(failures: NonNullable<RunManifest["sliceFailures"]>): string[] {
+  return failures.map((failure) => failure.unreadHunks > 0
+    ? `slice ${failure.slice} not reviewed (${failure.files.join(", ")}): ${failure.error} — ${failure.unreadHunks} hunk(s) of its diff reached no session`
+    : `slice ${failure.slice} not reviewed (${failure.files.join(", ")}): ${failure.error} — its diff reached coverage passes or other sessions' reads only; no session reviewed it as its own`);
+}
+
 /** A single reconciled index drives the workflow, rail and stream anchors. */
 export function workflowSessions(events: RunEvent[] | null, refs: SessionRef[]): WorkflowSession[] {
   const starts: Array<Extract<RunEvent, { kind: "session-start" }>> = [];
@@ -224,7 +267,7 @@ export function workflowSessions(events: RunEvent[] | null, refs: SessionRef[]):
         ...(ref?.sessionId ? [`runtime:${ref.sessionId}`] : [])])],
       kind: ref?.sessionKind ?? live!.sessionKind,
       status: end ? end.error ? "failed" : "completed" : live ? "running" : "archived",
-      label: mappedDisplayId ?? ref?.displayId ?? live?.displayId ?? sliceLabel(ref) ?? sliceLabel(live) ?? ref?.angle ?? live?.angle ?? ref?.sessionKind ?? live!.sessionKind,
+      label: mappedDisplayId ?? ref?.displayId ?? live?.displayId ?? sliceLabel(ref) ?? sliceLabel(live) ?? coveragePassLabel(ref) ?? coveragePassLabel(live) ?? ref?.angle ?? live?.angle ?? ref?.sessionKind ?? live!.sessionKind,
       ...(ref?.file || live?.transcriptFile ? { file: ref?.file ?? live?.transcriptFile } : {}),
       ...(ref?.round !== undefined || live?.round !== undefined ? { round: ref?.round ?? live?.round } : {}),
       findingIds: [...new Set(findingMappings.map((entry) => entry.to))], findingMappings,

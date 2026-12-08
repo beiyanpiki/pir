@@ -91,3 +91,54 @@ test("a slice session is labelled slice i/K — from its live start or its persi
   assert.equal(sliceLabel(undefined), undefined);
   assert.equal(sliceLabel({ slice: 4 }), "slice 4/?", "a count that never arrived does not hide the position");
 });
+
+test("a coverage pass session is labelled coverage pass — from its live start or its persisted ref (ADR 0025)", async () => {
+  const { workflowSessions, coveragePassLabel } = await import("../../web/src/lib/live-projection.ts");
+  const start = (sessionId, extra) => ({ ...base, sessionId, kind: "session-start", sessionKind: "reviewer", role: "code reviewer", model: null, round: 2, prompt: "p", ...extra });
+  const live = [start("s1", { coveragePass: true }), start("s2")];
+  const refs = [{ file: "reviewer-r1.json", sessionKind: "reviewer", round: 1 }, { file: "reviewer-r3-coverage.json", sessionKind: "reviewer", round: 3, coveragePass: true }];
+  assert.deepEqual(workflowSessions(live, refs).map((session) => session.label), ["coverage pass", "reviewer", "reviewer", "coverage pass"], "live sessions in event order, then the archived ones");
+  // A display id still outranks the pass label, and a pass that is not marked has none.
+  assert.equal(workflowSessions([start("s3", { coveragePass: true, displayId: "F-1" })], [])[0].label, "F-1");
+  assert.equal(coveragePassLabel({ coveragePass: false }), undefined);
+  assert.equal(coveragePassLabel(undefined), undefined);
+});
+
+test("rounds name their kind, and failed slices surface in round order and one line each (ADR 0027)", async () => {
+  const { roundKind, failedSliceRounds, sliceFailureLines } = await import("../../web/src/lib/live-projection.ts");
+  assert.equal(roundKind({ coveragePass: true }), "coverage pass");
+  assert.equal(roundKind({ slices: { total: 13, failed: [] } }), "13 slices");
+  assert.equal(roundKind({ slices: { total: 13, failed: [3, 7] } }), "13 slices · 2 not reviewed");
+  assert.equal(roundKind({}), undefined);
+
+  // Fixture shapes from tests/integration/slices-cli.test.js and slice-fanout.test.js.
+  assert.deepEqual(failedSliceRounds([
+    { round: 1, candidates: 4, fresh: 2, confirmed: 1, rejected: 0, uncertain: 0, slices: { total: 13, failed: [3, 7] }, summary: "fan-out" },
+    { round: 2, candidates: 0, fresh: 0, confirmed: 0, rejected: 0, uncertain: 0, coveragePass: true, summary: "pass" },
+    { round: 3, candidates: 0, fresh: 0, confirmed: 0, rejected: 0, uncertain: 0, slices: { total: 4, failed: [] }, summary: "clean" },
+  ]), [{ round: 1, total: 13, failed: [3, 7] }]);
+
+  const lines = sliceFailureLines([
+    { slice: 2, files: ["src/f02.ts", "src/f03.ts"], error: "reviewer did not call finish_round; round incomplete", unreadHunks: 0 },
+    { slice: 5, files: ["src/f08.ts"], error: "not started: token budget exhausted (max tokens)", unreadHunks: 3 },
+  ]);
+  assert.equal(lines[0], "slice 2 not reviewed (src/f02.ts, src/f03.ts): reviewer did not call finish_round; round incomplete — its diff reached coverage passes or other sessions' reads only; no session reviewed it as its own");
+  assert.equal(lines[1], "slice 5 not reviewed (src/f08.ts): not started: token budget exhausted (max tokens) — 3 hunk(s) of its diff reached no session");
+  assert.deepEqual(sliceFailureLines([]), []);
+});
+
+test("stageProgress skips info lines so retries and announcements keep the stage label", async () => {
+  const { stageProgress } = await import("../../web/src/lib/live-projection.ts");
+  const progress = (phase, message, seq) => ({ ...base, seq, kind: "progress", phase, message });
+  const events = [
+    progress("round-start", "review round 1", 1),
+    progress("info", "slice fan-out: 12 reviewed file(s) → 13 slice(s)", 2),
+    progress("info", "model request in reviewer session failed; retry 1 of 5 in 10s: rate limit", 3),
+    progress("verify", "verifying F-101", 4),
+    progress("info", "coverage pass 1: delivering 2 unread diff hunk(s) across 1 file(s)", 5),
+  ];
+  assert.equal(stageProgress(events)?.phase, "verify", "the newest non-info stage wins");
+  assert.equal(stageProgress([progress("info", "retry 2 of 5 in 20s: rate limit", 1)])?.phase, undefined, "only narration means no stage");
+  assert.equal(stageProgress(null), undefined);
+  assert.equal(stageProgress([]), undefined);
+});

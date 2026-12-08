@@ -1460,6 +1460,10 @@ test("findIssues: the pass's transcript and session ref carry their own name (co
     const factory = new FakeSessionFactory({
       reviewerScript: async (tool) => { await finishUntilAccepted(tool); },
     });
+    // The live session-start events carry the same mark as the manifest ref (ADR 0025).
+    const { onRunEvent } = await import("../../dist/observability/run-events.js");
+    const liveEvents = [];
+    const unsubscribe = onRunEvent((event) => liveEvents.push(event));
     const review = await start(repo, factory, { maxRounds: 1 });
     try {
     const outcome = await review.done;
@@ -1476,7 +1480,11 @@ test("findIssues: the pass's transcript and session ref carry their own name (co
     assert.equal(manifest.rounds[1].coveragePass, true);
     assert.equal(manifest.status, "completed");
     assert.equal(manifest.changeCoverage.hunksCovered, 1);
+    const starts = liveEvents.filter((event) => event.kind === "session-start");
+    assert.deepEqual(starts.map(({ coveragePass }) => coveragePass), [undefined, true]);
+    assert.equal("coveragePass" in starts[0], false, "the discovery session's start keeps its shape");
     } finally {
+      unsubscribe();
       review.cleanup();
     }
   } finally {

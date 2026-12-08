@@ -252,3 +252,22 @@ test("session events carry a slice session's position, the slice count and the r
     unsubscribe();
   }
 });
+
+test("session events carry the coverage pass mark (ADR 0025)", () => {
+  const received = [];
+  const sink = createRunEventSink("run-pass", "proj-1");
+  const unsubscribe = onRunEvent((event) => received.push(event));
+  try {
+    sink.session({ sessionKind: "reviewer", role: "code reviewer", round: 2, coveragePass: true }).sessionStarted("prompt");
+    sink.session({ sessionKind: "reviewer", role: "code reviewer", round: 2 }).sessionStarted("prompt");
+    const starts = received.filter((event) => event.kind === "session-start");
+    assert.deepEqual(starts.map(({ coveragePass }) => coveragePass), [true, undefined]);
+    assert.equal("coveragePass" in starts[1], false, "a discovery session's start keeps its shape");
+    // A session that never started still tombstones with its mark.
+    sink.session({ sessionKind: "reviewer", role: "code reviewer", coveragePass: true }).sessionEnded("factory failed");
+    const tombstone = received.filter((event) => event.kind === "session-start").at(-1);
+    assert.equal(tombstone.coveragePass, true);
+  } finally {
+    unsubscribe();
+  }
+});

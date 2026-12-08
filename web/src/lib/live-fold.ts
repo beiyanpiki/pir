@@ -23,6 +23,8 @@ export interface DerivedSession {
   attempt?: number;
   displayId?: string;
   angle?: string;
+  /** ADR 0025: a coverage pass session — it delivers still-unread diff hunks inline. */
+  coveragePass?: boolean;
   /** ADR 0027: a slice session's 1-based position among the change's slices, and whether it is the retry of a slice whose first session failed. */
   slice?: number;
   sliceTotal?: number;
@@ -124,6 +126,7 @@ export function createLiveFold(): LiveFold {
             ...(event.attempt !== undefined ? { attempt: event.attempt } : {}),
             ...(event.displayId !== undefined ? { displayId: event.displayId } : {}),
             ...(event.angle !== undefined ? { angle: event.angle } : {}),
+            ...(event.coveragePass !== undefined ? { coveragePass: event.coveragePass } : {}),
             ...(event.slice !== undefined ? { slice: event.slice } : {}),
             ...(event.sliceTotal !== undefined ? { sliceTotal: event.sliceTotal } : {}),
             ...(event.sliceRetry !== undefined ? { sliceRetry: event.sliceRetry } : {}),

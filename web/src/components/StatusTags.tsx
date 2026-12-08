@@ -8,6 +8,8 @@ import {
   SyncOutlined,
 } from "@ant-design/icons";
 import type { SseStatus } from "../lib/hooks";
+import { roundKind } from "../lib/live-projection";
+import type { RoundInfo } from "../lib/types";
 
 const RUN_STATUS: Record<string, { color: string; label: string; icon: React.ReactNode }> = {
   running: { color: "processing", label: "Running", icon: <SyncOutlined spin /> },
@@ -87,4 +89,12 @@ export function ConnectionIndicator({ status }: { status: SseStatus }) {
       <Badge status={config.status} text={<span className="pir-muted">{config.label}</span>} />
     </Tooltip>
   );
+}
+
+/** ADR 0025/0027: names what kind of round a recorded round was; an ordinary round renders nothing. */
+export function RoundKindTag({ round }: { round: Pick<RoundInfo, "coveragePass" | "slices"> }) {
+  const kind = roundKind(round);
+  if (!kind) return null;
+  const failed = (round.slices?.failed.length ?? 0) > 0;
+  return <Tag color={failed ? "warning" : round.coveragePass ? "cyan" : "blue"}>{kind}</Tag>;
 }

@@ -4,6 +4,7 @@ import {
   blocksFromLive,
   blocksFromTranscript,
   classifyTool,
+  failedResult,
   outcomeTitle,
   toolHint,
 } from "../../web/src/lib/workflow-timeline.ts";
@@ -72,9 +73,62 @@ test("live blocks carry streaming and tool status", () => {
 test("tool rows carry a user-facing target and outcome summary", () => {
   assert.equal(toolHint({ name: "read_code", args: { path: "web/src/App.tsx" } }), "web/src/App.tsx");
   assert.equal(toolHint({ name: "search_text", args: { query: "sessionAnchor" } }), "sessionAnchor");
+  // A find_* row names the symbol it looked up; the optional file narrow is
+  // secondary (ADR 0026's file parameter must not crowd the symbol out).
+  assert.equal(toolHint({ name: "find_callers", args: { symbol: "Foo.bar", file: "src/a.ts" } }), "Foo.bar");
+  assert.equal(toolHint({ name: "find_symbol", args: { query: "Foo", file: "src/a.ts" } }), "Foo");
   assert.equal(outcomeTitle({ name: "record_candidate", args: { title: "Off-by-one" } }), "Candidate: Off-by-one");
   assert.equal(outcomeTitle({ name: "submit_verdict", args: { verdict: "confirmed" } }), "Verdict: confirmed");
   assert.equal(outcomeTitle({ name: "finish_round", args: { summary: "Round complete" } }), "Round finished: Round complete");
+  // A settled success with its result present keeps the success titles.
+  assert.equal(outcomeTitle({ name: "finish_round", args: { summary: "Round complete" }, result: { text: "Round complete.", isError: false } }), "Round finished: Round complete");
+});
+
+test("a refusal travels as plain ERROR text and counts as failed although isError stays false", () => {
+  // finish_round's read guard refuses exactly like this (ADR 0025/0027; seen
+  // verbatim in real slice transcripts with isError: false).
+  assert.equal(failedResult({ text: "ERROR: Slice 3 incomplete: the new-side regions of delivered hunks in these files were not read at head in this session: a.ts. Read each region with read_code (revision head), then call finish_round again.", isError: false }), true);
+  // The review tools' validation errors name the tool: `ERROR (<tool>): …`.
+  assert.equal(failedResult({ text: "ERROR (find_symbol): no such symbol", isError: false }), true);
+  assert.equal(failedResult({ text: "anything", isError: true }), true);
+  // Anchored at the start: read_code's not-found notice follows a provenance
+  // line, so it stays information rather than a failed call.
+  assert.equal(failedResult({ text: 'snapshot: revision=head commit=h path="a.ts"\nERROR: file not found at this snapshot; request the actual old/new path explicitly for deletes or renames.', isError: false }), false);
+  assert.equal(failedResult({ text: "Round complete.", isError: false }), false);
+  assert.equal(failedResult(undefined), false);
+});
+
+test("a refused outcome names what did not happen, not a completed artifact", () => {
+  assert.equal(
+    outcomeTitle({
+      name: "finish_round", args: { summary: "Read every delivered hunk." },
+      result: { text: "ERROR: Coverage pass incomplete: the delivered regions were not read at head: a.ts.", isError: false },
+    }),
+    "Round not finished: Coverage pass incomplete: the delivered regions were not read at head: a.ts.",
+  );
+  assert.equal(
+    outcomeTitle({
+      name: "submit_verdict", args: { verdict: "confirmed" },
+      result: { text: "ERROR: the rationale cites no pinned-read path", isError: false },
+    }),
+    "Verdict not submitted: the rationale cites no pinned-read path",
+  );
+  // record_candidate's anchor-mismatch refusal, with the ERROR prefix dropped
+  // for display.
+  assert.equal(
+    outcomeTitle({
+      name: "record_candidate", args: { title: "Off-by-one" },
+      result: { text: "ERROR: Anchor excerpt was not found in docs/for-llm.md at head: copy the snippet verbatim from the pinned file, or omit excerpt to use the supplied line numbers.", isError: false },
+    }),
+    "Candidate not recorded: Anchor excerpt was not found in docs/for-llm.md at head: copy the snippet verbatim from the pinned file, or omit excerpt to use the supplied line numbers.",
+  );
+  // A real read-guard refusal is longer than the hint bound: cut, not swallowed.
+  const round = outcomeTitle({
+    name: "finish_round", args: { summary: "Read every delivered hunk." },
+    result: { text: "ERROR: Slice 3 incomplete: the new-side regions of delivered hunks in these files were not read at head in this session: a.ts, b.ts. Read each region with read_code (revision head), then call finish_round again.", isError: false },
+  });
+  assert.ok(round.startsWith("Round not finished: Slice 3 incomplete: the new-side regions"), round);
+  assert.ok(round.endsWith("…"), "a long reason is cut, not swallowed");
 });
 
 test("consecutive same-category tools keep their order inside one block", () => {

@@ -30,6 +30,8 @@ Two earlier decisions shape the answer. [ADR 0011](0011-deferred-and-rejected-di
 
 **No new knobs.** The two bounds are internal constants, not flags. The forced coverage round, its focus entry and `forcedCoverageRoundUsed` are removed. Each pass round and its session ref carry `coveragePass: true`, its transcript is `reviewer-rN-coverage.json`, and progress reports `coverage pass N: delivering K unread diff hunk(s) across F file(s) (B of T unread)`.
 
+Dated note (2026-12-08): the pass's live `session-start` run event carries `coveragePass: true` as well, mirroring how ADR 0027 put the slice fields on the live session — the manifest and session refs above are unchanged, and the web timeline labels the pass session from either source.
+
 ## Consequences
 
 - One fresh, bounded session per chunk. A pass costs its prompt plus at most about 6,000 tokens of diff; a change with N chunks costs N sessions, and nothing at all when discovery already covered the diff.

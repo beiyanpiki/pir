@@ -1,5 +1,6 @@
 import { Alert, Tag, Typography } from "antd";
 import { parseDiff } from "../lib/diff-parse";
+import { failedResult } from "../lib/workflow-timeline";
 import { DiffView } from "./DiffView";
 
 function prettyArgs(args: unknown): string {
@@ -28,7 +29,10 @@ export function ToolResultView({ name, args, result, running = false }: {
   running?: boolean;
 }) {
   const argText = prettyArgs(args);
-  const diffFiles = result && !result.isError ? parseDiff(result.text) : [];
+  // pir's refusals travel as plain ERROR text with isError false; they are
+  // failures for display exactly like a flagged one.
+  const failed = failedResult(result);
+  const diffFiles = result && !failed ? parseDiff(result.text) : [];
   const isDiff = diffFiles.length > 0 && /change|diff/i.test(name);
   return (
     <div>
@@ -39,9 +43,9 @@ export function ToolResultView({ name, args, result, running = false }: {
         </details>
       )}
       {!result && <Typography.Text type="secondary">{running ? "Running…" : "No result recorded for this tool call."}</Typography.Text>}
-      {result?.isError && <Alert type="error" showIcon title="Tool call failed" description={<pre className="pir-code-block" style={{ marginTop: 8 }}>{result.text}</pre>} />}
-      {result && !result.isError && isDiff && <DiffView files={diffFiles} />}
-      {result && !result.isError && !isDiff && (
+      {failed && result && <Alert type="error" showIcon title="Tool call failed" description={<pre className="pir-code-block" style={{ marginTop: 8 }}>{result.text}</pre>} />}
+      {result && !failed && isDiff && <DiffView files={diffFiles} />}
+      {result && !failed && !isDiff && (
         <pre className="pir-code-block">{result.text.length > 40_000 ? `${result.text.slice(0, 40_000)}\n… truncated by the interface` : result.text}</pre>
       )}
       {result?.truncated && <div className="pir-muted" style={{ marginTop: 4, fontSize: 12 }}><Tag>truncated</Tag> The server truncated this tool result.</div>}

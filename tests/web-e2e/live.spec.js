@@ -143,3 +143,53 @@ test("a live failed tool opens its error output by itself", async ({ page }) => 
   await expect(row).toHaveClass(/is-error/);
   await expect(row.locator(".wf-tool-body")).toContainText("ENOENT");
 });
+
+test("a refused finish_round is a failed call although isError stays false", async ({ page }) => {
+  await page.goto(`runs/${projectA}/${liveRun}?tab=workflow`);
+  await expect(page.getByText("No review sessions recorded for this run")).toBeVisible();
+
+  // pir's tool boundary answers the read guard's refusal as plain text with
+  // the error flag unset; the timeline must not read it as a finished round.
+  send(0, { kind: "session-start", seq: 1, ts: Date.now(), runId: liveRun, projectId: projectA, sessionId: "refuse-session", sessionKind: "reviewer", role: "code reviewer", model: "fixture/model", round: 2, prompt: "Coverage pass." });
+  await expect(page.locator(".wf-session")).toHaveCount(1);
+  send(0, { kind: "session-block", seq: 2, ts: Date.now(), runId: liveRun, projectId: projectA, sessionId: "refuse-session", block: { type: "toolCall", id: "refuse-call", name: "finish_round", arguments: { summary: "Read every delivered hunk.", needsMoreRounds: false } } });
+  send(0, { kind: "session-tool-result", seq: 3, ts: Date.now(), runId: liveRun, projectId: projectA, sessionId: "refuse-session", toolCallId: "refuse-call", name: "finish_round", isError: false, result: "ERROR: Coverage pass incomplete: the new-side regions of delivered hunks in these files were not read at head in this session: a.ts. Read each region with read_code (revision head), then call finish_round again.", truncated: false });
+
+  const row = page.locator(".wf-tool").first();
+  await expect(row).toHaveClass(/is-error/);
+  await expect(row.locator(".wf-tool-hint")).toContainText("Round not finished: Coverage pass incomplete");
+  await expect(row.locator(".wf-tool-body")).toContainText("read_code (revision head)");
+});
+
+test("a live coverage pass session is labelled in the rail and the canvas", async ({ page }) => {
+  await page.goto(`runs/${projectA}/${liveRun}?tab=workflow`);
+  await expect(page.getByText("No review sessions recorded for this run")).toBeVisible();
+
+  send(0, { kind: "session-start", seq: 1, ts: Date.now(), runId: liveRun, projectId: projectA, sessionId: "pass-session", sessionKind: "reviewer", role: "code reviewer", model: "fixture/model", round: 2, coveragePass: true, prompt: "Coverage pass 1." });
+  await expect(page.locator(".wf-session")).toHaveCount(1);
+  await expect(page.locator(".wf-session-label")).toHaveText("coverage pass");
+  await expect(page.locator(".wf-subline")).toContainText("coverage pass");
+});
+
+test("a live round whose slices did not complete names them", async ({ page }) => {
+  await page.goto(`runs/${projectA}/${liveRun}?tab=overview`);
+  // Wait for the observation stream to attach before publishing.
+  await expect(page.getByRole("heading", { name: "Review in progress" })).toBeVisible();
+  await expect(page.getByText("Live", { exact: true }).first()).toBeVisible();
+  send(0, { kind: "progress", seq: 1, ts: Date.now(), runId: liveRun, projectId: projectA, phase: "round-end", round: 1, message: "round 1: 2 new, 1 confirmed, 0 rejected, 0 uncertain, 1 pending", roundInfo: { round: 1, candidates: 4, fresh: 2, confirmed: 1, rejected: 0, uncertain: 0, pending: 1, slices: { total: 13, failed: [3, 7] }, summary: "slice fan-out" } });
+  await expect(page.getByText("Some slices of this change were not reviewed")).toBeVisible();
+  await expect(page.getByText("round 1: 2 of 13 slices did not complete (3, 7)")).toBeVisible();
+});
+
+test("an info progress line does not replace the stage headline", async ({ page }) => {
+  await page.goto(`runs/${projectA}/${liveRun}?tab=overview`);
+  // Wait for the observation stream to attach before publishing.
+  await expect(page.getByRole("heading", { name: "Review in progress" })).toBeVisible();
+  await expect(page.getByText("Live", { exact: true }).first()).toBeVisible();
+  send(0, { kind: "progress", seq: 1, ts: Date.now(), runId: liveRun, projectId: projectA, phase: "verify", round: 1, message: "Verifying F-101" });
+  send(0, { kind: "progress", seq: 2, ts: Date.now(), runId: liveRun, projectId: projectA, phase: "info", message: "model request in reviewer session failed; retry 1 of 5 in 10s: rate limit" });
+  await expect(page.getByRole("heading", { name: "In progress · verify" })).toBeVisible();
+  // The retry line is narration: it shows in the summary and Recent activity, never the headline.
+  await expect(page.getByText("retry 1 of 5 in 10s").first()).toBeVisible();
+  await expect(page.getByRole("heading", { name: "In progress · info" })).toHaveCount(0);
+});

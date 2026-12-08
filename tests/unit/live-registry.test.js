@@ -373,3 +373,17 @@ test("a slice session's position, the slice count and the retry marker reach the
     registry.dispose();
   }
 });
+
+test("a coverage pass session's mark reaches the live session state (ADR 0025)", () => {
+  const registry = new LiveRegistry({ maxBufferedChars: 10_000, endedRunGraceMs: 60_000, pruneIntervalMs: 60_000 });
+  try {
+    emitRunEventForTest(runStart("S"));
+    emitRunEventForTest({ ...sessionStart("S", "s1", "coverage pass prompt"), coveragePass: true });
+    emitRunEventForTest(sessionStart("S", "s2", "discovery prompt"));
+    const sessions = registry.snapshot("S").sessions;
+    assert.deepEqual(sessions.map(({ coveragePass }) => coveragePass), [true, undefined]);
+    assert.equal("coveragePass" in sessions[1], false, "a discovery session keeps its shape");
+  } finally {
+    registry.dispose();
+  }
+});

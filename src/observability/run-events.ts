@@ -63,6 +63,8 @@ export type RunEvent =
       attempt?: number;
       displayId?: string;
       angle?: string;
+      /** ADR 0025: this reviewer session is a coverage pass, delivering still-unread diff hunks inline. */
+      coveragePass?: true;
       /** ADR 0027: this reviewer session is one slice of a large change (1-based), how many slices the change was split into, and whether it is the retry of a slice whose first session failed. */
       slice?: number;
       sliceTotal?: number;
@@ -257,6 +259,8 @@ export interface SessionMeta {
   displayId?: string;
   /** Angle fan-out: the specialized finder angle this reviewer session runs as. */
   angle?: string;
+  /** ADR 0025: this reviewer session is a coverage pass, delivering still-unread diff hunks inline. */
+  coveragePass?: true;
   /** ADR 0027: this reviewer session is one slice of a large change (1-based), how many slices the change was split into, and whether it is the retry of a slice whose first session failed. */
   slice?: number;
   sliceTotal?: number;
@@ -418,6 +422,7 @@ export function createRunEventSink(
             ...(meta.attempt !== undefined ? { attempt: meta.attempt } : {}),
             ...(meta.displayId !== undefined ? { displayId: meta.displayId } : {}),
             ...(meta.angle !== undefined ? { angle: meta.angle } : {}),
+            ...(meta.coveragePass !== undefined ? { coveragePass: meta.coveragePass } : {}),
             ...(meta.slice !== undefined ? { slice: meta.slice } : {}),
             ...(meta.sliceTotal !== undefined ? { sliceTotal: meta.sliceTotal } : {}),
             ...(meta.sliceRetry !== undefined ? { sliceRetry: meta.sliceRetry } : {}),
@@ -530,6 +535,7 @@ export function createRunEventSink(
               ...(meta.attempt !== undefined ? { attempt: meta.attempt } : {}),
               ...(meta.displayId !== undefined ? { displayId: meta.displayId } : {}),
               ...(meta.angle !== undefined ? { angle: meta.angle } : {}),
+              ...(meta.coveragePass !== undefined ? { coveragePass: meta.coveragePass } : {}),
               ...(meta.slice !== undefined ? { slice: meta.slice } : {}),
               ...(meta.sliceTotal !== undefined ? { sliceTotal: meta.sliceTotal } : {}),
               ...(meta.sliceRetry !== undefined ? { sliceRetry: meta.sliceRetry } : {}),
