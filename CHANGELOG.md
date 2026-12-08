@@ -23,7 +23,7 @@ Set `PIR_CODEGRAPH=1` on review servers. The structural map and coupling-aware s
 
 分片会话与 coverage pass 不计入 `--max-rounds`：大改动的审查会话更多（本轮实测 11–14 个）、token 约为单会话的 1.5–2 倍（九成以上为缓存读取）。审查阶段通常更短，但验证默认串行、在发现多时会成为耗时大头——需要压缩总时长就调高 `--verify-concurrency`（默认 1）。
 
-默认 `--max-findings 10` 不变，但分片审查更容易在上限处停止并留下未验证候选，运行随之标记 `incomplete`；依赖 `incomplete` 或要求验证全部发现的门禁应调高该值或传 `unlimited`（webhook 侧为 `defaults.maxFindings`）。个别分片重试两次仍失败不再使整个审查失败：其未覆盖部分仍由 coverage pass 送达，`sliceFailures`（含 `unreadHunks`）出现在结果与 manifest 中；只有全部分片失败才使审查失败。重试等待计入真实时间，运行可能超出显式 wall-clock 预算约一个重试周期（单次模型调用最多约 190 秒，分片重试叠加后最多约 380 秒）。
+默认 `--max-findings 10` 不变，但分片审查更容易在上限处停止并留下未验证候选，运行随之标记 `incomplete`；依赖 `incomplete` 或要求验证全部发现的门禁应调高该值或传 `unlimited`（webhook 侧为 `defaults.maxFindings`）。个别分片首次失败后会用新会话重试一次，仍失败则记录为分片失败而不使整个审查失败：其未覆盖部分仍由 coverage pass 送达，`sliceFailures`（含 `unreadHunks`）出现在结果与 manifest 中；只有全部分片失败才使审查失败。重试等待计入真实时间，运行可能超出显式 wall-clock 预算约一个重试周期（单次模型调用最多约 190 秒，分片重试叠加后最多约 380 秒）。
 
 ## v0.9.0 - 2026-11-26
 
