@@ -3,7 +3,7 @@ import { Prompts } from "@ant-design/x";
 import { ArrowRightOutlined, BulbOutlined, ClockCircleOutlined, FieldTimeOutlined, SafetyCertificateOutlined } from "@ant-design/icons";
 import { SEVERITY_ORDER, fmtCost, fmtCount, fmtDuration, fmtTime, relTime } from "../lib/format";
 import type { CoverageView, RunDetail, RunEvent } from "../lib/types";
-import { FindingStatusTag, ModeTag, SeverityTag, VerdictTag } from "./StatusTags";
+import { FindingStatusTag, ModeTag, RoundKindTag, SeverityTag, VerdictTag } from "./StatusTags";
 
 function coveragePercent(coverage: CoverageView | null | undefined): number | null {
   if (!coverage?.available) return null;
@@ -182,7 +182,7 @@ export function RunOverview({
               items={roundActivity.map((round) => ({
                 content: (
                   <div>
-                    <Space size={6} wrap><Tag>Round {round.round}</Tag><span className="pir-muted">{round.confirmed} confirmed · {round.rejected} rejected · {round.uncertain} uncertain</span></Space>
+                    <Space size={6} wrap><Tag>Round {round.round}</Tag><RoundKindTag round={round} /><span className="pir-muted">{round.confirmed} confirmed · {round.rejected} rejected · {round.uncertain} uncertain</span></Space>
                     <div>{round.summary}</div>
                   </div>
                 ),

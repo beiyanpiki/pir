@@ -170,3 +170,13 @@ test("a live coverage pass session is labelled in the rail and the canvas", asyn
   await expect(page.locator(".wf-session-label")).toHaveText("coverage pass");
   await expect(page.locator(".wf-subline")).toContainText("coverage pass");
 });
+
+test("a live round whose slices did not complete names them", async ({ page }) => {
+  await page.goto(`runs/${projectA}/${liveRun}?tab=overview`);
+  // Wait for the observation stream to attach before publishing.
+  await expect(page.getByRole("heading", { name: "Review in progress" })).toBeVisible();
+  await expect(page.getByText("Live", { exact: true }).first()).toBeVisible();
+  send(0, { kind: "progress", seq: 1, ts: Date.now(), runId: liveRun, projectId: projectA, phase: "round-end", round: 1, message: "round 1: 2 new, 1 confirmed, 0 rejected, 0 uncertain, 1 pending", roundInfo: { round: 1, candidates: 4, fresh: 2, confirmed: 1, rejected: 0, uncertain: 0, pending: 1, slices: { total: 13, failed: [3, 7] }, summary: "slice fan-out" } });
+  await expect(page.getByText("Some slices of this change were not reviewed")).toBeVisible();
+  await expect(page.getByText("round 1: 2 of 13 slices did not complete (3, 7)")).toBeVisible();
+});

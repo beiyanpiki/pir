@@ -32,6 +32,7 @@ import { FindingsPanel } from "../components/FindingsPanel";
 import { WorkflowPanel } from "../components/WorkflowPanel";
 import { CoveragePanel } from "../components/CoveragePanel";
 import { RunDetailsPanel } from "../components/RunDetailsPanel";
+import { SliceFailuresAlert } from "../components/SliceFailuresAlert";
 
 const TABS = ["overview", "findings", "workflow", "coverage", "details"] as const;
 type Tab = (typeof TABS)[number];
@@ -227,6 +228,7 @@ export function RunDetailPage() {
       {projection.end?.status === "incomplete" && (
         <Alert type="warning" showIcon style={{ marginBottom: 12 }} title="This review stopped before completion" description={`Stop reason: ${projection.end.stoppedBecause || "not recorded"}. Confirmed findings remain valid; pending candidates and unread coverage are not a clean result.`} />
       )}
+      <SliceFailuresAlert detail={projectedDetail} rounds={projection.rounds} />
 
       <Tabs
         activeKey={tab}

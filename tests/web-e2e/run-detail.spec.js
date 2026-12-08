@@ -163,3 +163,31 @@ test("a persisted coverage pass session is labelled in the rail", async ({ page 
   await page.locator(".wf-session").filter({ hasText: "coverage pass" }).click();
   await expect(page.locator(".wf-title")).toHaveText("coverage pass");
 });
+
+test("a manifest's slice failures are named one line each and the rounds table names the fan-out", async ({ page }) => {
+  await page.route("**/api/runs/*/*", (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.split("/").length > 5) return route.fallback();
+    route.fulfill({ json: detail(runA, {
+      manifest: {
+        schemaVersion: 1, runId: runA, projectId: projectA, mode: "change", status: "incomplete",
+        base: "c".repeat(40), head: "d".repeat(40), model: "fixture/model", startedAt: 1, finishedAt: 2,
+        stoppedBecause: "reviewer signaled completion", incomplete: true, maxFindings: null,
+        rounds: [{ round: 1, candidates: 4, fresh: 2, confirmed: 1, rejected: 0, uncertain: 0, slices: { total: 13, failed: [2, 5] }, summary: "slice fan-out" }],
+        plugins: [], sessions: [], durationMs: 1, estimatedTokens: 0,
+        sliceFailures: [
+          { slice: 2, files: ["src/f02.ts", "src/f03.ts"], error: "reviewer did not call finish_round; round incomplete", unreadHunks: 0 },
+          { slice: 5, files: ["src/f08.ts"], error: "not started: token budget exhausted (max tokens)", unreadHunks: 3 },
+        ],
+      },
+    }) });
+  });
+  await page.goto(`runs/${projectA}/${runA}?tab=overview`);
+  await expect(page.getByText("Some slices of this change were not reviewed")).toBeVisible();
+  await expect(page.getByText("slice 2 not reviewed (src/f02.ts, src/f03.ts): reviewer did not call finish_round; round incomplete — its diff reached coverage passes or other sessions' reads only; no session reviewed it as its own")).toBeVisible();
+  await expect(page.getByText(/3 hunk\(s\) of its diff reached no session/)).toBeVisible();
+
+  await page.getByRole("tab", { name: "Details" }).click();
+  const roundsCard = page.locator(".ant-card").filter({ hasText: "Rounds" });
+  await expect(roundsCard.locator(".ant-table-row").first()).toContainText("13 slices · 2 not reviewed");
+});

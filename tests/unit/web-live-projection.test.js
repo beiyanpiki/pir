@@ -103,3 +103,26 @@ test("a coverage pass session is labelled coverage pass — from its live start 
   assert.equal(coveragePassLabel({ coveragePass: false }), undefined);
   assert.equal(coveragePassLabel(undefined), undefined);
 });
+
+test("rounds name their kind, and failed slices surface in round order and one line each (ADR 0027)", async () => {
+  const { roundKind, failedSliceRounds, sliceFailureLines } = await import("../../web/src/lib/live-projection.ts");
+  assert.equal(roundKind({ coveragePass: true }), "coverage pass");
+  assert.equal(roundKind({ slices: { total: 13, failed: [] } }), "13 slices");
+  assert.equal(roundKind({ slices: { total: 13, failed: [3, 7] } }), "13 slices · 2 not reviewed");
+  assert.equal(roundKind({}), undefined);
+
+  // Fixture shapes from tests/integration/slices-cli.test.js and slice-fanout.test.js.
+  assert.deepEqual(failedSliceRounds([
+    { round: 1, candidates: 4, fresh: 2, confirmed: 1, rejected: 0, uncertain: 0, slices: { total: 13, failed: [3, 7] }, summary: "fan-out" },
+    { round: 2, candidates: 0, fresh: 0, confirmed: 0, rejected: 0, uncertain: 0, coveragePass: true, summary: "pass" },
+    { round: 3, candidates: 0, fresh: 0, confirmed: 0, rejected: 0, uncertain: 0, slices: { total: 4, failed: [] }, summary: "clean" },
+  ]), [{ round: 1, total: 13, failed: [3, 7] }]);
+
+  const lines = sliceFailureLines([
+    { slice: 2, files: ["src/f02.ts", "src/f03.ts"], error: "reviewer did not call finish_round; round incomplete", unreadHunks: 0 },
+    { slice: 5, files: ["src/f08.ts"], error: "not started: token budget exhausted (max tokens)", unreadHunks: 3 },
+  ]);
+  assert.equal(lines[0], "slice 2 not reviewed (src/f02.ts, src/f03.ts): reviewer did not call finish_round; round incomplete — its diff reached coverage passes or other sessions' reads only; no session reviewed it as its own");
+  assert.equal(lines[1], "slice 5 not reviewed (src/f08.ts): not started: token budget exhausted (max tokens) — 3 hunk(s) of its diff reached no session");
+  assert.deepEqual(sliceFailureLines([]), []);
+});

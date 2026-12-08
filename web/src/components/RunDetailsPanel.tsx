@@ -5,7 +5,7 @@ import { downloadText } from "../lib/api";
 import { fmtCost, fmtCount, fmtDuration, fmtTime } from "../lib/format";
 import type { CoverageView, RunDetail, RunManifest, RoundInfo } from "../lib/types";
 import { CopyButton } from "./CopyButton";
-import { ModeTag, RunStatusTag, VerdictTag } from "./StatusTags";
+import { ModeTag, RoundKindTag, RunStatusTag, VerdictTag } from "./StatusTags";
 
 export function RunDetailsPanel({ detail, coverage }: { detail: RunDetail; coverage: CoverageView | null }) {
   const { run, manifest } = detail;
@@ -13,6 +13,7 @@ export function RunDetailsPanel({ detail, coverage }: { detail: RunDetail; cover
 
   const roundColumns: ColumnsType<RoundInfo> = [
     { title: "Round", dataIndex: "round", key: "round", width: 80, render: (value: number) => <Tag>R{value}</Tag> },
+    { title: "Kind", key: "kind", width: 170, render: (_value, round) => <RoundKindTag round={round} /> },
     { title: "Candidates", dataIndex: "candidates", key: "candidates", width: 110 },
     { title: "Confirmed", dataIndex: "confirmed", key: "confirmed", width: 110 },
     { title: "Rejected", dataIndex: "rejected", key: "rejected", width: 100 },
