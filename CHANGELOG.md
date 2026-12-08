@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+## v0.10.0 - 2026-12-08
+
+### Highlights
+
+- Large changes now fan review round 1 out over deterministic slices of the diff (ADR 0027): one reviewer session per slice, each slice's diff delivered inline in its prompt, up to 16 slices with 4 sessions at a time. On by default; `--slices off` restores the single-session review. On two historical PRs (34 and 66 files) the fan-out reached full hunk coverage in round 1 — the single-session review needed 3–4 follow-up passes — and confirmed roughly twice as many real defects, at 1.5–2× the tokens.
+- Coverage passes (ADR 0025): when discovery ends with diff hunks no session read, the supervisor delivers them inline in fresh reviewer sessions until every hunk of the change is covered — continuing a hunk larger than one pass at line granularity. `get_change` listings that inline a hunk's whole body count as covered reads. Coverage reported to merge gates is now complete by construction, not by the reviewer's diligence.
+- Reviewers receive a structural map of the change (ADR 0026): which definitions each changed file touches and who calls them at which line, read from the CodeGraph index, plus file-narrowed symbol queries and call-site lines.
+- Transient provider errors are retried (ADR 0028): rate limits, overloads and 5xx back off up to five times per model call (10/20/40/60/60 s, ≤190 s per call); quota and billing limits still fail fast. Every retry prints one bounded progress line.
+- `find` has no default token ceiling (ADR 0006 amendment): runs are bounded by rounds, the findings cap and explicit budgets only. `defaults.maxTokens` in `gitea.json` bounds webhook reviews on demand.
+- Refactor: the parallel fan-out mechanics (worker pool, budget charge, evidence replay, id maps, failure merge) moved into one runner shared by the angle and slice fan-outs.
+
+### Upgrade notes
+
+Set `PIR_CODEGRAPH=1` on review servers. The structural map and coupling-aware slicing read the CodeGraph index; without it, reviews run unchanged and slices follow path order only. The Docker image bundles CodeGraph 1.6.4; a review worktree needs an index at the repository root (`codegraph index <path>`) for either feature to engage.
+
+一次分片审查最多 4 个审查会话并行，多个审查并行时按「同时审查数 × 4」为模型账户预留并发额度（验证会话另计，见 `--verify-concurrency`）。限流由同一账户共享：实测 4 并发安全，7 并发起出现零星 429，8 并发大面积失败——瞬时限流现在会自动退避重试恢复，但吞吐会下降。403/配额与余额类错误仍然立即失败，不重试。
+
+`find` 不再有默认 token 上限：长审查不再被隐式截断。需要给 webhook 审查设上限时，在 `gitea.json` 配 `defaults.maxTokens`（可按仓库覆盖）；CLI 的显式 `--max-tokens` 仍然生效。配额/余额不足依旧快速失败，不受重试影响。
+
+分片会话与 coverage pass 不计入 `--max-rounds`：大改动的审查会话更多（本轮实测 11–14 个）、token 约为单会话的 1.5–2 倍（九成以上为缓存读取）。审查阶段通常更短，但验证默认串行、在发现多时会成为耗时大头——需要压缩总时长就调高 `--verify-concurrency`（默认 1）。
+
+默认 `--max-findings 10` 不变，但分片审查更容易在上限处停止并留下未验证候选，运行随之标记 `incomplete`；依赖 `incomplete` 或要求验证全部发现的门禁应调高该值或传 `unlimited`（webhook 侧为 `defaults.maxFindings`）。个别分片首次失败后会用新会话重试一次，仍失败则记录为分片失败而不使整个审查失败：其未覆盖部分仍由 coverage pass 送达，`sliceFailures`（含 `unreadHunks`）出现在结果与 manifest 中；只有全部分片失败才使审查失败。重试等待计入真实时间，运行可能超出显式 wall-clock 预算约一个重试周期（单次模型调用最多约 190 秒，分片重试叠加后最多约 380 秒）。
+
 ## v0.9.0 - 2026-11-26
 
 ### Highlights
