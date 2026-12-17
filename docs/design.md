@@ -129,7 +129,10 @@ and each candidate verification. Its explicit resource loader loads no
 ambient AGENTS files, SYSTEM files, skills, extensions, prompt templates, or
 hooks. Settings are assembled in memory and the built-in tool allowlist
 contains only read operations. The SDK model runtime still reads authorized
-model credentials and selected model/thinking preferences.
+model credentials and selected model/thinking preferences. The SDK appends
+its own `<model>` and `<cwd>` sections after pir's system prompt (since
+1.9.1, with no opt-out); they name the model and working directory and carry
+no instructions, and the session-factory tests pin that section set.
 
 Those settings carry a fixed retry policy (ADR 0028): a model request that fails with a transient provider error is retried at most five times, waiting 10, 20, 40, 60 and 60 seconds, while a quota or billing limit still fails at once. `createReviewSettings` sets it from internal constants — no flag, and no project or global setting changes it — so every session built on the factory has it. The SDK's retry events are reduced in `createRunEventSink` to one bounded progress line per retry, which reaches the caller's progress channel and the run-event bus like any other `info` progress.
 

@@ -51,7 +51,10 @@ export function validateStartupModel(raw: { modelSpec?: unknown; thinking?: unkn
  * buildSystemPromptSections skips its toolSnippets section whenever a custom
  * system prompt is present — since pir always supplies one, the isolated loader
  * must carry the per-tool summary inside pir's own (still SDK-installed)
- * system prompt or the snippets would never reach the model.
+ * system prompt or the snippets would never reach the model. The SDK still
+ * appends its own <model> and <cwd> sections after pir's prompt (since 1.9.1,
+ * unconditionally); they state the model identity and working directory and
+ * carry no instructions.
  */
 export function buildReviewSystemPrompt(systemRole: string, toolSnippets: readonly string[] = []): string {
   const lines = [
