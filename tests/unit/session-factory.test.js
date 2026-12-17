@@ -153,6 +153,15 @@ test("isolated loader ignores malicious global, ancestor and project resources, 
         await session.prompt("Review the supplied change.", { expandPromptTemplates: false });
         assert.equal(prepared[0].role, "system");
         assert.equal(prepared[0].sections.preamble, buildReviewSystemPrompt("code reviewer"));
+        // Since SDK 1.9.1 the prompt assembly appends <model> and <cwd> even
+        // under a custom prompt, with no opt-out; pin exactly that section set
+        // so any further SDK addition fails here instead of reaching reviews.
+        assert.deepEqual(Object.keys(prepared[0].sections), ["preamble", "model", "cwd"]);
+        assert.equal(
+          prepared[0].sections.model,
+          "<model>\nYou are powered by the model Offline test model (id: test-model, provider: offline-test).\n</model>",
+        );
+        assert.equal(prepared[0].sections.cwd, `<cwd>\n${cwd.replace(/\\/g, "/")}\n</cwd>`);
         const user = prepared.find((message) => message.role === "user");
         assert.equal(user.content[0].text, "Review the supplied change.");
       } finally { session.dispose(); }
@@ -209,7 +218,6 @@ test("configuration is explicit, memory-only, read-only, and keeps collector too
   assert.equal(result.terminate, true);
   assert.equal(result.content[0].text, "done");
   assert.equal(options.settingsManager.isProjectTrusted(), false);
-  assert.equal(options.settingsManager.getEnableInstallTelemetry(), false);
   assert.equal(options.settingsManager.getEnableAnalytics(), false);
   assert.equal(options.sessionManager.getSessionFile(), undefined);
   for (const name of ["bash", "powershell", "edit", "write", "unknown"]) {

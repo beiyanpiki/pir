@@ -51,7 +51,10 @@ export function validateStartupModel(raw: { modelSpec?: unknown; thinking?: unkn
  * buildSystemPromptSections skips its toolSnippets section whenever a custom
  * system prompt is present — since pir always supplies one, the isolated loader
  * must carry the per-tool summary inside pir's own (still SDK-installed)
- * system prompt or the snippets would never reach the model.
+ * system prompt or the snippets would never reach the model. The SDK still
+ * appends its own <model> and <cwd> sections after pir's prompt (since 1.9.1,
+ * unconditionally); they state the model identity and working directory and
+ * carry no instructions.
  */
 export function buildReviewSystemPrompt(systemRole: string, toolSnippets: readonly string[] = []): string {
   const lines = [
@@ -110,7 +113,11 @@ const SESSION_MAX_RETRIES = 5;
 const SESSION_RETRY_BASE_DELAY_MS = 10_000;
 const SESSION_RETRY_MAX_DELAY_MS = 60_000;
 
-/** Deterministic, memory-only settings; never merge project or global settings. */
+/**
+ * Deterministic, memory-only settings; never merge project or global settings.
+ * Install telemetry needs no opt-out here: the SDK removed it (and its
+ * setting) in 1.7.0, so there is nothing left to disable.
+ */
 export function createReviewSettings(
   thinkingLevel: SessionThinkingLevel = "medium",
   modelTimeoutMs?: number,
@@ -132,7 +139,6 @@ export function createReviewSettings(
     themes: [],
     enableSkillCommands: false,
     defaultProjectTrust: "never",
-    enableInstallTelemetry: false,
     enableAnalytics: false,
     cacheWarming: "off",
   }, { projectTrusted: false });
@@ -310,7 +316,7 @@ export class PiSessionFactory implements AgentSessionFactory {
       const result = await this.dependencies.createAgentSession(options);
       session = result.session;
       const activeSession = session;
-      // SDK 1.4.0 exposes this on Agent, not CreateAgentSessionOptions. This also
+      // The SDK exposes this on Agent, not CreateAgentSessionOptions. This also
       // serializes builtins; custom collector tools have sequential overrides.
       activeSession.agent.toolExecution = "sequential";
       const calls = createToolCallTracker();
