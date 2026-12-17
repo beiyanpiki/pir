@@ -1,7 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
-import { createTempGitRepo } from "../fixtures/helpers.js";
+import { createTempGitRepo, readWholeDiff } from "../fixtures/helpers.js";
+import { registerReviewCommands } from "../../dist/extension/commands.js";
+
+const usage = { inputTokens: 100, outputTokens: 20, cacheReadTokens: 30, cacheWriteTokens: 10, totalTokens: 160, cost: 0.01, durationMs: 5, toolCalls: 2, repeatedToolCalls: 1 };
 
 /**
  * Load the compiled extension factory with a mock ExtensionAPI — the same
@@ -158,12 +161,101 @@ test("/review-find rejects an invalid --max-findings with the extension parser (
     const { commands } = await loadExtension();
     const ctx = makeCtx(repo.dir);
     // "unlimited" must parse to null (no cap, #57) — the failure mode F-50
-    // pinned is a bare Number() turning it into NaN; the parser's own error
-    // message proves the dedicated parser is on this path.
+    // pinned is a bare Number() turning "unlimited" into NaN; the parser's own
+    // error message proves the dedicated parser is on this path.
     await assert.rejects(
       commands.get("review-find").handler("--max-findings bogus", ctx),
       (error) => /invalid --max-findings: bogus \(positive integer or "unlimited" required\)/.test(error.message),
     );
+  } finally {
+    repo.cleanup();
+  }
+});
+
+// A reviewer that reads the diff and finishes without recording candidates:
+// one complete round, no verifier session, so the run's measured usage is
+// exactly the scripted session's.
+function measuredFindFactory(measured) {
+  return {
+    async createSession(config) {
+      return {
+        prompt: async () => {
+          const readDiff = config.systemRole === "code reviewer";
+          if (readDiff) {
+            const tools = (name) => {
+              const found = config.tools.find((tool) => tool.name === name);
+              assert.ok(found, `missing tool ${name}`);
+              return found;
+            };
+            await readWholeDiff(tools);
+            const finish = config.tools.find((tool) => tool.name === "finish_round");
+            await finish.execute({ summary: "Inspected the diff", nextFocus: [], needsMoreRounds: false });
+          }
+        },
+        getLastAssistantText: () => "done",
+        getLastAssistantError: () => undefined,
+        ...(measured ? { getUsage: () => ({ ...usage }) } : {}),
+        dispose() {},
+      };
+    },
+  };
+}
+
+async function usageFixture(measured, host) {
+  const repo = createTempGitRepo("pir-ext-usage-");
+  repo.write("src/counter.ts", "export const next = (n: number) => n + 1;\n");
+  repo.commit("baseline");
+  repo.write("src/counter.ts", "export const next = (n: number) => n + 2;\n");
+  repo.commit("change");
+  const { createAppContext } = await import("../../dist/app/context.js");
+  const opener = (cwd) => createAppContext(cwd, { noSyncIndex: true, dbPath: path.join(repo.dir, "memory.sqlite"), factory: measuredFindFactory(measured) });
+  const commands = new Map();
+  const pi = {
+    registerCommand: (name, options) => commands.set(name, options),
+    ...(host ?? {}),
+  };
+  registerReviewCommands(pi, { createAppContext: opener });
+  return { repo, commands };
+}
+
+test("/review-find appends one usage record to the host when the run measured usage", async () => {
+  const records = [];
+  const { repo, commands } = await usageFixture(true, { appendUsage: (record) => records.push(record) });
+  try {
+    const ctx = makeCtx(repo.dir);
+    await commands.get("review-find").handler("--model zai-coding-cn/glm-5.3", ctx);
+    assert.equal(records.length, 1, "exactly one record for the whole run");
+    const record = records[0];
+    assert.equal(record.kind, "pir-review");
+    assert.equal(record.provider, "zai-coding-cn");
+    assert.equal(record.model, "glm-5.3");
+    assert.match(record.note, /^find: /);
+    assert.equal(record.usage.totalTokens, 160);
+    assert.equal(record.usage.cost.total, 0.01);
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test("/review-find appends nothing when the sessions report no usage", async () => {
+  const records = [];
+  const { repo, commands } = await usageFixture(false, { appendUsage: (record) => records.push(record) });
+  try {
+    const ctx = makeCtx(repo.dir);
+    await commands.get("review-find").handler("", ctx);
+    assert.equal(records.length, 0);
+    assert.ok(ctx.notifications.some((n) => /review/i.test(n.message)), "the run itself still completes and reports");
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test("/review-find completes on hosts without appendUsage (pi < 1.8.0)", async () => {
+  const { repo, commands } = await usageFixture(true, {});
+  try {
+    const ctx = makeCtx(repo.dir);
+    await commands.get("review-find").handler("", ctx);
+    assert.ok(ctx.notifications.length > 0, "the review ran to completion");
   } finally {
     repo.cleanup();
   }

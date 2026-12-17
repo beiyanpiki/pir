@@ -50,7 +50,10 @@ npm install --global github:beiyanpiki/pir
 
 From a checkout, `npm install --global .` installs the CLI. `pi install .`
 installs the Pi extension and exposes `/review-find`, `/review-audit`,
-`/review-memory`, `/review-feedback`, and `/review-remember`.
+`/review-memory`, `/review-feedback`, and `/review-remember`. On pi 1.8.0 or
+newer, the token and cost usage of the sub-sessions those commands run is
+recorded into the host pi session (`pi.appendUsage`), so its footer and
+session stats include the review's spend; older hosts simply skip it.
 
 ## Choose an execution mode
 

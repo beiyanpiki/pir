@@ -55,6 +55,21 @@ export function inputTokensOf(usage: SessionUsage): number {
   return (usage.inputTokens ?? 0) + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0);
 }
 
+/**
+ * Field-by-field sum of two measured usages (durations and tool-call counters
+ * included); the caller owns the returned object. Budget uses it for its
+ * running total, and callers that aggregate sessions without ceiling
+ * accounting — memory bootstrap, extension usage reporting — reuse it so the
+ * sum semantics stay defined in one place.
+ */
+export function addSessionUsage(target: SessionUsage, addend: SessionUsage): SessionUsage {
+  const sum = { ...target };
+  for (const key of Object.keys(sum) as Array<keyof SessionUsage>) {
+    sum[key] += addend[key];
+  }
+  return sum;
+}
+
 export class Budget {
   private spentTokens = 0;
   private spentInputTokens = 0;
@@ -106,9 +121,7 @@ export class Budget {
       this.measured = { ...usage };
       return;
     }
-    for (const key of Object.keys(this.measured) as Array<keyof SessionUsage>) {
-      this.measured[key] += usage[key];
-    }
+    this.measured = addSessionUsage(this.measured, usage);
   }
 
   /**

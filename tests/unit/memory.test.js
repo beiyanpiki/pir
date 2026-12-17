@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
 import { Memory } from "../../dist/memory/index.js";
-import { bootstrapProjectMemory } from "../../dist/memory/bootstrap.js";
+import { bootstrapProjectMemory, refreshMemory } from "../../dist/memory/bootstrap.js";
 import { applyFeedback } from "../../dist/memory/feedback.js";
 import { rememberKnowledge } from "../../dist/memory/remember.js";
 import { buildIdentity } from "../../dist/findings/identity.js";
@@ -706,6 +706,59 @@ test("migration v7: an existing (pre-confidence) db upgrades in place (Q4)", asy
     }
   } finally {
     upgraded.close();
+    repo.cleanup();
+  }
+});
+
+test("bootstrap and refresh report summed measured sub-session usage", async () => {
+  const repo = createTempGitRepo();
+  const memory = await openMemory(repo);
+  const codeMap = { fileOverview: async () => [{ path: "src/pay.ts", nodeCount: 10 }] };
+  const usage = { inputTokens: 50, outputTokens: 10, cacheReadTokens: 5, cacheWriteTokens: 5, totalTokens: 70, cost: 0.004, durationMs: 3, toolCalls: 1, repeatedToolCalls: 0 };
+  const moduleSummary = {
+    summary: "payment module",
+    responsibilities: ["handle payments"],
+    symbols: [{ name: "Pay.retry", path: "src/pay.ts", kind: "function", responsibility: "retry payments", invariants: [] }],
+    invariants: [],
+  };
+  const draft = {
+    architectureSummary: "arch", responsibilities: ["payments"], invariants: [], conventions: [], riskAreas: [],
+    features: [{ key: "payment", name: "Payment", summary: "payment flows", invariants: [], entryPoints: [], symbols: ["Pay.retry"] }],
+  };
+  // Scripted sessions that submit the scenario payload and, when measured,
+  // report one usage snapshot each — the only difference between the lanes.
+  const factoryWith = (measured) => ({
+    createSession: async (config) => ({
+      prompt: async () => {
+        const submit = config.tools.find((t) => t.name === "submit_module_summary" || t.name === "submit_project_memory");
+        await submit.execute(submit.name === "submit_module_summary" ? moduleSummary : draft);
+      },
+      getLastAssistantText: () => undefined,
+      getLastAssistantError: () => undefined,
+      ...(measured ? { getUsage: () => ({ ...usage }) } : {}),
+      dispose: () => {},
+    }),
+  });
+  try {
+    repo.write("src/pay.ts", "export const x = 1;");
+    repo.commit("init");
+
+    const boot = await bootstrapProjectMemory({ repoRoot: repo.dir, memory, codeMap, factory: factoryWith(true) });
+    assert.deepEqual(
+      boot.usage,
+      { inputTokens: 100, outputTokens: 20, cacheReadTokens: 10, cacheWriteTokens: 10, totalTokens: 140, cost: 0.008, durationMs: 6, toolCalls: 2, repeatedToolCalls: 0 },
+      "module + aggregation sessions are summed",
+    );
+
+    const quiet = await bootstrapProjectMemory({ repoRoot: repo.dir, memory, codeMap, factory: factoryWith(false) });
+    assert.equal(quiet.usage, undefined, "sessions without measurements leave usage unset");
+
+    repo.write("src/pay.ts", "export const x = 2;");
+    repo.commit("change");
+    const refresh = await refreshMemory({ repoRoot: repo.dir, memory, factory: factoryWith(true) });
+    assert.deepEqual(refresh.usage, usage, "the single refresh session's usage is reported as-is");
+  } finally {
+    memory.close();
     repo.cleanup();
   }
 });

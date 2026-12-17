@@ -5,6 +5,15 @@ import { runAudit } from "../app/audit.js";
 import { feedback, feedbackPriority, listFindings, memoryBootstrap, memoryRefresh, memoryStatus, remember, showFinding, verifyFix } from "../app/services.js";
 import { renderAuditResultText, renderFindResultText } from "../app/output.js";
 import { FEEDBACK_DECISIONS } from "../memory/feedback.js";
+import { appendRunUsage } from "./usage.js";
+
+/** Test seam: every handler builds its app context through this indirection. */
+export type AppContextOpener = typeof createAppContext;
+
+export interface ReviewCommandDeps {
+  /** Override for createAppContext (tests inject a context with a fake session factory). */
+  createAppContext?: AppContextOpener;
+}
 
 /** Tokenize a command argument string, honoring double-quoted segments. */
 export function tokenizeArgs(args: string): string[] {
@@ -66,7 +75,8 @@ export function extractMaxTokens(tokens: string[]): number | null | undefined {
   return value;
 }
 
-export function registerReviewCommands(pi: ExtensionAPI): void {
+export function registerReviewCommands(pi: ExtensionAPI, deps: ReviewCommandDeps = {}): void {
+  const openApp = deps.createAppContext ?? createAppContext;
   pi.registerCommand("review-find", {
     description: "Run the pi-review finding loop on a change range (default HEAD^..HEAD)",
     getArgumentCompletions: (prefix) => {
@@ -75,7 +85,7 @@ export function registerReviewCommands(pi: ExtensionAPI): void {
     },
     handler: async (args: string, ctx: ExtensionCommandContext) => {
       const tokens = tokenizeArgs(args);
-      const app = await createAppContext(ctx.cwd);
+      const app = await openApp(ctx.cwd);
       try {
         ctx.ui.setStatus("review", "review running…");
         const result = await runFind(app, {
@@ -88,6 +98,11 @@ export function registerReviewCommands(pi: ExtensionAPI): void {
         });
         const findings = result.findings.map((row) => toFindingView(app, row));
         ctx.ui.notify(renderFindResultText({ degraded: result.degraded, plugins: result.plugins, rounds: result.rounds, findings, stoppedBecause: result.stoppedBecause, pendingCandidates: result.pendingCandidates, incomplete: result.incomplete, sliceFailures: result.sliceFailures, transcriptDir: result.transcriptDir }), "info");
+        appendRunUsage(pi, result.usage, {
+          kind: "pir-review",
+          note: `find: ${result.rounds.length} rounds, ${result.findings.length} findings, ${result.pendingCandidates} pending`,
+          modelSpec: extractFlag(tokens, "--model"),
+        });
       } finally {
         ctx.ui.setStatus("review", undefined);
         app.memory.close();
@@ -103,7 +118,7 @@ export function registerReviewCommands(pi: ExtensionAPI): void {
     },
     handler: async (args: string, ctx: ExtensionCommandContext) => {
       const tokens = tokenizeArgs(args);
-      const app = await createAppContext(ctx.cwd);
+      const app = await openApp(ctx.cwd);
       try {
         ctx.ui.setStatus("review", "audit running…");
         const result = await runAudit(app, {
@@ -127,6 +142,11 @@ export function registerReviewCommands(pi: ExtensionAPI): void {
           pendingCandidates: result.pendingCandidates,
           transcriptDir: result.transcriptDir,
         }), "info");
+        appendRunUsage(pi, result.usage, {
+          kind: "pir-review",
+          note: `audit: ${result.findings.length} findings, coverage ${result.coverage.filesReviewed}/${result.coverage.filesTotal} files`,
+          modelSpec: extractFlag(tokens, "--model"),
+        });
       } finally {
         ctx.ui.setStatus("review", undefined);
         app.memory.close();
@@ -144,7 +164,7 @@ export function registerReviewCommands(pi: ExtensionAPI): void {
       const tokens = tokenizeArgs(args);
       const [sub = "status"] = tokens;
       const model = extractFlag(tokens, "--model");
-      const app = await createAppContext(ctx.cwd);
+      const app = await openApp(ctx.cwd);
       try {
         if (sub === "status") {
           const status = await memoryStatus(app);
@@ -159,9 +179,19 @@ export function registerReviewCommands(pi: ExtensionAPI): void {
             onProgress: (m) => ctx.ui.setStatus("review", m),
           });
           ctx.ui.notify(`bootstrap done: ${result.modulesSummarized} modules, ${result.featuresCreated} features, ${result.entitiesCreated} entities`, "info");
+          appendRunUsage(pi, result.usage, {
+            kind: "pir-memory",
+            note: `bootstrap: ${result.modulesSummarized} modules, ${result.entitiesCreated} entities`,
+            modelSpec: model,
+          });
         } else if (sub === "refresh") {
           const result = await memoryRefresh(app, { model });
           ctx.ui.notify(`refresh done: ${result.changedFiles.length} changed files, ${result.entitiesRefreshed} entities refreshed, ${result.staleMarked} marked stale`, "info");
+          appendRunUsage(pi, result.usage, {
+            kind: "pir-memory",
+            note: `refresh: ${result.changedFiles.length} changed files, ${result.entitiesRefreshed} entities refreshed`,
+            modelSpec: model,
+          });
         } else {
           ctx.ui.notify(`usage: /review-memory status|bootstrap|refresh`, "warning");
         }
@@ -186,7 +216,7 @@ export function registerReviewCommands(pi: ExtensionAPI): void {
         ctx.ui.notify(`usage: /review-feedback <id> <${FEEDBACK_DECISIONS.join("|")}|priority> [note]`, "warning");
         return;
       }
-      const app = await createAppContext(ctx.cwd);
+      const app = await openApp(ctx.cwd);
       try {
         if (decision === "priority") {
           const priority = tokens[2] ?? "";
@@ -237,7 +267,7 @@ export function registerReviewCommands(pi: ExtensionAPI): void {
         ctx.ui.notify("usage: /review-remember project|feature <key>|symbol <key> invariant|note|risk <text>", "warning");
         return;
       }
-      const app = await createAppContext(ctx.cwd);
+      const app = await openApp(ctx.cwd);
       try {
         const result = remember(app, { scope: scope as "project", target, kind: kind as "invariant", text });
         ctx.ui.notify(`remembered (${result.scope}${result.target ? ` ${result.target}` : ""})`, "info");
