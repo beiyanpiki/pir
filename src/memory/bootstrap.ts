@@ -3,8 +3,10 @@ import type { GeneratedArrays } from "../core/types.js";
 import { getHeadCommit } from "../changes/git.js";
 import type { CodeMapProvider } from "../codemap/types.js";
 import type { Memory } from "./index.js";
-import type { AgentSessionFactory, ReviewTool } from "../agents/types.js";
+import type { AgentHandle, AgentSessionFactory, ReviewTool } from "../agents/types.js";
 import { READONLY_BUILTIN_TOOLS } from "../agents/types.js";
+import { addSessionUsage } from "../core/budget.js";
+import type { SessionUsage } from "../agents/types.js";
 import { bootstrapAggregatePrompt, bootstrapModulePrompt } from "../agents/prompts.js";
 import { createReadCodeTool, createSearchTextTool, createFindSymbolTool } from "../tools/review-tools.js";
 import type { ToolContext } from "../tools/context.js";
@@ -25,6 +27,8 @@ export interface BootstrapResult {
   featuresCreated: number;
   entitiesCreated: number;
   headCommit: string;
+  /** Summed measured usage of every sub-session; undefined when none reported it. */
+  usage?: SessionUsage;
 }
 
 interface ModuleSummary {
@@ -160,6 +164,25 @@ function groupByModule(files: Array<{ path: string; nodeCount: number }>): Modul
  * Everything is written with source=agent_summary — navigation-grade context
  * that can never suppress a finding.
  */
+/**
+ * Accumulates measured usage across the sub-sessions of one memory run.
+ * Sessions without getUsage (or reporting none) contribute nothing; the
+ * total stays undefined until at least one measurement arrives, so callers
+ * can distinguish "nothing measured" from "measured zero".
+ */
+function createUsageCollector() {
+  let total: SessionUsage | undefined;
+  return {
+    collect(session: AgentHandle): void {
+      const measured = session.getUsage?.();
+      if (measured) total = total ? addSessionUsage(total, measured) : { ...measured };
+    },
+    get usage(): SessionUsage | undefined {
+      return total ? { ...total } : undefined;
+    },
+  };
+}
+
 export async function bootstrapProjectMemory(deps: {
   repoRoot: string;
   memory: Memory;
@@ -201,6 +224,7 @@ export async function bootstrapProjectMemory(deps: {
 
   const summaries: ModuleSummary[] = [];
   let skipped = 0;
+  const usageCollector = createUsageCollector();
   for (const group of groups.slice(0, maxBatches)) {
     deps.onProgress?.(`summarizing module ${group.module} (${group.files.length} files)`);
     const collector: { summary?: ModuleSummary } = {};
@@ -219,6 +243,7 @@ export async function bootstrapProjectMemory(deps: {
     try {
       await session.prompt(bootstrapModulePrompt({ modulePath: group.module, files: group.files.slice(0, maxFiles) }));
     } finally {
+      usageCollector.collect(session);
       session.dispose();
     }
     if (collector.summary) {
@@ -250,6 +275,7 @@ export async function bootstrapProjectMemory(deps: {
         }),
       );
     } finally {
+      usageCollector.collect(session);
       session.dispose();
     }
   }
@@ -351,6 +377,7 @@ export async function bootstrapProjectMemory(deps: {
     featuresCreated,
     entitiesCreated,
     headCommit: head,
+    ...(usageCollector.usage ? { usage: usageCollector.usage } : {}),
   };
 }
 
@@ -360,6 +387,8 @@ export interface RefreshResult {
   staleMarked: number;
   entitiesRefreshed: number;
   headCommit: string;
+  /** Summed measured usage of the refresh session; undefined when it reported none. */
+  usage?: SessionUsage;
 }
 
 /**
@@ -420,6 +449,7 @@ export async function refreshMemory(deps: {
   };
 
   let refreshed = 0;
+  const usageCollector = createUsageCollector();
   if (affected.length > 0) {
     const collector: { summary?: ModuleSummary } = {};
     const session = await deps.factory.createSession({
@@ -442,6 +472,7 @@ export async function refreshMemory(deps: {
         ].join("\n"),
       );
     } finally {
+      usageCollector.collect(session);
       session.dispose();
     }
     if (collector.summary) {
@@ -482,5 +513,12 @@ export async function refreshMemory(deps: {
   }
 
   deps.memory.setLastIndexedCommit(head);
-  return { lastIndexedCommit: lastIndexed, changedFiles, staleMarked, entitiesRefreshed: refreshed, headCommit: head };
+  return {
+    lastIndexedCommit: lastIndexed,
+    changedFiles,
+    staleMarked,
+    entitiesRefreshed: refreshed,
+    headCommit: head,
+    ...(usageCollector.usage ? { usage: usageCollector.usage } : {}),
+  };
 }
