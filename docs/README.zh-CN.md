@@ -32,7 +32,7 @@ npx -y github:beiyanpiki/pir version
 npm install --global github:beiyanpiki/pir
 ```
 
-在源码目录中，`npm install --global .` 安装 CLI，`pi install .` 安装 Pi 扩展，提供 `/review-find`、`/review-audit`、`/review-memory`、`/review-feedback` 和 `/review-remember` 命令。
+在源码目录中，`npm install --global .` 安装 CLI，`pi install .` 安装 Pi 扩展，提供 `/review-find`、`/review-audit`、`/review-memory`、`/review-feedback` 和 `/review-remember` 命令。pi 1.8.0 及以上版本中，这些命令运行的子 session 的 token 与费用用量会记入宿主 pi 会话（`pi.appendUsage`），footer 与 session 统计因此包含评审开销；旧版本宿主会静默跳过。
 
 ## 选择运行方式
 
