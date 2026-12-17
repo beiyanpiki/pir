@@ -209,7 +209,6 @@ test("configuration is explicit, memory-only, read-only, and keeps collector too
   assert.equal(result.terminate, true);
   assert.equal(result.content[0].text, "done");
   assert.equal(options.settingsManager.isProjectTrusted(), false);
-  assert.equal(options.settingsManager.getEnableInstallTelemetry(), false);
   assert.equal(options.settingsManager.getEnableAnalytics(), false);
   assert.equal(options.sessionManager.getSessionFile(), undefined);
   for (const name of ["bash", "powershell", "edit", "write", "unknown"]) {

@@ -110,7 +110,11 @@ const SESSION_MAX_RETRIES = 5;
 const SESSION_RETRY_BASE_DELAY_MS = 10_000;
 const SESSION_RETRY_MAX_DELAY_MS = 60_000;
 
-/** Deterministic, memory-only settings; never merge project or global settings. */
+/**
+ * Deterministic, memory-only settings; never merge project or global settings.
+ * Install telemetry needs no opt-out here: the SDK removed it (and its
+ * setting) in 1.7.0, so there is nothing left to disable.
+ */
 export function createReviewSettings(
   thinkingLevel: SessionThinkingLevel = "medium",
   modelTimeoutMs?: number,
@@ -132,7 +136,6 @@ export function createReviewSettings(
     themes: [],
     enableSkillCommands: false,
     defaultProjectTrust: "never",
-    enableInstallTelemetry: false,
     enableAnalytics: false,
     cacheWarming: "off",
   }, { projectTrusted: false });
@@ -310,7 +313,7 @@ export class PiSessionFactory implements AgentSessionFactory {
       const result = await this.dependencies.createAgentSession(options);
       session = result.session;
       const activeSession = session;
-      // SDK 1.4.0 exposes this on Agent, not CreateAgentSessionOptions. This also
+      // The SDK exposes this on Agent, not CreateAgentSessionOptions. This also
       // serializes builtins; custom collector tools have sequential overrides.
       activeSession.agent.toolExecution = "sequential";
       const calls = createToolCallTracker();
