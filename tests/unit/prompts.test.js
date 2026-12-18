@@ -1044,6 +1044,68 @@ test("reviewer prompt: the slice section says what its files left for coverage p
   assert.ok(continued.includes("@@ -40,200 +41,400 @@ big\n[… the first 398 raw line(s) of this hunk were delivered by an earlier pass.]\n-old\n+new\n ctx"));
 });
 
+/** Slice 4 of 6: part 2 of 3 of one file's diff. It continues a hunk slice 3 started, and what it leaves of its hunks goes to slice 5. */
+const PART = {
+  index: 4,
+  total: 6,
+  files: [{ path: "src/big.ts", status: "modified" }],
+  delivery: [{ path: "src/big.ts", status: "modified", hunks: [
+    { ...CONTINUED_HUNK, startedBySlice: 3 },
+    { ...SLICED_HUNK, hunkIndex: 1, continuedBySlice: 5 },
+  ] }],
+  hunksUndelivered: 0,
+  part: { number: 2, of: 3 },
+};
+const PART_INTRO = "SLICE 4 OF 6: this change is large, so its review is split into 6 parallel sessions, one per slice of the diff. This session owns part 2 of 3 of the diff of the 1 file(s) below: too large for one prompt, it is delivered to 3 of the parallel sessions, a contiguous part to each, and this one is accountable for the lines delivered here. Their diff is delivered here as raw diff lines — the same content get_change pages — grouped by file. They count as read now: do not page or re-read the delivered lines.";
+
+test("reviewer prompt: a part of an oversized diff owns the lines it carries, and its notes name the sibling slices of the round, not passes (slice fan-out)", () => {
+  const prompt = reviewerPrompt(sliceInput(PART));
+  // The part's ownership sentence replaces the whole-file one; every owned hunk is delivered, so nothing is announced as left for a pass.
+  assert.ok(prompt.includes(`\n\n${[PART_INTRO, '- "src/big.ts" [modified]'].join("\n")}\n\n`));
+  assert.ok(prompt.includes("=== SLICE DIFF — SLICE 4 OF 6 ("));
+  // Where the diff continues is the sibling sessions of this round, in both notes.
+  assert.ok(prompt.includes("@@ -40,200 +41,400 @@ big\n[… the first 398 raw line(s) of this hunk were delivered to slice 3 of this round.]\n-old\n+new\n ctx\nhunkIndex: 1; @@ -40,200 +41,400 @@ big\n-old\n+new\n[… 398 more raw line(s) of this hunk are delivered to slice 5 of this round; do not page ahead.]\n=== END SLICE DIFF ==="));
+  for (const passNote of ["delivered by an earlier pass", "continue in a later pass", "left for coverage passes", "coverage passes deliver them"]) {
+    assert.equal(prompt.includes(passNote), false, passNote);
+  }
+  // The ownership rule narrows with it: a part records the defects of the lines it carries, not of its file.
+  assert.ok(prompt.includes("PROCESS\n\nYou own the files the slice section names."));
+  assert.ok(prompt.includes("The other slices are other sessions' responsibility — for your files, that includes the sessions that received the other parts of their diff. Read them only as context — a caller, a callee, a contract — and record_candidate only for defects whose faulty lines are among the diff lines delivered to this session. You are one of 6 parallel sessions and the reporting cap is shared across all of them: report your part's strongest distinct findings."));
+  // The first two PROCESS lines and the finish line are the slice's own, unchanged.
+  assert.ok(prompt.includes(SLICE_PROCESS[0]));
+  assert.ok(prompt.includes(SLICE_PROCESS[1]));
+  assert.ok(prompt.includes(SLICE_FINISH_SUFFIX));
+  assert.equal(prompt.includes(SLICE_PROCESS[2]), false, "the whole-file slice's ownership line is not also there");
+  // A part whose files still leave something for the passes says so, as any slice does.
+  const leftover = sliceLines({ ...PART, hunksUndelivered: 1 })[0].split("\n")[0];
+  assert.ok(leftover.startsWith(PART_INTRO));
+  assert.ok(leftover.endsWith(" 1 hunk(s) of your files did not fit this prompt: coverage passes deliver them after this round, so page one with get_change only when a specific question about your files needs it."));
+});
+
+test("reviewer prompt: a slice that is not a part keeps the whole-file ownership sentence, whatever its delivery says (slice fan-out)", () => {
+  // The sibling notes belong to the delivery, not to the session: without `part` the intro is the ordinary slice's.
+  const prompt = reviewerPrompt(sliceInput({ ...PART, part: undefined }));
+  assert.ok(prompt.includes("\n\nSLICE 4 OF 6: this change is large, so its review is split into 6 parallel sessions, one per slice of the diff. This session owns the 1 file(s) below."));
+  assert.ok(prompt.includes(SLICE_PROCESS[2].replace("one of 7 parallel", "one of 6 parallel")));
+  // And a part is never asked to account for a file twice: the accounting ask is the slice's, bound and all.
+  assert.ok(reviewerPrompt(sliceInput(PART, { changedFiles: CHANGED_FILES })).includes(SLICE_ACCOUNTING));
+});
+
+test("reviewer prompt: the changed-file list marks an oversized diff as delivered in parts — a reviewed file only (changed files)", () => {
+  const big = { path: "src/big.ts", status: "modified", additions: 900, deletions: 0, oversized: true };
+  const prompt = reviewerPrompt(sliceInput(undefined, { changedFiles: [...CHANGED_FILES, big] }));
+  assert.ok(prompt.includes("- src/big.ts (modified, +900/-0) — oversized diff: delivered in parts\n"));
+  // The mark adds its clause and nothing else: an unmarked file renders as before, and an excluded file keeps its one reason.
+  assert.equal(
+    reviewerPrompt(sliceInput(undefined, { changedFiles: [{ ...CHANGED_FILES[0], oversized: false }] })),
+    reviewerPrompt(sliceInput(undefined, { changedFiles: [CHANGED_FILES[0]] })),
+  );
+  assert.ok(prompt.includes("- .env (added, +1/-0) — excluded: secret path (dotenv file); never sent to a model"));
+  const withheld = reviewerPrompt(sliceInput(undefined, { changedFiles: [{ ...big, excluded: true, excludedReason: "oversized file diff (1000001 bytes > 1000000)" }] }));
+  assert.ok(withheld.includes("- src/big.ts (modified, +900/-0) — excluded: oversized file diff (1000001 bytes > 1000000)"));
+  assert.equal(withheld.includes("oversized diff: delivered in parts"), false);
+});
+
 test("section order: CHANGED FILES → STRUCTURAL MAP → SLICE DIFF → PROCESS, each once (slice fan-out)", () => {
   const prompt = reviewerPrompt(sliceInput(SLICE, { changedFiles: CHANGED_FILES, structure: STRUCTURE }));
   inOrder(prompt, [
