@@ -32,6 +32,8 @@ Two earlier decisions shape the answer. [ADR 0011](0011-deferred-and-rejected-di
 
 Dated note (2026-12-08): the pass's live `session-start` run event carries `coveragePass: true` as well, mirroring how ADR 0027 put the slice fields on the live session — the manifest and session refs above are unchanged, and the web timeline labels the pass session from either source.
 
+Dated note (2026-12-18): a delivery is placed, not counted, and a hunk delivered in parts is covered by delivery alone. The ledger kept one line count per hunk and added each replayed delivery to it, which is exact while passes alone deliver a hunk — they continue one another, so a count is a prefix. The parts of an oversized diff reach their sessions in parallel ([ADR 0027](0027-slice-fan-out-of-a-large-change.md), note of the same date; [ADR 0004](0004-change-mode-review-pipeline.md) Part I as amended), and settle in any order: a count skips over the lines of a part whose sessions failed and has the passes resume inside a part that did complete. So `recordHunk` takes the delivery's offset and the ledger keeps the delivered runs of a hunk; a pass resumes at the first line no completing session received and delivers up to the next one that some did. A hunk the fan-out split is marked (`markSplit`) and covered by delivery alone from then on: the read rule is a hunk's, and there a part's session reads no more than its own lines — had reads counted, no pass would run for a failed part or for a remainder no slice was spare for.
+
 ## Consequences
 
 - One fresh, bounded session per chunk. A pass costs its prompt plus at most about 6,000 tokens of diff; a change with N chunks costs N sessions, and nothing at all when discovery already covered the diff.
