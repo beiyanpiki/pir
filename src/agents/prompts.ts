@@ -289,8 +289,9 @@ function sliceRunText(run: SliceRun): string {
  * change-set order. A hunk too large for one pass arrives in parts at line
  * granularity: `offset` raw lines of it were delivered already, and
  * `remainingLines` are still to come in later passes. `newStart`/
- * `newLineCount` are the hunk's new-side interval at head, the region the
- * pass must read.
+ * `newLineCount` are the new-side interval at head of the delivered lines —
+ * the hunk's own when they are all of it, otherwise its delivered part — the
+ * region the pass must read.
  */
 export interface CoveragePassContext {
   /** 1-based pass number within the run. */

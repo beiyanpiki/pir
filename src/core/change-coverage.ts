@@ -69,6 +69,14 @@ export interface CoveragePassHunk {
   remainingLines: number;
   /** Raw lines of this hunk earlier passes already delivered (zero when this pass starts at the hunk's first line). */
   offset: number;
+  /**
+   * The new-side interval at head of the lines this pass delivers — the
+   * region its session must read for them (ADR 0025, amended 2026-12-18):
+   * the hunk's own interval when they are the whole hunk, otherwise the run
+   * of new-side lines from the first to the last added line it delivers.
+   * Zero new lines when the delivered part holds no added line —
+   * deletion-only, or context alone.
+   */
   newStart: number;
   newLineCount: number;
   /**
@@ -269,6 +277,10 @@ export class ChangeCoverage {
    * lines count only once `recordHunk` replays them from the session that
    * received them. Null when nothing is undelivered.
    *
+   * A part's `newStart`/`newLineCount` is the head region of the lines it
+   * delivers (`deliveredRegion`), so a hunk continued across deliveries asks
+   * every session for what that session received, not for the whole hunk.
+   *
    * `paths` narrows the walk to the given files — the delivery of one slice
    * of a large change (ADR 0027), which is packed by exactly these rules, only
    * over the files that slice owns. Every other file's hunks are skipped as if
@@ -312,7 +324,8 @@ export class ChangeCoverage {
         const deliveredAfter = tail && tail[1] === total ? total - tail[0] : 0;
         // Later passes deliver the rest of this run and every other undelivered run of the hunk.
         const remainingLines = runs.reduce((sum, [start, end], index) => sum + (end - start - (index === 0 ? lines.length : 0)), 0);
-        hunks.push({ path, hunkIndex, header: hunk.header, lines, remainingLines, offset: from, newStart: hunk.newStart, newLineCount: hunk.newLineCount, deliveredAfter, ...(this.deliveryOnly.has(key) ? { deliveredInParts: true as const } : {}) });
+        const region = deliveredRegion(hunk, from, lines);
+        hunks.push({ path, hunkIndex, header: hunk.header, lines, remainingLines, offset: from, newStart: region.newStart, newLineCount: region.newLineCount, deliveredAfter, ...(this.deliveryOnly.has(key) ? { deliveredInParts: true as const } : {}) });
         used += hunkChars(hunk.header, lines);
       }
     }
@@ -358,6 +371,40 @@ function mergedIntervals(intervals: ReadonlyArray<readonly [number, number]>): A
 /** Characters one delivered part occupies in the prompt: the hunk's header and each raw line, one newline each. The slice planner measures a file's diff with the same rule (ADR 0027), so its thresholds mean exactly what an inlined block would carry. */
 export function hunkChars(header: string, lines: readonly string[]): number {
   return header.length + lines.reduce((sum, line) => sum + line.length + 1, 0);
+}
+
+/**
+ * The new-side interval at head of the raw lines a delivery carries: the
+ * hunk's own when they are all of it, otherwise the run of new-side lines
+ * from the first to the last added line among the delivered ones — context
+ * lines delivered between two added lines are inside it, because they are
+ * new-side lines too. This is what a session must read for what it received
+ * (ADR 0025, amended 2026-12-18). It was the hunk's whole interval whatever
+ * the part, so a hunk continued across passes asked each of them to read the
+ * whole hunk at head — the same lines once per pass — and a large new file,
+ * which is one hunk, made every session that received a slice of it read the
+ * file entire. A part that carries no added line — removed and context lines
+ * alone — has no region to read.
+ */
+function deliveredRegion(hunk: DiffHunk, offset: number, lines: readonly string[]): { newStart: number; newLineCount: number } {
+  if (offset === 0 && lines.length >= hunk.lines.length) return { newStart: hunk.newStart, newLineCount: hunk.newLineCount };
+  // The new-side cursor, as `addedLineNumbers` walks it: added and context lines advance it, removed ones do not.
+  let cursor = hunk.newStart;
+  let first = 0;
+  let last = 0;
+  for (let index = 0; index < Math.min(offset + lines.length, hunk.lines.length); index++) {
+    const line = hunk.lines[index]!;
+    if (line.startsWith("+")) {
+      if (index >= offset) {
+        if (first === 0) first = cursor;
+        last = cursor;
+      }
+      cursor += 1;
+    } else if (line.startsWith(" ")) {
+      cursor += 1;
+    }
+  }
+  return first === 0 ? { newStart: hunk.newStart, newLineCount: 0 } : { newStart: first, newLineCount: last - first + 1 };
 }
 
 /** Closes a line that was cut to the pass bound, so the prefix never passes for the whole line. */

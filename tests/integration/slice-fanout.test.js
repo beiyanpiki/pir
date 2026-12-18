@@ -253,11 +253,24 @@ function candidate(key, path, overrides = {}) {
   };
 }
 
+/** Read one file at head to its end: read_code pages at 240 lines and names its continuation. A pass that continues a hunk is asked for the lines it delivers, which can lie deep in the file, so a compliant pass reads a delivered file whole. */
+async function readWholeFile(tool, path) {
+  let request = { path };
+  for (let page = 0; page < 100; page++) {
+    const { text } = await tool("read_code").execute(request);
+    const continuation = /^truncated: (?:true|false); continuation: (.+)$/m.exec(text)?.[1];
+    if (continuation === "null") return;
+    assert.ok(continuation, `read_code names its continuation:\n${text}`);
+    request = JSON.parse(continuation);
+  }
+  throw new Error(`read_code never reached the end of ${path}`);
+}
+
 /** A reviewer that ends every session without leaving a pass behind: a slice session reads its owned files, a pass reads its delivered files, a general session pages the whole diff. */
 async function cooperative(tool, prompt) {
   if (sliceOf(prompt)) await readOwned(tool, prompt);
   else if (prompt.includes("COVERAGE PASS")) {
-    for (const file of blockFiles(deliveredBlock(prompt))) await tool("read_code").execute({ path: file });
+    for (const file of blockFiles(deliveredBlock(prompt))) await readWholeFile(tool, file);
   } else {
     await readWholeDiff(tool);
   }

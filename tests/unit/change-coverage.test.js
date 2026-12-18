@@ -251,7 +251,8 @@ test("nextCoveragePass delivers an oversized first hunk as a leading slice and e
   assert.equal(slice.lines.length, 5);
   assert.deepEqual(slice.lines, body.slice(0, 5));
   assert.equal(slice.remainingLines, 15);
-  assert.equal(slice.newLineCount, 20);
+  // The region is the delivered lines': the first five added lines of the hunk, not the hunk's twenty.
+  assert.deepEqual([slice.newStart, slice.newLineCount], [1, 5]);
   assert.equal(passChars(slice), maxChars);
   assert.equal(pass.unreadBefore, 2);
   assert.equal(pass.unreadAfter, 2, "a hunk only partly delivered is still unread");
@@ -264,6 +265,7 @@ test("nextCoveragePass delivers an oversized first hunk as a leading slice and e
   const next = c.nextCoveragePass(BOUNDS);
   assert.deepEqual(next.hunks.map(delivered), [[0, 5, 15, 0], [1, 0, 1, 0]]);
   assert.deepEqual(next.hunks[0].lines, body.slice(5));
+  assert.deepEqual([next.hunks[0].newStart, next.hunks[0].newLineCount], [6, 15], "the continuation's region starts past the lines the first pass delivered");
   assert.equal(next.unreadBefore, 2);
   assert.equal(next.unreadAfter, 0);
   for (const hunk of next.hunks) c.recordHunk(hunk.path, hunk.hunkIndex, hunk.lines.length, hunk.offset);
@@ -298,6 +300,38 @@ test("nextCoveragePass continues an oversized hunk at line granularity: a 2.5x h
   c.recordHunk(third.hunks[0].path, 0, third.hunks[0].lines.length, third.hunks[0].offset);
   assert.deepEqual(c.counts(), { hunksTotal: 1, hunksCovered: 1, filesTotal: 1, filesCovered: 1 });
   assert.equal(c.nextCoveragePass(bound), null);
+});
+
+test("nextCoveragePass: a delivered part's region is the new-side interval of the added lines it carries, and a part without one has none", () => {
+  // Eight ten-character raw lines of one hunk of a modified file. The new-side cursor starts at the hunk's start and advances on added and context lines alike, never on a removed one: the three added lines are new-side lines 2, 4 and 6.
+  const body = [" keep  000", "-drop  001", "+add   002", " keep  003", "+add   004", "-drop  005", " keep  006", "+add   007"];
+  assert.ok(body.every((line) => line.length === 10));
+  const patch = fileDiff("src/mixed.ts", [body]);
+  const { header, newStart, newLineCount } = parseUnifiedDiff(patch).files[0].hunks[0];
+  assert.deepEqual([newStart, newLineCount], [1, 6]);
+  const region = (hunk) => [hunk.offset, hunk.lines.length, hunk.newStart, hunk.newLineCount];
+  // Two raw lines a pass, each recorded as delivered so that the next continues the hunk.
+  const c = coverage(patch);
+  const two = { maxChars: header.length + 2 * 11, maxHunks: 40 };
+  const passes = [];
+  for (let pass = c.nextCoveragePass(two); pass; pass = c.nextCoveragePass(two)) {
+    passes.push(pass.hunks[0]);
+    c.recordHunk(pass.hunks[0].path, 0, pass.hunks[0].lines.length);
+  }
+  // Removed and context lines ahead of an added line move its new-side number; a part carrying none has no region to read.
+  assert.deepEqual(passes.map(region), [[0, 2, 1, 0], [2, 2, 2, 1], [4, 2, 4, 1], [6, 2, 6, 1]]);
+  // The read check follows the region: a session that received the third part is asked for its own added line, not for the hunk's six — and the first part, which carries no added line, is exempt.
+  const read = (startLine, endLine) => [{ path: "src/mixed.ts", range: { startLine, endLine } }];
+  assert.deepEqual(hunksUncoveredByReads([passes[0]], []), []);
+  assert.deepEqual(hunksUncoveredByReads([passes[2]], read(1, 3)), ["src/mixed.ts"]);
+  assert.deepEqual(hunksUncoveredByReads([passes[2]], read(4, 4)), []);
+  // A context line delivered between two added lines is a new-side line too, so it lies inside their region.
+  const wideLedger = coverage(patch);
+  const first = wideLedger.nextCoveragePass(two).hunks[0];
+  wideLedger.recordHunk(first.path, 0, first.lines.length);
+  const wide = wideLedger.nextCoveragePass({ maxChars: header.length + 3 * 11, maxHunks: 40 }).hunks[0];
+  assert.deepEqual([wide.offset, wide.lines.length], [2, 3]);
+  assert.deepEqual([wide.newStart, wide.newLineCount], [2, 3]);
 });
 
 test("nextCoveragePass: a deletion-only oversized hunk, which no head read can cover, still completes through continuation", () => {
