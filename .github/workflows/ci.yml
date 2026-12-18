@@ -11,10 +11,11 @@ permissions:
 
 jobs:
   test:
-    # Testing only — runs on the self-hosted runner registered for this repo
-    # (host box /opt/pir-self-runner, label pir-self-runner). Anything that
-    # builds/compiles/uploads release artifacts stays on GitHub-hosted runners.
-    runs-on: [self-hosted, pir-self-runner]
+    # Testing only. Runs on GitHub-hosted runners: the self-hosted runner
+    # (label pir-self-runner) is offline, and the job needs nothing from the
+    # host box. Anything that builds/compiles/uploads release artifacts stays
+    # here too.
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
