@@ -1110,6 +1110,9 @@ test("reviewer prompt: a part's notes name every sibling session its hunk contin
   assert.ok(run.includes("@@ -40,200 +41,400 @@ big\n[… the first 398 raw line(s) of this hunk were delivered to slices 2-4 of this round.]\n-old\n+new\n ctx"));
   assert.ok(run.includes("hunkIndex: 1; @@ -40,200 +41,400 @@ big\n-old\n+new\n[… 398 more raw line(s) of this hunk are delivered to slices 6-7 of this round; do not page ahead.]"));
   assert.equal(run.includes("slice 3 of this round"), false, "no run of several is narrowed to its last session");
+  // When the last of those sessions leaves the hunk's tail to a pass — the fan-out ran out of slices — the note says so too (dogfood F-260).
+  const past = blockOf([{ path: "src/big.ts", status: "modified", hunks: [{ ...SLICED_HUNK, continuedBySlices: { first: 5, last: 6 }, passAfter: true }] }]);
+  assert.ok(past.includes("hunkIndex: 1; @@ -40,200 +41,400 @@ big\n-old\n+new\n[… 398 more raw line(s) of this hunk are delivered to slices 5-6 of this round, and past them to a later pass; do not page ahead.]"));
 });
 
 test("reviewer prompt: a slice that is not a part keeps the whole-file ownership sentence, whatever its delivery says (slice fan-out)", () => {

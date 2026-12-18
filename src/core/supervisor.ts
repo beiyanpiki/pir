@@ -521,7 +521,7 @@ async function drainVerifications(
 function deliveredFiles(
   chunk: CoveragePassChunk,
   fileStatus: ReadonlyMap<string, string>,
-  siblings: (hunk: CoveragePassHunk) => { startedBySlices?: SliceRun; continuedBySlices?: SliceRun } = () => ({}),
+  siblings: (hunk: CoveragePassHunk) => { startedBySlices?: SliceRun; continuedBySlices?: SliceRun; passAfter?: true } = () => ({}),
 ): CoveragePassContext["files"] {
   const files = new Map<string, { path: string; status: string; hunks: Array<CoveragePassContext["files"][number]["hunks"][number]> }>();
   for (const hunk of chunk.hunks) {
@@ -531,11 +531,12 @@ function deliveredFiles(
       file = { path, status: fileStatus.get(path) ?? "modified", hunks: [] };
       files.set(path, file);
     }
-    const { startedBySlices, continuedBySlices } = siblings(hunk);
+    const { startedBySlices, continuedBySlices, passAfter } = siblings(hunk);
     file.hunks.push({
       hunkIndex, header, lines, remainingLines, offset, newStart, newLineCount,
       ...(offset > 0 && startedBySlices ? { startedBySlices } : {}),
       ...(remainingLines > 0 && continuedBySlices ? { continuedBySlices } : {}),
+      ...(remainingLines > 0 && continuedBySlices && passAfter ? { passAfter: true as const } : {}),
       ...(hunk.deliveredAfter > 0 ? { deliveredAfter: hunk.deliveredAfter } : {}),
       ...(hunk.deliveredInParts ? { deliveredInParts: true as const } : {}),
     });
@@ -727,14 +728,16 @@ function prepareSliceFanout(
         for (let hunkIndex = 0; hunkIndex < file.hunks.length; hunkIndex++) deliveryOnlyHunks.push({ path: file.path, hunkIndex });
       }
     }
-    // Which parts carry each hunk — keyed as the ledger keys a hunk. A hunk's parts are consecutive and in order, since the planning ledger resumes it where the last part stopped.
-    const carriers = new Map<string, { positions: number[] }>();
+    // Which parts carry each hunk — keyed as the ledger keys a hunk — and what the last of them leaves of it. A hunk's parts are consecutive and in order, since the planning ledger resumes it where the last part stopped.
+    const carriers = new Map<string, { positions: number[]; left: number }>();
     for (const [position, part] of chunks.entries()) {
       for (const hunk of part.hunks) {
         const key = `${hunk.path}\u0000${hunk.hunkIndex}`;
         const carrier = carriers.get(key);
-        if (carrier) carrier.positions.push(position);
-        else carriers.set(key, { positions: [position] });
+        if (carrier) {
+          carrier.positions.push(position);
+          carrier.left = hunk.remainingLines;
+        } else carriers.set(key, { positions: [position], left: hunk.remainingLines });
       }
     }
     for (const [position, chunk] of chunks.entries()) {
@@ -745,7 +748,7 @@ function prepareSliceFanout(
         files: slice.files.map(({ path, status }) => ({ path, status })),
         // A hunk other parts carry too names the sessions that got its earlier lines and those that get the rest: its parts' runs, as slice positions.
         delivery: deliveredFiles(chunk, fileStatus, (hunk) => {
-          const carried = carriers.get(`${hunk.path}\u0000${hunk.hunkIndex}`) ?? { positions: [position] };
+          const carried = carriers.get(`${hunk.path}\u0000${hunk.hunkIndex}`) ?? { positions: [position], left: hunk.remainingLines };
           const first = carried.positions[0]!;
           const last = carried.positions[carried.positions.length - 1]!;
           // The parts of one delivery are consecutive slices, this one at `position` among them.
@@ -753,6 +756,8 @@ function prepareSliceFanout(
           return {
             ...(first < position ? { startedBySlices: { first: base + first, last: index - 1 } } : {}),
             ...(last > position ? { continuedBySlices: { first: index + 1, last: base + last } } : {}),
+            // The last part stopped inside the hunk — the fan-out had no slice left — so a pass delivers what it left (dogfood F-260).
+            ...(last > position && carried.left > 0 ? { passAfter: true as const } : {}),
           };
         }),
         // A hunk delivered only in part is still to come: a later pass continues it.

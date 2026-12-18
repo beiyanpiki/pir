@@ -320,6 +320,11 @@ export interface CoveragePassContext {
       startedBySlices?: SliceRun;
       continuedBySlices?: SliceRun;
       /**
+       * What the last of those sessions leaves of the hunk is a later pass's:
+       * the fan-out ran out of slices inside this hunk.
+       */
+      passAfter?: true;
+      /**
        * Raw lines at the hunk's end that sessions received already — the
        * parts after one whose sessions failed — when they follow this
        * delivery's run. Absent when the run reaches the hunk's end.
@@ -367,7 +372,7 @@ function deliveredDiffLines(files: CoveragePassContext["files"]): string[] {
       if (hunk.remainingLines > 0) {
         body.push(hunk.continuedBySlices === undefined
           ? `[… ${hunk.remainingLines} more raw line(s) of this hunk continue in a later pass; do not page ahead.]`
-          : `[… ${hunk.remainingLines} more raw line(s) of this hunk are delivered to ${sliceRunText(hunk.continuedBySlices)} of this round; do not page ahead.]`);
+          : `[… ${hunk.remainingLines} more raw line(s) of this hunk are delivered to ${sliceRunText(hunk.continuedBySlices)} of this round${hunk.passAfter ? ", and past them to a later pass" : ""}; do not page ahead.]`);
       }
       if ((hunk.deliveredAfter ?? 0) > 0) {
         body.push(`[… the last ${hunk.deliveredAfter} raw line(s) of this hunk were delivered already — to the slice sessions that reviewed this change in parallel.]`);

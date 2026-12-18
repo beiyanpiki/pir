@@ -715,6 +715,12 @@ test("slice fan-out: an oversized diff gets the slices to spare and no more — 
   // Every line reached a session exactly once: the parts first, then the passes.
   const lines = factory.reviewerPrompts.map((prompt) => rawLinesOf(deliveredBlock(prompt)));
   assert.deepEqual(lines.flat(), file.hunks[0].lines);
+  // Before the last part, each part's note names the sessions that carry what follows and says a pass delivers what they leave: the fan-out ran out of slices inside the hunk (dogfood F-260).
+  const linesBefore = (index) => lines.slice(0, index).reduce((sum, part) => sum + part.length, 0);
+  for (let index = 0; index < MAX_SLICES - 1; index++) {
+    const sessions = index + 2 === MAX_SLICES ? `slice ${MAX_SLICES}` : `slices ${index + 2}-${MAX_SLICES}`;
+    assert.ok(deliveredBlock(factory.reviewerPrompts[index]).includes(`[… ${file.hunks[0].lines.length - linesBefore(index + 1)} more raw line(s) of this hunk are delivered to ${sessions} of this round, and past them to a later pass; do not page ahead.]`), `part ${index + 1} says where its hunk continues, and that a pass finishes it`);
+  }
   assert.deepEqual(outcome.rounds.at(-1).coverage, coverage(1, 1));
   assert.equal(outcome.incomplete, false);
 });
