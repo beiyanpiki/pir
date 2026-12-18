@@ -1072,8 +1072,12 @@ test("reviewer prompt: a part of an oversized diff owns the lines it carries, an
   assert.ok(prompt.includes("PROCESS\n\nYou own the files the slice section names."));
   assert.ok(prompt.includes("The other slices are other sessions' responsibility — for your files, that includes the sessions that received the other parts of their diff. Read them only as context — a caller, a callee, a contract — and record_candidate only for defects whose faulty lines are among the diff lines delivered to this session. You are one of 6 parallel sessions and the reporting cap is shared across all of them: report your part's strongest distinct findings."));
   // The first two PROCESS lines and the finish line are the slice's own, unchanged.
-  assert.ok(prompt.includes(SLICE_PROCESS[0]));
-  assert.ok(prompt.includes(SLICE_PROCESS[1]));
+  // The first PROCESS line, the read check's ask and the finish line are the slice's own, unchanged; the check's scope sentence is the part's — its lines, read by the sibling sessions, not a pass.
+  const [firstProcess, secondProcess] = SLICE_PROCESS;
+  assert.ok(prompt.includes(firstProcess));
+  assert.ok(prompt.includes(secondProcess.slice(0, secondProcess.indexOf(" The check covers"))));
+  assert.ok(prompt.includes(" The check covers the lines delivered to this session only: the other parts of its files' diff are read by the sessions that received them, under the same check.\n\nThe other slices are other sessions' responsibility"));
+  assert.equal(prompt.includes(secondProcess), false, "the whole-file slice's scope sentence is not also there");
   assert.ok(prompt.includes(SLICE_FINISH_SUFFIX));
   assert.equal(prompt.includes(SLICE_PROCESS[2]), false, "the whole-file slice's ownership line is not also there");
   // A part whose files still leave something for the passes says so, as any slice does.
