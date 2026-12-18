@@ -8,7 +8,7 @@ a change-mode reviewer sees and what feedback it gets, all delivered in PR
 
 | Part | Decision | Source | Outcome |
 | --- | --- | --- | --- |
-| I | Change-mode file filter — one shared selection gate | ADR 0004 | accepted |
+| I | Change-mode file filter — one shared selection gate | ADR 0004 | accepted; amended 2026-12-18 — an oversized diff is reviewed in parts, no longer withheld |
 | II | Coverage manifest — no new contract | ADR 0013 | rejected as a new contract; derivation rule recorded |
 | III | Visible duplicate feedback in `record_candidate` | ADR 0014 | accepted |
 | IV | Lightweight per-file attention prompt | ADR 0017 | accepted; recall effect not measured |
@@ -89,7 +89,7 @@ and the operator must see what was withheld and why.
    reads, and enough to consume its budget. It is deliberately below audit's
    1MB cap because audit spreads a file across work units while change mode
    hands it to one session. The boundary is exact: at the cap selected, one
-   byte over excluded.
+   byte over excluded. *(Amended 2026-12-18 — see the note below: 200,000 bytes is now a mark, and the cap is audit's.)*
 7. **`pir find --preview` reuses the same pure function.** It calls
    `buildChangeSet()` plus the same `selectChangeFiles()` that
    `applyChangeFilter()` runs, printing the per-file result (path, status,
@@ -100,6 +100,14 @@ and the operator must see what was withheld and why.
    parameters are the seam the project rule file wires into — a behavior gate, not a
    configuration feature.
 
+Amendment (2026-12-18) — **an oversized diff is reviewed in parts, not withheld.** Decision 6's cap rested on one session having to page a diff itself. That premise is gone: coverage passes deliver a diff in bounded parts ([ADR 0025](0025-coverage-passes.md)) and a large change is reviewed by parallel slices that carry their diff in the prompt ([ADR 0027](0027-slice-fan-out-of-a-large-change.md)). What the cap had become was a hole — a hand-written diff past 200 KB was excluded whole, in no session's review, with a snapshot audit for company — and a snapshot audit is not a diff review. So:
+
+- **`OVERSIZED_DIFF_BYTES = 200_000` is a mark, not an exclusion.** A selected file whose diff body is past it carries `oversized` on the decision, on `ChangedFile` and on `data.run.files[]`, hunks intact; the reviewer's changed-file list says its diff is delivered in parts. The slice fan-out delivers it to several sessions of round 1, a contiguous part to each, for as long as the plan has a slice to spare under `MAX_SLICES`; what it has no slice for is left to the coverage passes (ADR 0027, note of the same date).
+- **`MAX_DIFF_FILE_BYTES` is audit's own cap**, `MAX_AUDIT_FILE_BYTES` (1,000,000), for audit's reason: a text diff past it is not meaningfully reviewable in parts any more than a file is in one. Past the cap a file is excluded as before, under the same gate and reason. The boundary stays exact: at the cap selected, one byte over excluded.
+- **An explicit include lifts the cap and not the mark:** a large diff is delivered in parts whoever asked for it.
+- **`pir find --preview` shows the mark** — `oversized` on the file, a count in the summary — and its policy carries `oversizedDiffBytes` beside `maxDiffBytes`. `FILTER_VERSION` does not move: audit output is unchanged.
+- **No flag turns the split off.** `--slices off` restores one general session, whose coverage passes then deliver an oversized diff serially, as they deliver any large file today.
+
 ### Consequences
 
 - Change mode stops spending reviewer budget on binaries, lockfiles,
@@ -108,8 +116,10 @@ and the operator must see what was withheld and why.
   the coverage denominator stays reachable; selection is auditable before a
   run is paid for. The end-to-end benchmark is the surface meant to measure the effect on real PRs.
 - The recall trade is real: an interesting lockfile or generated-file change
-  is no longer diff-reviewed by default, and the 200KB cap can withhold a
-  large hand-written diff (the reviewer can still read the file at head).
+  is no longer diff-reviewed by default, and the 200KB cap could withhold a
+  large hand-written diff (the reviewer could still read the file at head) —
+  until the 2026-12-18 amendment, which reviews such a diff in parts and
+  withholds only one past the 1MB cap.
   the project rule file is the sanctioned explicit include. Ordinary `.npmrc`
   config changes are withheld because the gate cannot tell a registry URL from
   an auth token.
