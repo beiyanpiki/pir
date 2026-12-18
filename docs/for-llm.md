@@ -322,13 +322,19 @@ For review results, inspect these fields in order:
 5. Audit `data.coverage` and `suspectedDuplicates`: account for scope.
    In change mode, `data.run.files[]` lists every changed file; a file with
    `excluded: true` (+ `excludedReason`) had its diff body withheld by the
-   file filter (binary, secret path, skip pattern, oversized diff). Metadata
+   file filter (binary, secret path, skip pattern, or a diff over 1,000,000
+   bytes). Metadata
    is intact, the patch is not: do not claim to have reviewed those files,
    and do not ask a session for their diff — `get_change` refuses. For the
    secret gates (dotenv/SSH/credential files) `read_code` and `search_text`
    refuse the path on every revision in change mode, so the file body is
    unreachable through the review tools as well; the builtin filesystem tools
-   read the working tree and are not evidence.
+   read the working tree and are not evidence. A file with `oversized: true`
+   is reviewed, not withheld: its diff is too large for one prompt (over
+   200,000 bytes) and reaches sessions in parts — several slice sessions in
+   round 1, then coverage passes — so it counts in the coverage figures like
+   any reviewed file, and no one session paged it whole. A diff review of it
+   needs no other command.
 6. `usage`, `usageComplete`, `estimatedTokens`, and `durationMs`: report
    measured cost/usage only when available.
 
@@ -379,8 +385,11 @@ the per-file ledger of a recorded audit run from the local project database.
 Before paying for a change review, `pir find --preview [--json]` returns the
 change set a real find of the same range would review plus the per-file
 selection: `path`, `status`, `additions`/`deletions`, `excluded`,
-`excludedReason` and the filter `gate` (`binary`, `secret`,
-`skip-pattern`, `oversized-diff`, `not-included`) — no run, no model, no
+`excludedReason`, the filter `gate` (`binary`, `secret`,
+`skip-pattern`, `oversized-diff`, `not-included`) and, for a reviewed
+diff over `oversizedDiffBytes` (200,000), `oversized: true` — such a diff is
+reviewed in parts, and only one over `maxDiffBytes` (1,000,000) is excluded
+under `oversized-diff` — no run, no model, no
 writes. Run-shaping flags (`--max-rounds`, `--max-tokens`,
 `--max-findings`, `--verify-concurrency`, `--min-confidence`,
 `--fail-on`, `--model`, `--model-timeout`, `--verify-model`, `--angles`, `--slices`, `--plugins`)
@@ -731,7 +740,7 @@ The pass must read at head the new-side region of what it delivered before `fini
 A pass never clears the reviewer's completion signal or its request for another round, a failed pass fails the run like any reviewer round, and coverage still never makes a run `incomplete`. In the run manifest each pass round carries `coveragePass: true` in `rounds[]`, its session ref carries it in `sessions[]`, its transcript is `reviewer-rN-coverage.json`, and the pass's live `session-start` event carries it too, so the web timeline can name the session while the run streams; progress reports `coverage pass N: delivering K unread diff hunk(s) across F file(s) (B of T unread)`.
 
 The slice fan-out (ADR 0027). A large reviewed change — more than 48,000 diff characters, or more than 24 reviewed files with at least 12,000 — does not go to one general discovery session: the supervisor plans the change into slices before any session exists, and round 1 is one reviewer session per slice, at most 4 at a time.
-A slice is a group of files — coupled ones stay together, a definition with the call sites the change touches inside it and a test with the source it tests; the rest is packed in change-set file order — of at most 32,000 diff characters and 16 files where the diff allows, and never more than 16 slices. Each session owns its files: its prompt carries the whole change's file list and structural map, then its own files' hunks as raw diff lines (at most 48,000 characters), then the process. The delivered hunks count as covered the moment the session is prompted; what the cap left out, and every hunk of a slice whose review did not complete, is left for coverage passes after the fan-out — which run only while neither a budget nor the `--max-findings` cap has ended the run. Before `finish_round` is accepted the session must read each delivered hunk's new-side region at head (refused at most twice); a hunk the inline cap left out is not asked of that session, and is read by the coverage pass that delivers it under the same check. It records only defects whose faulty lines are in its own files, and `--max-findings` is one cap shared by every slice.
+A slice is a group of files — coupled ones stay together, a definition with the call sites the change touches inside it and a test with the source it tests; the rest is packed in change-set file order — of at most 32,000 diff characters and 16 files where the diff allows, and never more than 16 slices. Each session owns its files: its prompt carries the whole change's file list and structural map, then its own files' hunks as raw diff lines (at most 48,000 characters), then the process. The delivered hunks count as covered the moment the session is prompted; what the cap left out, and every hunk of a slice whose review did not complete, is left for coverage passes after the fan-out — which run only while neither a budget nor the `--max-findings` cap has ended the run. The exception is a slice that owns an oversized file (`oversized: true` in `files[]`, a diff over 200,000 bytes): its diff is delivered in parts, a contiguous one to each of several slice sessions of that same round, each owning the lines it carries, while the plan has a slice to spare among its sixteen; only what the plan has no slice for goes to the passes. Such a diff is covered by delivery alone — every line must have reached a session that completed, whatever other sessions read of the file — so a part whose two sessions fail is a failed slice (the run ends `incomplete` naming it) whose lines a coverage pass delivers again, exactly those. Before `finish_round` is accepted the session must read each delivered hunk's new-side region at head (refused at most twice); a hunk the inline cap left out is not asked of that session, and is read by the coverage pass that delivers it under the same check. It records only defects whose faulty lines are in its own files — in the lines it carries, for a part — and `--max-findings` is one cap shared by every slice.
 The round is composed like the angle fan-out's: near-duplicates collapse across slices, finding ids are reassigned uniquely, and one verification drain follows in the same round. A later general round receives every slice's summary prefixed `[slice N]`. `--angles` is skipped on a change that fans out.
 A slice session that fails is retried once with a fresh session. A slice that fails twice is recorded, not thrown: the run ends `incomplete`, the JSON result and the run manifest carry `sliceFailures` (the slice, its files, the error, and `unreadHunks` — how many of its hunks no session had received when the run ended), and the text report prints one line per failed slice that says which of the two it is: the diff reached coverage passes or other sessions' reads only, or that many hunks of it reached no session. The diff goes to coverage passes when one can run; once a budget or the `--max-findings` cap has ended the run none does, and those hunks are reviewed by nobody. Only when every slice fails does the run fail.
 The reporting cap binds the whole fan-out: every slice records what its own files hold, so a change wide enough to fan out usually records more candidates than one general session does, and `--max-findings` (10 by default) is one ceiling for all of them. Once it is reached the run stops and the remaining candidates stay pending — `pendingCandidates` in the JSON result, `pending: N candidates were not verified` in the text report, and the run is `incomplete`. On a 66-file change the default cap was reached with 7 candidates unverified. When every candidate of a large change must be verified, raise `--max-findings` or pass `--max-findings unlimited`; pending candidates can be listed with `pir findings list --status candidate`.

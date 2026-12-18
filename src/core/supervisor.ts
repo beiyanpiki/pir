@@ -11,7 +11,7 @@ import { buildMemoryPack, matchIssueHistory } from "../memory/retrieval.js";
 import { runTranscriptDir, transcriptsEnabled } from "../agents/transcripts.js";
 import type { AgentSessionFactory, SessionUsage } from "../agents/types.js";
 import { ReviewerRoundError, runReviewerRound, type ReviewerRoundResult } from "../agents/reviewer.js";
-import { resolveAngleIds, coveragePassLines, sliceLines, structureLines, type AngleDef, type CoveragePassContext, type SliceContext } from "../agents/prompts.js";
+import { resolveAngleIds, coveragePassLines, sliceLines, structureLines, type AngleDef, type CoveragePassContext, type SliceContext, type SliceRun } from "../agents/prompts.js";
 import { runVerifier } from "../agents/verifier.js";
 import { loadBuiltInPacks, resolveLanguagePacks, type ActivePack } from "../plugins/index.js";
 import { applyProjectRules, loadProjectRules, type ProjectRulesSummary } from "../rules/project-rules.js";
@@ -22,9 +22,9 @@ import { CoverageLedger, type CoverageSummary } from "./coverage.js";
 import { calculateInformationGain, shouldStop } from "./convergence.js";
 import { expandFrontier } from "./frontier.js";
 import { applyVerdict, computeRunVerdict, createReviewState, reportedCount, type RoundInfo, type RunVerdict } from "./review-state.js";
-import { ChangeCoverage, COVERAGE_PASS_MAX_CHARS, COVERAGE_PASS_MAX_HUNKS, hunkChars, type CoveragePassChunk } from "./change-coverage.js";
+import { ChangeCoverage, COVERAGE_PASS_MAX_CHARS, COVERAGE_PASS_MAX_HUNKS, hunkChars, type CoveragePassChunk, type CoveragePassHunk } from "./change-coverage.js";
 import { buildChangeStructure, type ChangeStructure, type StructureContext } from "./change-structure.js";
-import { isLargeChange, planSlices, sliceFilesOf, SLICE_FANOUT_CONCURRENCY, SLICE_INLINE_MAX_CHARS, type Slice, type SliceFailure, type SlicePlan } from "./change-slices.js";
+import { isLargeChange, MAX_SLICES, planSlices, sliceFilesOf, SLICE_FANOUT_CONCURRENCY, SLICE_INLINE_MAX_CHARS, type Slice, type SliceFailure, type SlicePlan } from "./change-slices.js";
 import { ANGLE_FANOUT_FAILURE_LABEL, buildFanoutIdMap, SLICE_FANOUT_FAILURE_LABEL, fanoutSessionCandidates, foldFanoutIdMaps, mergeFanoutFailures, reassignFanoutDisplayIds, runFanoutRound, settleFailedFanoutSession, settleFanoutSession, type FanoutFailure, type FanoutIdMapSession, type FanoutOutcome, type FanoutSuccess } from "./fanout.js";
 import { userBackgroundRecord, type UserBackground } from "./user-background.js";
 import type { VerifiedFinding } from "../findings/types.js";
@@ -510,16 +510,36 @@ async function drainVerifications(
  * ledger's file order, so a file's hunks are contiguous, but grouping by path
  * keeps that a property of the output rather than an assumption about the
  * input.
+ *
+ * `siblings` is given by a slice session that is one part of an oversized
+ * diff (ADR 0004 Part I as amended): for a hunk it carries only in part, the
+ * runs of slice sessions of the same round that delivered the lines it
+ * starts after and that receive the lines it leaves. Absent, the notes name
+ * a coverage pass — a pass's own delivery, or a slice whose leftover is the
+ * passes'.
  */
-function deliveredFiles(chunk: CoveragePassChunk, fileStatus: ReadonlyMap<string, string>): CoveragePassContext["files"] {
+function deliveredFiles(
+  chunk: CoveragePassChunk,
+  fileStatus: ReadonlyMap<string, string>,
+  siblings: (hunk: CoveragePassHunk) => { startedBySlices?: SliceRun; continuedBySlices?: SliceRun; passAfter?: true } = () => ({}),
+): CoveragePassContext["files"] {
   const files = new Map<string, { path: string; status: string; hunks: Array<CoveragePassContext["files"][number]["hunks"][number]> }>();
-  for (const { path, hunkIndex, header, lines, remainingLines, offset, newStart, newLineCount } of chunk.hunks) {
+  for (const hunk of chunk.hunks) {
+    const { path, hunkIndex, header, lines, remainingLines, offset, newStart, newLineCount } = hunk;
     let file = files.get(path);
     if (!file) {
       file = { path, status: fileStatus.get(path) ?? "modified", hunks: [] };
       files.set(path, file);
     }
-    file.hunks.push({ hunkIndex, header, lines, remainingLines, offset, newStart, newLineCount });
+    const { startedBySlices, continuedBySlices, passAfter } = siblings(hunk);
+    file.hunks.push({
+      hunkIndex, header, lines, remainingLines, offset, newStart, newLineCount,
+      ...(offset > 0 && startedBySlices ? { startedBySlices } : {}),
+      ...(remainingLines > 0 && continuedBySlices ? { continuedBySlices } : {}),
+      ...(remainingLines > 0 && continuedBySlices && passAfter ? { passAfter: true as const } : {}),
+      ...(hunk.deliveredAfter > 0 ? { deliveredAfter: hunk.deliveredAfter } : {}),
+      ...(hunk.deliveredInParts ? { deliveredInParts: true as const } : {}),
+    });
   }
   return [...files.values()];
 }
@@ -621,6 +641,12 @@ function unreadHunksIn(coverage: Pick<ChangeCoverage, "unreadHunks">, paths: Rea
 
 /** One slice of the fan-out with everything its sessions need, and the record of every session run for it. */
 interface FanoutSlice {
+  /**
+   * The slice as its one session sees it: its position among the slices that
+   * run, the files it owns, and what it delivers. A part of an oversized
+   * diff is a slice of its own (ADR 0004 Part I as amended) — then `chars`
+   * and `hunks` are this part's delivery, and `oversized` is the plan slice's.
+   */
   slice: Slice;
   /** What its sessions receive: the files they own and the hunks delivered inline. */
   context: SliceContext;
@@ -632,45 +658,124 @@ interface FanoutSlice {
   attempts: Array<{ ref?: RunSessionRef; outcome: FanoutOutcome<ReviewerRoundResult> }>;
 }
 
+/** The slice fan-out of a large change, prepared before any session exists. */
+interface SliceFanout {
+  plan: SlicePlan;
+  /** One entry per session round 1 runs, in slice order — a part of an oversized diff among them. */
+  slices: FanoutSlice[];
+  /** The plan slices delivered in more than one part: the files each owns, and how many parts. */
+  split: Array<{ files: string[]; parts: number }>;
+  /** Every hunk of a diff delivered in more than one part: covered by delivery alone, whatever a session reads of them. */
+  deliveryOnlyHunks: Array<{ path: string; hunkIndex: number }>;
+}
+
 /**
  * Prepare the slice fan-out of a large change (ADR 0027), or null when the change does not fan out: the option is off, or the reviewed diff is below the threshold.
  *
- * Every slice's delivery is planned here — before any session exists, from an untouched ledger — so a slice's prompt carries the same hunks whatever the order the sessions run in: its own files' unread hunks, packed by the coverage ledger's own rules under the slice inline cap. What the cap leaves out stays unread for the coverage passes after the fan-out.
+ * Every slice's delivery is planned here — before any session exists, so a slice's prompt carries the same hunks whatever the order the sessions run in: its own files' unread hunks, packed by the coverage ledger's own rules under the slice inline cap. What the cap leaves out stays unread for the coverage passes after the fan-out — unless the slice owns an oversized file (ADR 0004 Part I as amended). Then the remainder is packed again, each part a slice and a session of its own, for as long as the fan-out has a slice to spare under `MAX_SLICES`: a diff too large for one prompt is reviewed in round 1, by parallel sessions that each own a contiguous part of it, instead of serially by passes that own nothing. Every slice's first delivery is fixed before any part is planned, so no slice loses its session to another's parts, and spare slices go to the oversized slices in plan order.
+ *
+ * The parts are packed and recorded on a planning ledger of this function's own, never the run's: recording a part is how the next one resumes where it stopped, and the run's ledger must still say nothing was delivered until a session is replayed.
  */
 function prepareSliceFanout(
   changeSet: ChangeSet,
-  coverage: Pick<ChangeCoverage, "nextCoveragePass">,
   structure: StructureContext | null,
   mode: "auto" | "off" | undefined,
-): { plan: SlicePlan; slices: FanoutSlice[] } | null {
+): SliceFanout | null {
   if (mode === "off") return null;
   const files = sliceFilesOf(changeSet.files);
   if (!isLargeChange({ files: files.length, chars: files.reduce((sum, file) => sum + file.chars, 0) })) return null;
   const plan = planSlices({ files, structure });
   const fileStatus = new Map(changeSet.files.map((file) => [file.path, file.status]));
-  return {
-    plan,
-    slices: plan.slices.map((slice) => {
-      // No hunk bound of its own: a slice is bounded by its files, and the inline cap bounds what it delivers.
-      const chunk = coverage.nextCoveragePass({ maxChars: SLICE_INLINE_MAX_CHARS, maxHunks: Number.POSITIVE_INFINITY, paths: new Set(slice.files.map((file) => file.path)) })
-        ?? { hunks: [], hunksTotal: 0, filesTotal: 0, unreadBefore: 0, unreadAfter: 0 };
+  const planning = new ChangeCoverage(changeSet);
+  const empty: CoveragePassChunk = { hunks: [], hunksTotal: 0, filesTotal: 0, unreadBefore: 0, unreadAfter: 0 };
+  // No hunk bound of its own: a slice is bounded by its files, and the inline cap bounds what it delivers.
+  const pack = (paths: ReadonlySet<string>): CoveragePassChunk =>
+    planning.nextCoveragePass({ maxChars: SLICE_INLINE_MAX_CHARS, maxHunks: Number.POSITIVE_INFINITY, paths }) ?? empty;
+  const deliver = (chunk: CoveragePassChunk): void => {
+    for (const hunk of chunk.hunks) planning.recordHunk(hunk.path, hunk.hunkIndex, hunk.lines.length, hunk.offset);
+  };
+  const deliveries = plan.slices.map((slice) => {
+    const paths = new Set(slice.files.map((file) => file.path));
+    const chunk = pack(paths);
+    deliver(chunk);
+    return { slice, paths, chunks: [chunk] };
+  });
+  let spare = MAX_SLICES - plan.slices.length;
+  for (const { slice, paths, chunks } of deliveries) {
+    if (!slice.files.some((file) => file.oversized)) continue;
+    while (spare > 0) {
+      const chunk = pack(paths);
+      if (chunk.hunks.length === 0) break;
+      deliver(chunk);
+      chunks.push(chunk);
+      spare -= 1;
+    }
+  }
+  // Slice positions are assigned over every part, so the slices of one delivery are consecutive.
+  const count = deliveries.reduce((sum, { chunks }) => sum + chunks.length, 0);
+  let index = 0;
+  const slices: FanoutSlice[] = [];
+  const split: SliceFanout["split"] = [];
+  const deliveryOnlyHunks: SliceFanout["deliveryOnlyHunks"] = [];
+  for (const { slice, paths, chunks } of deliveries) {
+    const of = chunks.length;
+    const deliveredWhole = chunks.reduce((sum, chunk) => sum + chunk.hunks.filter((hunk) => hunk.remainingLines === 0).length, 0);
+    if (of > 1) {
+      split.push({ files: slice.files.map((file) => file.path), parts: of });
+      // Every hunk of the file, carried by a part or left for a pass alike: covered by delivery alone (dogfood F-259).
+      for (const file of changeSet.files) {
+        if (!paths.has(file.path)) continue;
+        for (let hunkIndex = 0; hunkIndex < file.hunks.length; hunkIndex++) deliveryOnlyHunks.push({ path: file.path, hunkIndex });
+      }
+    }
+    // Which parts carry each hunk — keyed as the ledger keys a hunk — and what the last of them leaves of it. A hunk's parts are consecutive and in order, since the planning ledger resumes it where the last part stopped.
+    const carriers = new Map<string, { positions: number[]; left: number }>();
+    for (const [position, part] of chunks.entries()) {
+      for (const hunk of part.hunks) {
+        const key = `${hunk.path}\u0000${hunk.hunkIndex}`;
+        const carrier = carriers.get(key);
+        if (carrier) {
+          carrier.positions.push(position);
+          carrier.left = hunk.remainingLines;
+        } else carriers.set(key, { positions: [position], left: hunk.remainingLines });
+      }
+    }
+    for (const [position, chunk] of chunks.entries()) {
+      index += 1;
       const context: SliceContext = {
-        index: slice.index,
-        total: plan.slices.length,
+        index,
+        total: count,
         files: slice.files.map(({ path, status }) => ({ path, status })),
-        delivery: deliveredFiles(chunk, fileStatus),
+        // A hunk other parts carry too names the sessions that got its earlier lines and those that get the rest: its parts' runs, as slice positions.
+        delivery: deliveredFiles(chunk, fileStatus, (hunk) => {
+          const carried = carriers.get(`${hunk.path}\u0000${hunk.hunkIndex}`) ?? { positions: [position], left: hunk.remainingLines };
+          const first = carried.positions[0]!;
+          const last = carried.positions[carried.positions.length - 1]!;
+          // The parts of one delivery are consecutive slices, this one at `position` among them.
+          const base = index - position;
+          return {
+            ...(first < position ? { startedBySlices: { first: base + first, last: index - 1 } } : {}),
+            ...(last > position ? { continuedBySlices: { first: index + 1, last: base + last } } : {}),
+            // The last part stopped inside the hunk — the fan-out had no slice left — so a pass delivers what it left (dogfood F-260).
+            ...(last > position && carried.left > 0 ? { passAfter: true as const } : {}),
+          };
+        }),
         // A hunk delivered only in part is still to come: a later pass continues it.
-        hunksUndelivered: slice.hunks - chunk.hunks.filter((hunk) => hunk.remainingLines === 0).length,
+        hunksUndelivered: slice.hunks - deliveredWhole,
+        ...(of > 1 ? { part: { number: position + 1, of } } : {}),
       };
-      return {
-        slice,
+      const deliveredChars = chunk.hunks.reduce((sum, hunk) => sum + hunkChars(hunk.header, hunk.lines), 0);
+      slices.push({
+        // A slice delivered whole is the plan's own slice, at its position among the sessions; a part reports what it delivers.
+        slice: of > 1 ? { ...slice, index, chars: deliveredChars, hunks: chunk.hunks.length } : { ...slice, index },
         context,
-        deliveredChars: chunk.hunks.reduce((sum, hunk) => sum + hunkChars(hunk.header, hunk.lines), 0),
+        deliveredChars,
         section: sliceLines(context).join("\n\n"),
         attempts: [],
-      };
-    }),
-  };
+      });
+    }
+  }
+  return { plan, slices, split, deliveryOnlyHunks };
 }
 
 export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
@@ -695,9 +800,11 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
 
   const requestedHead = options.head ?? (await getHeadCommit(deps.repoRoot));
   // File filter: the change-mode gate runs once, before any session exists — binary,
-  // secret paths (non-overridable), skip patterns, oversized single-file diff.
+  // secret paths (non-overridable), skip patterns, the single-file diff cap.
   // Excluded files keep their path/status/churn metadata but arrive with no
   // hunks, so no reviewer/verifier tool can put their diff body in a prompt.
+  // A diff that is merely oversized is marked, not excluded: the slice
+  // fan-out delivers it to several sessions in parts (ADR 0004 Part I as amended).
   const changeSet = applyChangeFilter(
     await buildChangeSet(deps.repoRoot, options.base ?? `${requestedHead}^`, requestedHead),
   );
@@ -829,7 +936,9 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
   const errors = { verificationErrors: 0, uncertaintyReasons: {} as Partial<Record<UncertaintyReason, number>> };
 
   // ADR 0027: a large change fans round 1 out over the slices of its diff. The plan and every slice's delivery are fixed here, before any session exists, so no session's prompt depends on another's timing.
-  const sliceFanout = prepareSliceFanout(changeSet, changeCoverage, structure?.context ?? null, options.slices);
+  const sliceFanout = prepareSliceFanout(changeSet, structure?.context ?? null, options.slices);
+  // Every hunk of a diff delivered in parts is covered by delivery alone (ADR 0004 Part I as amended, dogfood F-258, F-259): a part's session reads its own part, and that must not pass for a review of a failed part's lines — its own sessions' read no more than a sibling's — nor of a remainder no slice was spare for.
+  for (const { path, hunkIndex } of sliceFanout?.deliveryOnlyHunks ?? []) changeCoverage.markDeliveryOnly(path, hunkIndex);
   const sliceFailures: SliceFailure[] = [];
   /**
    * What became of a failed slice's diff is known only once the run is over: a coverage pass may have delivered it, or a budget or the cap may have ended the run first. The ledger's count is taken when the slice fails and again wherever the run ends (dogfood F-241).
@@ -840,9 +949,11 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
   /** The fan-out's two progress lines, said once — when round 1 actually fans out, not when a ceiling already spent ends the run before it. */
   const announceSliceFanout = (): void => {
     if (!sliceFanout) return;
-    const { plan } = sliceFanout;
+    const { plan, slices, split } = sliceFanout;
     const largest = plan.slices.reduce((largest, slice) => (slice.chars > largest.chars ? slice : largest));
-    onProgress({ type: "info", message: `slice fan-out: ${plan.files} reviewed file(s), ${plan.chars} diff characters → ${plan.slices.length} slice(s), largest ${largest.chars} characters in ${largest.files.length} file(s)` });
+    // A diff too large for one prompt is several of the slices, not one that passes finish serially (ADR 0004 Part I as amended): the line says how many.
+    const parts = split.length > 0 ? ` — ${split.length} oversized diff(s) delivered in ${split.reduce((sum, { parts }) => sum + parts, 0)} part(s)` : "";
+    onProgress({ type: "info", message: `slice fan-out: ${plan.files} reviewed file(s), ${plan.chars} diff characters → ${slices.length} slice(s), largest ${largest.chars} characters in ${largest.files.length} file(s)${parts}` });
     // Both occupy round 1. A change large enough to slice is served by slices — one session per part of the diff, each with that part in its prompt — and the angles are skipped.
     if (angles.length > 0) {
       onProgress({ type: "info", message: `slice fan-out: --angles is skipped for this review — on a large change slices take precedence over the angle fan-out (requested: ${angles.map((angle) => angle.id).join(", ")})` });
@@ -1109,7 +1220,7 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
         // Replay the round's coverage evidence the moment it exists: anything
         // throwing later in the round (drain, budget, persistence) must not
         // discard the reviewer's deliberate reads from the ledger (F-122).
-        for (const hunk of result.coverageEvidence?.hunks ?? []) changeCoverage.recordHunk(hunk.path, hunk.hunkIndex, hunk.lines);
+        for (const hunk of result.coverageEvidence?.hunks ?? []) changeCoverage.recordHunk(hunk.path, hunk.hunkIndex, hunk.lines, hunk.offset);
         for (const read of result.coverageEvidence?.reads ?? []) changeCoverage.recordRead(read.path, read.range);
         // ADR 0025: the delivered diff is prompt content too, so a usage-less pass session's fallback estimate charges its rendered section (F-7/F-9, the PROJECT RULES precedent).
         budget.chargeSession(result.usage, "reviewer", memoryPack.text, reviewerLanguageGuidance, background?.text, projectRuleApplication.section, pass ? coveragePassLines(pass).join("\n\n") : undefined, result.assistantText, result.summary, structureSection);
@@ -1166,7 +1277,7 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
       // The failed round's usage and deliberate reads still count toward the run — unless the fan-out that failed already settled its sessions (ADR 0027): charging again would double them, and replaying would count a failed slice's delivered diff.
       if (!error.settled) {
         budget.chargeSession(error.usage, "reviewer", error.message);
-        for (const hunk of error.coverageEvidence?.hunks ?? []) changeCoverage.recordHunk(hunk.path, hunk.hunkIndex, hunk.lines);
+        for (const hunk of error.coverageEvidence?.hunks ?? []) changeCoverage.recordHunk(hunk.path, hunk.hunkIndex, hunk.lines, hunk.offset);
         for (const read of error.coverageEvidence?.reads ?? []) changeCoverage.recordRead(read.path, read.range);
       }
     }

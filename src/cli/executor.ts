@@ -186,8 +186,10 @@ ${MODEL_TIMEOUT_HELP}
   --preview           print the file selection a real find of the same range
                       would review: per-file status and churn, plus
                       selected or excluded with the gate's reason — binary,
-                      secret paths, skip patterns, oversized single-file
-                      diff. Excluded files stay visible as metadata; their
+                      secret paths, skip patterns, a diff over 1,000,000
+                      bytes. An oversized diff (over 200,000 bytes) is
+                      selected: the slice fan-out reviews it in parts.
+                      Excluded files stay visible as metadata; their
                       diff bodies never reach a model. No run, no model, no
                       writes; run-shaping flags are rejected
   --detach            return once the run is accepted instead of waiting
@@ -1714,14 +1716,16 @@ async function cmdAudit(
  * run makes, so what is previewed is what gets reviewed by construction.
  * Excluded files are reported with their path/status/churn and the gate's
  * reason: the reviewer's view is "this changed, and you may not read its
- * diff". No run row, no model session, no writes.
+ * diff". An oversized diff — too large for one prompt, under the cap — is
+ * selected and marked `oversized`: a real find delivers it to several slice
+ * sessions in parts. No run row, no model session, no writes.
  */
 async function renderFindPreview(
   ctx: Ctx,
   input: { base: string | undefined; head: string | undefined; json: boolean; emit: Emit },
 ): Promise<number> {
   const { buildChangeSet } = await import("../changes/change-set.js");
-  const { DEFAULT_SKIP_PATTERNS, FILTER_VERSION, MAX_DIFF_FILE_BYTES, SECRET_PATH_PATTERNS, selectChangeFiles } = await import("../changes/filter.js");
+  const { DEFAULT_SKIP_PATTERNS, FILTER_VERSION, MAX_DIFF_FILE_BYTES, OVERSIZED_DIFF_BYTES, SECRET_PATH_PATTERNS, selectChangeFiles } = await import("../changes/filter.js");
   const { getHeadCommit } = await import("../changes/git.js");
   const emit = input.emit;
   // Ref labels stay labels ("HEAD^") in the readout; only the diff is pinned
@@ -1741,6 +1745,7 @@ async function renderFindPreview(
       ...(file.oldPath ? { oldPath: file.oldPath } : {}),
       ...(decision.reason ? { excludedReason: decision.reason } : {}),
       ...(decision.gate ? { gate: decision.gate } : {}),
+      ...(decision.oversized ? { oversized: true as const } : {}),
     };
   });
   const byGate: Record<string, number> = {};
@@ -1748,6 +1753,7 @@ async function renderFindPreview(
     if (decision.gate) byGate[decision.gate] = (byGate[decision.gate] ?? 0) + 1;
   }
   const selected = decisions.filter((decision) => decision.selected).length;
+  const oversized = files.filter((file) => file.oversized).length;
   const counts = { total: files.length, selected, excluded: files.length - selected, byGate };
   const note = "no run is created and no model is used; this is the same change set and filter a real find would use";
   const gates = ["binary", "secret", "not-included", "skip-pattern", "oversized-diff"];
@@ -1765,6 +1771,7 @@ async function renderFindPreview(
             version: FILTER_VERSION,
             gates,
             maxDiffBytes: MAX_DIFF_FILE_BYTES,
+            oversizedDiffBytes: OVERSIZED_DIFF_BYTES,
             secretPaths: SECRET_PATH_PATTERNS,
             defaultExclusions: DEFAULT_SKIP_PATTERNS,
           },
@@ -1785,13 +1792,15 @@ async function renderFindPreview(
   const lines = [
     `find preview: merge-base ${changeSet.mergeBase} -> head ${changeSet.headCommit ?? changeSet.head} (${changeSet.files.length} files, ${changeSet.churn} changed lines)`,
     `requested base: ${requestedBase}; filter version ${FILTER_VERSION} (gates: ${gates.join(" -> ")}, ${MAX_DIFF_FILE_BYTES}-byte diff cap)`,
-    `files: ${counts.total} total — ${counts.selected} selected, ${counts.excluded} excluded${gateSummary ? ` (${gateSummary})` : ""}`,
+    `files: ${counts.total} total — ${counts.selected} selected${oversized > 0 ? ` (${oversized} oversized)` : ""}, ${counts.excluded} excluded${gateSummary ? ` (${gateSummary})` : ""}`,
     "excluded files keep path/status/churn metadata; their diff bodies never reach a model",
+    // Said only when there is one: a change without an oversized diff reads exactly as before.
+    ...(oversized > 0 ? [`an oversized diff (over ${OVERSIZED_DIFF_BYTES} bytes) is selected: the slice fan-out reviews it in parts`] : []),
   ];
   for (const file of files) {
     const state = file.excluded ? "excluded" : "selected";
     const rename = file.oldPath ? ` (from ${file.oldPath})` : "";
-    const reason = file.excludedReason ? `  (${file.excludedReason})` : "";
+    const reason = file.excludedReason ? `  (${file.excludedReason})` : file.oversized ? "  (oversized diff: reviewed in parts)" : "";
     lines.push(`  ${state.padEnd(10)}${file.status.padEnd(10)}+${file.additions}/-${file.deletions}${" ".repeat(Math.max(1, 8 - `+${file.additions}/-${file.deletions}`.length))}${file.path}${rename}${reason}`);
   }
   lines.push(note);

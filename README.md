@@ -377,9 +377,13 @@ run persisted as it went, from the local project database.
 Change mode filters before an agent ever sees the diff. After the change set is
 built, each file passes four gates in order — binary, secret paths (never
 overridable), skip patterns (vendored dependencies, build output, lockfiles,
-minified files), and an oversized single-file diff — and an excluded file keeps
-its path, status and churn metadata but loses its diff body, so no reviewer
-session can page it. Excluded files are reported, not hidden: `files[]` in the
+minified files), and a single-file diff over 1,000,000 bytes — and an excluded
+file keeps its path, status and churn metadata but loses its diff body, so no
+reviewer session can page it. A diff that is merely oversized — over 200,000
+bytes, too large for any one prompt — is not excluded: it is reviewed in
+parts, delivered to several slice sessions in round 1 and then to coverage
+passes, and `files[]` marks it `oversized`. Excluded files are reported, not
+hidden: `files[]` in the
 `find --json` envelope and in the run manifest carries `excluded` (always
 present) and `excludedReason` (only when filtered), additively — every
 pre-existing field keeps its name and value. Secrets are the one absolute gate:

@@ -96,13 +96,25 @@ export const SECRET_PATH_PATTERNS: PathRule[] = [
 export const SECRET_PATH_EXEMPT_BASENAMES = new Set([".env.example", ".env.sample", ".env.template"]);
 
 /**
- * Single-file diff cap for change mode. Deliberately far below
- * MAX_AUDIT_FILE_BYTES: a diff body is paged inside one reviewer session
- * (`get_change` returns at most 120 raw lines per call) within one or two
- * rounds, while an audit pages a whole file across dedicated work units. At
- * ~4 chars/token this is ~50k tokens — already a large slice of one session.
+ * An oversized single-file diff (ADR 0004 Part I, amended 2026-12-18): more
+ * bytes of pageable diff body than one reviewer prompt should carry. The file
+ * is reviewed all the same — the slice fan-out delivers its diff to several
+ * sessions, a contiguous part to each (ADR 0027) — and `oversized` on the
+ * decision tells the planner which files to split. At ~4 chars/token the
+ * boundary is ~50k tokens, the size the exclusion cap had until 2026-12-18.
  */
-export const MAX_DIFF_FILE_BYTES = 200_000;
+export const OVERSIZED_DIFF_BYTES = 200_000;
+
+/**
+ * Single-file diff cap for change mode: audit's own cap, for audit's reason —
+ * a text diff past this is not meaningfully reviewable in parts any more than
+ * a file is in one — and above it a file is excluded. Until 2026-12-18 the
+ * cap was `OVERSIZED_DIFF_BYTES` and excluded everything above it, because
+ * one reviewer session had to page the whole diff itself; a diff is no longer
+ * handed to one session (ADR 0025, ADR 0027), so only this outer bound is
+ * left, and it is audit's.
+ */
+export const MAX_DIFF_FILE_BYTES = MAX_AUDIT_FILE_BYTES;
 
 /** Why an entry is not machine-reviewable text. */
 export type EntryClass =
@@ -271,6 +283,12 @@ export interface ChangeFileDecision {
   gate?: ChangeFileGate;
   /** Present exactly when `selected` is false. */
   reason?: string;
+  /**
+   * Present when the file is selected and its diff is oversized
+   * (`OVERSIZED_DIFF_BYTES`): too large for one prompt, so the slice fan-out
+   * delivers it in parts. A mark, not an exclusion — the file is reviewed.
+   */
+  oversized?: true;
 }
 
 export interface ChangeFilterOptions {
@@ -310,20 +328,24 @@ export function selectChangeFile(file: FilterableFile, options: ChangeFilterOpti
     includes.some((include) => paths.some((path) => includeMatches(path, include)));
   if (includes.length > 0 && !included) return exclude("not-included", "outside the include scope");
   // An explicitly included file is an explicit ask: it bypasses the remaining
-  // two gates (skip patterns, diff size), and only those.
+  // two gates (skip patterns, the diff cap), and only those.
+  const bytes = diffBodyBytes(file);
   if (includes.length === 0) {
     // Gate 3 — skip patterns (explicit --skip first, then the default policy).
     const skip = (options.skipGlobs ?? []).find((glob) => pathMatchesGlob(file.path, glob));
     if (skip !== undefined) return exclude("skip-pattern", `--skip ${skip}`);
     const policy = DEFAULT_SKIP_PATTERNS.find((rule) => pathMatchesGlob(file.path, rule.glob));
     if (policy !== undefined) return exclude("skip-pattern", `default policy: ${policy.reason}`);
-    // Gate 4 — oversized single-file diff.
-    const bytes = diffBodyBytes(file);
+    // Gate 4 — oversized single-file diff: past the cap there is too much to
+    // review in parts at all, and the file is withheld as an audit withholds
+    // too large a file.
     if (bytes > MAX_DIFF_FILE_BYTES) {
       return exclude("oversized-diff", `oversized file diff (${bytes} bytes > ${MAX_DIFF_FILE_BYTES})`);
     }
   }
-  return { path: file.path, selected: true };
+  // Below the cap an oversized diff is a mark, include or not: it is reviewed,
+  // and the slice fan-out splits it because of the mark.
+  return { path: file.path, selected: true, ...(bytes > OVERSIZED_DIFF_BYTES ? { oversized: true as const } : {}) };
 }
 
 /**
@@ -339,17 +361,23 @@ export function selectChangeFiles(files: FilterableFile[], options: ChangeFilter
  * Apply the change-mode gate to a built change set. Excluded files keep every
  * metadata field (path/status/churn/language) but lose their hunks, so no code
  * path — `get_change`, the coverage ledger, or any future consumer of the
- * change set — can hand their diff body to a model. A change set with nothing
- * excluded is returned unchanged.
+ * change set — can hand their diff body to a model. A selected file whose
+ * diff is oversized is marked `oversized`, hunks intact, for the slice
+ * fan-out to split. A change set with nothing excluded and nothing marked is
+ * returned unchanged.
  */
 export function applyChangeFilter(changeSet: ChangeSet, options: ChangeFilterOptions = {}): ChangeSet {
   const decisions = selectChangeFiles(changeSet.files, options);
-  let excluded = 0;
+  let changed = 0;
   const files = changeSet.files.map((file, index) => {
     const decision = decisions[index]!;
-    if (decision.selected) return file;
-    excluded += 1;
+    if (decision.selected) {
+      if (!decision.oversized || file.oversized) return file;
+      changed += 1;
+      return { ...file, oversized: true };
+    }
+    changed += 1;
     return { ...file, hunks: [], excluded: true, excludedReason: decision.reason! };
   });
-  return excluded === 0 ? changeSet : { ...changeSet, files };
+  return changed === 0 ? changeSet : { ...changeSet, files };
 }

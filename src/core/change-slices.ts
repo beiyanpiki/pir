@@ -18,7 +18,12 @@ import type { StructureContext } from "./change-structure.js";
  * A slice owns whole files. What a slice's prompt actually inlines is decided
  * later by the coverage ledger, which packs the slice's undelivered hunks under
  * `SLICE_INLINE_MAX_CHARS`; what does not fit stays unread, and coverage passes
- * deliver it after the fan-out.
+ * deliver it after the fan-out. A slice that owns an oversized file
+ * (`SliceFile.oversized`) is the exception: its diff is packed under that cap
+ * again and again — each part its own session, while the fan-out has a slice
+ * to spare — until the file is exhausted. The supervisor does that in
+ * `prepareSliceFanout`, on a planning ledger, by the pass's own packing; this
+ * module only says which files are oversized.
  */
 
 /**
@@ -88,6 +93,8 @@ export interface SliceFile {
   /** Raw diff characters: each hunk's header plus its raw lines, one newline each. */
   chars: number;
   hunks: number;
+  /** The diff is oversized (`OVERSIZED_DIFF_BYTES`, ADR 0004 Part I as amended): too large for one prompt, so the slice that owns the file is delivered in parts. */
+  oversized: boolean;
 }
 
 /** One slice of the plan. */
@@ -150,6 +157,7 @@ export function sliceFilesOf(files: readonly ChangedFile[]): SliceFile[] {
       status: file.status,
       chars: file.hunks.reduce((sum, hunk) => sum + hunkChars(hunk.header, hunk.lines), 0),
       hunks: file.hunks.length,
+      oversized: file.oversized === true,
     }));
 }
 

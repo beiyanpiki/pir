@@ -49,11 +49,14 @@ export interface ReviewerRoundResult {
    * in its prompt — whole or in part — and on nothing else: an entry without
    * it is a page or an inlined listing, and covers its hunk whole. The two
    * kinds are told apart by exactly that mark (`settleFailedFanoutSession`,
-   * dogfood F-242). findIssues replays both into the run's shared
+   * dogfood F-242). `offset` is where in the hunk the delivered lines lie:
+   * the ledger places a delivery there rather than counting it, because the
+   * parts of one hunk settle in any order (ADR 0004 Part I as amended).
+   * findIssues replays both into the run's shared
    * ChangeCoverage; reads accumulate across rounds.
    */
   coverageEvidence?: {
-    hunks: Array<{ path: string; hunkIndex: number; lines?: number }>;
+    hunks: Array<{ path: string; hunkIndex: number; lines?: number; offset?: number }>;
     reads: Array<{ path: string; range: { startLine: number; endLine: number | null } }>;
   };
 }
@@ -63,7 +66,7 @@ export class ReviewerRoundError extends Error {
   readonly candidates: CandidateFinding[];
   readonly usage?: SessionUsage;
   /** coverage ledger: the failed session's coverage evidence, so its reads still land. */
-  readonly coverageEvidence?: { hunks: Array<{ path: string; hunkIndex: number; lines?: number }>; reads: Array<{ path: string; range: { startLine: number; endLine: number | null } }> };
+  readonly coverageEvidence?: { hunks: Array<{ path: string; hunkIndex: number; lines?: number; offset?: number }>; reads: Array<{ path: string; range: { startLine: number; endLine: number | null } }> };
   /**
    * Angle fan-out: candidates were merged across parallel angles, so recovery must dedup with the same cross-angle relaxation (dogfood F-140). Named for the fan-out that introduced it; it means "merged across parallel sessions" for every fan-out.
    */
@@ -79,7 +82,7 @@ export class ReviewerRoundError extends Error {
     cause: unknown,
     candidates: CandidateFinding[],
     usage?: SessionUsage,
-    coverageEvidence?: { hunks: Array<{ path: string; hunkIndex: number; lines?: number }>; reads: Array<{ path: string; range: { startLine: number; endLine: number | null } }> },
+    coverageEvidence?: { hunks: Array<{ path: string; hunkIndex: number; lines?: number; offset?: number }>; reads: Array<{ path: string; range: { startLine: number; endLine: number | null } }> },
     options?: { crossAngle?: boolean; settled?: boolean },
   ) {
     super(cause instanceof Error ? cause.message : String(cause), { cause });
@@ -195,7 +198,7 @@ export async function runReviewerRound(deps: ReviewerDeps): Promise<ReviewerRoun
   };
   const outcome: RoundOutcome = { summary: "", nextFocus: [], needsMoreRounds: false, submitted: false };
   const readPaths = new Set<string>();
-  const hunkReads: Array<{ path: string; hunkIndex: number; lines?: number }> = [];
+  const hunkReads: Array<{ path: string; hunkIndex: number; lines?: number; offset?: number }> = [];
   const headReads: Array<{ path: string; range: { startLine: number; endLine: number | null } }> = [];
   // The observer is per-session: only this session's pinned head reads count
   // toward this unit's coverage evidence. Change mode (coverage ledger) additionally
@@ -214,7 +217,7 @@ export async function runReviewerRound(deps: ReviewerDeps): Promise<ReviewerRoun
       };
   // ADR 0025: the hunks a coverage pass delivers inline, as ledger entries; a slice session's delivered hunks (ADR 0027) are recorded the same way.
   const deliveredHunks = delivered
-    ? delivered.flatMap((file) => file.hunks.map((hunk) => ({ path: file.path, hunkIndex: hunk.hunkIndex, lines: hunk.lines.length, newStart: hunk.newStart, newLineCount: hunk.newLineCount })))
+    ? delivered.flatMap((file) => file.hunks.map((hunk) => ({ path: file.path, hunkIndex: hunk.hunkIndex, lines: hunk.lines.length, offset: hunk.offset, newStart: hunk.newStart, newLineCount: hunk.newLineCount })))
     : [];
   // Audit mode's completion check, applied to a pass and to a slice: the round
   // may end only once this session has read every delivered hunk's new-side
@@ -313,10 +316,10 @@ export async function runReviewerRound(deps: ReviewerDeps): Promise<ReviewerRoun
     // from here on they are paged-hunk evidence, exactly like a get_change
     // page — a session that fails afterwards still delivered them (F-122
     // replay). createSession throwing above never gets here: a prompt that
-    // was never sent covers nothing. Each entry carries its line count: a
-    // pass that delivered only a leading slice of a hunk must not cover the
-    // whole of it (ADR 0025).
-    for (const { path, hunkIndex, lines } of deliveredHunks) hunkReads.push({ path, hunkIndex, lines });
+    // was never sent covers nothing. Each entry carries its line count and
+    // where in the hunk those lines lie: a delivery of a hunk's leading
+    // slice, or of one part of it, must not cover the whole (ADR 0025).
+    for (const { path, hunkIndex, lines, offset } of deliveredHunks) hunkReads.push({ path, hunkIndex, lines, offset });
     deps.onSessionEvent?.sessionStarted(prompt);
     await session.prompt(prompt);
     assistantText = session.getLastAssistantText() ?? "";

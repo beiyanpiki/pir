@@ -67,7 +67,7 @@ export type FanoutSessionAccounting = Pick<ReviewerRoundResult, "usage" | "cover
  *
  * The caller does this per completed session the moment the pool settles and before anything else can throw: a sibling session failing must not discard the reads that already landed (dogfood F-122). Evidence replays first and the charge lands second, both in the order the session recorded them.
  *
- * `fallback` is the prompt-side content shared by every session of the round (memory pack, language guidance, user background, PROJECT RULES section — the latter is prompt content too, dogfood F-7/F-9; and for a slice session the rendered slice section, ADR 0027); the session's own assistant text and summary are appended, so a session without measured usage is estimated from everything its prompt actually carried and attributed to the reviewer role. A hunk entry's optional line count travels with it on the replay (ADR 0025): a coverage pass delivers a hunk it could only partly fit by line count, and the ledger must not take that for the whole hunk.
+ * `fallback` is the prompt-side content shared by every session of the round (memory pack, language guidance, user background, PROJECT RULES section — the latter is prompt content too, dogfood F-7/F-9; and for a slice session the rendered slice section, ADR 0027); the session's own assistant text and summary are appended, so a session without measured usage is estimated from everything its prompt actually carried and attributed to the reviewer role. A hunk entry's optional line count travels with it on the replay (ADR 0025), and where in the hunk those lines lie: a coverage pass delivers a hunk it could only partly fit, and a part of an oversized diff is one piece of a hunk (ADR 0004 Part I as amended), and the ledger must place either where it lies rather than take it for the whole hunk.
  */
 export function settleFanoutSession(
   session: FanoutSessionAccounting,
@@ -75,7 +75,7 @@ export function settleFanoutSession(
   coverage: Pick<ChangeCoverage, "recordHunk" | "recordRead">,
   ...fallback: Array<string | undefined>
 ): void {
-  for (const hunk of session.coverageEvidence?.hunks ?? []) coverage.recordHunk(hunk.path, hunk.hunkIndex, hunk.lines);
+  for (const hunk of session.coverageEvidence?.hunks ?? []) coverage.recordHunk(hunk.path, hunk.hunkIndex, hunk.lines, hunk.offset);
   for (const read of session.coverageEvidence?.reads ?? []) coverage.recordRead(read.path, read.range);
   budget.chargeSession(session.usage, "reviewer", ...fallback, session.assistantText, session.summary);
 }
@@ -85,7 +85,7 @@ export function settleFanoutSession(
  *
  * The slice fan-out tolerates failure (ADR 0027): a slice that failed is retried, and one that failed twice is recorded while the review goes on. Its account therefore lands the moment it fails — nothing throws later on its behalf — and `fallback` is what it is estimated from when it reports no measured usage: the caller passes what its prompt carried for a session that ran, the same texts a completed session is estimated from (dogfood F-246), and only the error message for one that was never created, which is what the run-failure path estimates any session without usage from.
  *
- * What is deliberately not replayed is the diff a slice delivered in its prompt. The review of those hunks did not complete: the retry or a coverage pass delivers them again, so a replay would count one delivery twice, or count a part as the whole hunk. The session's own work stands (dogfood F-122): its reads, and the hunks it chose to page with `get_change` — another slice's diff read as context, or one of its own the inline cap left out — which nothing delivers again on its behalf (dogfood F-242). The two kinds are told apart by `lines`: a prompt-delivered entry always carries one, the count of the lines its prompt delivered (see `runReviewerRound`), and a paged or inlined one never does. A paged entry covers its hunk whole, as it always did. A failure that is not a reviewer round's — a session that was never created — carries neither and charges only its message.
+ * What is deliberately not replayed is the diff a slice delivered in its prompt. The review of those hunks did not complete: the retry or a coverage pass delivers them again, so a replay would count one delivery twice, or count a part as the whole hunk. For a part of an oversized diff that is exact (ADR 0004 Part I as amended): its lines are a gap between the parts that did complete, and a coverage pass resumes there. The session's own work stands (dogfood F-122): its reads, and the hunks it chose to page with `get_change` — another slice's diff read as context, or one of its own the inline cap left out — which nothing delivers again on its behalf (dogfood F-242). The two kinds are told apart by `lines`: a prompt-delivered entry always carries one, the count of the lines its prompt delivered (see `runReviewerRound`), and a paged or inlined one never does. A paged entry covers its hunk whole, as it always did. A failure that is not a reviewer round's — a session that was never created — carries neither and charges only its message.
  */
 export function settleFailedFanoutSession(
   error: unknown,

@@ -13,6 +13,13 @@ export interface ChangedFile extends FileDiff {
   excluded?: boolean;
   /** Why the filter excluded it; present exactly when `excluded` is true. */
   excludedReason?: string;
+  /**
+   * Change-mode filter: the diff is oversized (`OVERSIZED_DIFF_BYTES`) — too
+   * large for one reviewer prompt. The file is reviewed like any other, hunks
+   * intact; the slice fan-out delivers its diff in parts, a contiguous one to
+   * each of several sessions (ADR 0004 Part I as amended, ADR 0027).
+   */
+  oversized?: boolean;
 }
 
 export interface ChangeSet {
@@ -45,6 +52,8 @@ export interface ChangedFileSummary {
   excluded: boolean;
   /** Only present when `excluded`: the gate's human-readable reason. */
   excludedReason?: string;
+  /** Only present when the diff is oversized: the file is reviewed, and its diff is delivered in parts. */
+  oversized?: boolean;
 }
 
 export function changedFileSummary(file: ChangedFile): ChangedFileSummary {
@@ -55,6 +64,7 @@ export function changedFileSummary(file: ChangedFile): ChangedFileSummary {
     deletions: file.deletions,
     excluded: Boolean(file.excluded),
     ...(file.excludedReason ? { excludedReason: file.excludedReason } : {}),
+    ...(file.oversized ? { oversized: true } : {}),
   };
 }
 

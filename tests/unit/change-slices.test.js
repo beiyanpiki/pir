@@ -63,19 +63,22 @@ test("isLargeChange: fans out above the character threshold, or past the file th
   assert.equal(isLargeChange({ files: 0, chars: 0 }), false);
 });
 
-test("sliceFilesOf: only reviewed files — not excluded, with hunks — each sized as the ledger inlines it", () => {
+test("sliceFilesOf: only reviewed files — not excluded, with hunks — each sized as the ledger inlines it, and marked when its diff is oversized", () => {
   const files = sliceFilesOf([
     { path: "src/a.ts", status: "modified", hunks: [{ header: "@@ -1,2 +1,3 @@", lines: [" ctx", "+added"] }, { header: "@@ -20 +21 @@", lines: ["-gone"] }] },
     { path: "src/binary.png", status: "added", hunks: [] },
     { path: ".env", status: "modified", excluded: true, excludedReason: "secret path", hunks: [{ header: "@@ -1 +1 @@", lines: ["+SECRET"] }] },
     { path: "src/renamed.ts", status: "renamed", oldPath: "src/old.ts", hunks: [] },
     { path: "src/gone.ts", status: "deleted", hunks: [{ header: "@@ -1,2 +0,0 @@", lines: ["-a", "-b"] }] },
+    { path: "src/large.ts", status: "modified", oversized: true, hunks: [{ header: "@@ -1 +1 @@", lines: ["+big"] }] },
   ]);
   // A hunk is its header plus each raw line and one newline a line: what an inlined block would carry.
   const chars = (header, lines) => header.length + lines.reduce((sum, line) => sum + line.length + 1, 0);
   assert.deepEqual(files, [
-    { path: "src/a.ts", status: "modified", chars: chars("@@ -1,2 +1,3 @@", [" ctx", "+added"]) + chars("@@ -20 +21 @@", ["-gone"]), hunks: 2 },
-    { path: "src/gone.ts", status: "deleted", chars: chars("@@ -1,2 +0,0 @@", ["-a", "-b"]), hunks: 1 },
+    { path: "src/a.ts", status: "modified", chars: chars("@@ -1,2 +1,3 @@", [" ctx", "+added"]) + chars("@@ -20 +21 @@", ["-gone"]), hunks: 2, oversized: false },
+    { path: "src/gone.ts", status: "deleted", chars: chars("@@ -1,2 +0,0 @@", ["-a", "-b"]), hunks: 1, oversized: false },
+    // The mark is the change-mode filter's and only that: the planner does not decide what is oversized.
+    { path: "src/large.ts", status: "modified", chars: chars("@@ -1 +1 @@", ["+big"]), hunks: 1, oversized: true },
   ]);
 });
 
