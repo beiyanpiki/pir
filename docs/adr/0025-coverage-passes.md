@@ -32,6 +32,8 @@ Two earlier decisions shape the answer. [ADR 0011](0011-deferred-and-rejected-di
 
 Dated note (2026-12-08): the pass's live `session-start` run event carries `coveragePass: true` as well, mirroring how ADR 0027 put the slice fields on the live session — the manifest and session refs above are unchanged, and the web timeline labels the pass session from either source.
 
+Dated note (2026-12-18): the read check asks for the delivered lines. A hunk continued across deliveries carried the hunk's whole new-side interval on every part, so each session that received a slice of it was asked to read the whole hunk at head — the same lines once per pass, and for a large new file, which is one hunk, the file entire in every session that received a slice. `nextCoveragePass` now gives a part the interval from its first to its last added line (`deliveredRegion`, `src/core/change-coverage.ts`): a whole hunk keeps its own interval, a context line delivered between two added lines lies inside their region, and a part with no added line has none to read. The prompt's ask is unchanged — the whole file when it is short, else the enclosing symbol — and stays above the floor the guard enforces. What a session is *refused* for is what it received and nothing more, which is the rule [ADR 0027](0027-slice-fan-out-of-a-large-change.md) already applied to hunks the inline cap left out (dogfood F-239).
+
 ## Consequences
 
 - One fresh, bounded session per chunk. A pass costs its prompt plus at most about 6,000 tokens of diff; a change with N chunks costs N sessions, and nothing at all when discovery already covered the diff.
