@@ -624,8 +624,8 @@ export interface RunManifest {
   usage?: SessionUsage;
   durationMs: number;
   estimatedTokens: number;
-  /** Change mode: the reviewed file list (change-mode filter adds the exclusion record). */
-  files?: Array<{ path: string; status: string; additions: number; deletions: number; excluded?: boolean; excludedReason?: string }>;
+  /** Change mode: the reviewed file list (change-mode filter adds the exclusion record, and marks an oversized diff `oversized` — reviewed, delivered in parts). */
+  files?: Array<{ path: string; status: string; additions: number; deletions: number; excluded?: boolean; excludedReason?: string; oversized?: boolean }>;
   /**
    * ADR 0010 Part I: applied project rules, their canonical hash and the
    * reviewer built-in-guidance suppression flag; absent when no rule file was
