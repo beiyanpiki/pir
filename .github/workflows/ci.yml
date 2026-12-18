@@ -13,9 +13,11 @@ jobs:
   test:
     # Testing only. Runs on GitHub-hosted runners: the self-hosted runner
     # (label pir-self-runner) is offline, and the job needs nothing from the
-    # host box. Anything that builds/compiles/uploads release artifacts stays
-    # here too.
-    runs-on: ubuntu-latest
+    # host box. Pinned to ubuntu-24.04, not latest: latest resolves to
+    # Ubuntu 26.04, for which the pinned Playwright ships no
+    # chromium-headless-shell build. Anything that builds/compiles/uploads
+    # release artifacts stays here too.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
