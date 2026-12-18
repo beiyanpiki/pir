@@ -269,15 +269,6 @@ function changedFileLines(files?: readonly ChangedFileLine[], slice?: boolean): 
 }
 
 /**
- * ADR 0025: what one coverage pass delivers — the diff hunks earlier rounds
- * never read, inlined in a reviewer session's prompt and grouped by file in
- * change-set order. A hunk too large for one pass arrives in parts at line
- * granularity: `offset` raw lines of it were delivered by earlier passes,
- * and `remainingLines` are still to come in later ones. `newStart`/
- * `newLineCount` are the hunk's new-side interval at head, the region the
- * pass must read.
- */
-/**
  * A run of consecutive slice sessions of one round — its first and its last
  * — as a hunk delivered in parts names the sessions that carry its other
  * parts.
@@ -292,6 +283,15 @@ function sliceRunText(run: SliceRun): string {
   return run.first === run.last ? `slice ${run.first}` : `slices ${run.first}-${run.last}`;
 }
 
+/**
+ * ADR 0025: what one coverage pass delivers — the diff hunks earlier rounds
+ * never read, inlined in a reviewer session's prompt and grouped by file in
+ * change-set order. A hunk too large for one pass arrives in parts at line
+ * granularity: `offset` raw lines of it were delivered already, and
+ * `remainingLines` are still to come in later passes. `newStart`/
+ * `newLineCount` are the hunk's new-side interval at head, the region the
+ * pass must read.
+ */
 export interface CoveragePassContext {
   /** 1-based pass number within the run. */
   index: number;
@@ -307,15 +307,15 @@ export interface CoveragePassContext {
       hunkIndex: number;
       header: string;
       lines: readonly string[];
+      /** Raw lines of the hunk later passes deliver: what this delivery left of its run, and the lines of any other run still undelivered. */
       remainingLines: number;
       offset: number;
       newStart: number;
       newLineCount: number;
       /**
        * Slice fan-out: the run of slice sessions of this round an earlier
-       * part of this hunk was delivered to, and the run its remaining lines
-       * are delivered to. Absent when a coverage pass did or will deliver
-       * them.
+       * part of this hunk was delivered to, and the run its next lines are
+       * delivered to. Absent when a coverage pass did or will deliver them.
        */
       startedBySlices?: SliceRun;
       continuedBySlices?: SliceRun;
@@ -326,11 +326,11 @@ export interface CoveragePassContext {
        */
       deliveredAfter?: number;
       /**
-       * The hunk's diff is delivered in parts to parallel sessions, and this
-       * delivery is a pass's: what precedes it reached slice sessions, not
-       * only earlier passes.
+       * The hunk's diff reached sessions in the parts of an oversized diff,
+       * and this delivery is a pass's: what precedes it reached slice
+       * sessions, not only earlier passes.
        */
-      split?: true;
+      deliveredInParts?: true;
     }>;
   }>;
 }
@@ -340,9 +340,9 @@ export interface CoveragePassContext {
  * index and header and its raw lines. A hunk an earlier delivery only started,
  * or that a later one continues, is framed by a note of the prompt's own —
  * naming a coverage pass, or the slice sessions of the same round when the
- * delivery is a part of an oversized file's diff; a pass that continues a
- * hunk which was split names both, either being able to have delivered what
- * precedes it. Shared by the coverage
+ * delivery is a part of an oversized file's diff; a pass continuing a hunk
+ * that reached sessions in parts names both, either being able to have
+ * delivered what precedes it. Shared by the coverage
  * pass and the slice section (ADR 0027): both deliver the same raw lines,
  * and only the block's label differs.
  *
@@ -358,7 +358,7 @@ function deliveredDiffLines(files: CoveragePassContext["files"]): string[] {
       body.push(`hunkIndex: ${hunk.hunkIndex}; ${hunk.header}`);
       if (hunk.offset > 0) {
         body.push(hunk.startedBySlices === undefined
-          ? hunk.split
+          ? hunk.deliveredInParts
             ? `[… the first ${hunk.offset} raw line(s) of this hunk were delivered already — by an earlier pass, or by the slice sessions that reviewed this change in parallel.]`
             : `[… the first ${hunk.offset} raw line(s) of this hunk were delivered by an earlier pass.]`
           : `[… the first ${hunk.offset} raw line(s) of this hunk were delivered to ${sliceRunText(hunk.startedBySlices)} of this round.]`);

@@ -537,7 +537,7 @@ function deliveredFiles(
       ...(offset > 0 && startedBySlices ? { startedBySlices } : {}),
       ...(remainingLines > 0 && continuedBySlices ? { continuedBySlices } : {}),
       ...(hunk.deliveredAfter > 0 ? { deliveredAfter: hunk.deliveredAfter } : {}),
-      ...(hunk.split ? { split: true as const } : {}),
+      ...(hunk.deliveredInParts ? { deliveredInParts: true as const } : {}),
     });
   }
   return [...files.values()];
@@ -664,8 +664,8 @@ interface SliceFanout {
   slices: FanoutSlice[];
   /** The plan slices delivered in more than one part: the files each owns, and how many parts. */
   split: Array<{ files: string[]; parts: number }>;
-  /** The hunks carried by more than one part: covered by delivery alone, whatever a session reads of them. */
-  splitHunks: Array<{ path: string; hunkIndex: number }>;
+  /** Every hunk of a diff delivered in more than one part: covered by delivery alone, whatever a session reads of them. */
+  deliveryOnlyHunks: Array<{ path: string; hunkIndex: number }>;
 }
 
 /**
@@ -715,23 +715,27 @@ function prepareSliceFanout(
   let index = 0;
   const slices: FanoutSlice[] = [];
   const split: SliceFanout["split"] = [];
-  const splitHunks: SliceFanout["splitHunks"] = [];
-  for (const { slice, chunks } of deliveries) {
+  const deliveryOnlyHunks: SliceFanout["deliveryOnlyHunks"] = [];
+  for (const { slice, paths, chunks } of deliveries) {
     const of = chunks.length;
     const deliveredWhole = chunks.reduce((sum, chunk) => sum + chunk.hunks.filter((hunk) => hunk.remainingLines === 0).length, 0);
-    if (of > 1) split.push({ files: slice.files.map((file) => file.path), parts: of });
+    if (of > 1) {
+      split.push({ files: slice.files.map((file) => file.path), parts: of });
+      // Every hunk of the file, carried by a part or left for a pass alike: covered by delivery alone (dogfood F-259).
+      for (const file of changeSet.files) {
+        if (!paths.has(file.path)) continue;
+        for (let hunkIndex = 0; hunkIndex < file.hunks.length; hunkIndex++) deliveryOnlyHunks.push({ path: file.path, hunkIndex });
+      }
+    }
     // Which parts carry each hunk — keyed as the ledger keys a hunk. A hunk's parts are consecutive and in order, since the planning ledger resumes it where the last part stopped.
-    const carriers = new Map<string, { hunk: CoveragePassHunk; positions: number[] }>();
+    const carriers = new Map<string, { positions: number[] }>();
     for (const [position, part] of chunks.entries()) {
       for (const hunk of part.hunks) {
         const key = `${hunk.path}\u0000${hunk.hunkIndex}`;
         const carrier = carriers.get(key);
         if (carrier) carrier.positions.push(position);
-        else carriers.set(key, { hunk, positions: [position] });
+        else carriers.set(key, { positions: [position] });
       }
-    }
-    for (const { hunk, positions } of carriers.values()) {
-      if (positions.length > 1) splitHunks.push({ path: hunk.path, hunkIndex: hunk.hunkIndex });
     }
     for (const [position, chunk] of chunks.entries()) {
       index += 1;
@@ -741,9 +745,9 @@ function prepareSliceFanout(
         files: slice.files.map(({ path, status }) => ({ path, status })),
         // A hunk other parts carry too names the sessions that got its earlier lines and those that get the rest: its parts' runs, as slice positions.
         delivery: deliveredFiles(chunk, fileStatus, (hunk) => {
-          const carried = carriers.get(`${hunk.path}\u0000${hunk.hunkIndex}`)?.positions ?? [position];
-          const first = carried[0]!;
-          const last = carried[carried.length - 1]!;
+          const carried = carriers.get(`${hunk.path}\u0000${hunk.hunkIndex}`) ?? { positions: [position] };
+          const first = carried.positions[0]!;
+          const last = carried.positions[carried.positions.length - 1]!;
           // The parts of one delivery are consecutive slices, this one at `position` among them.
           const base = index - position;
           return {
@@ -766,7 +770,7 @@ function prepareSliceFanout(
       });
     }
   }
-  return { plan, slices, split, splitHunks };
+  return { plan, slices, split, deliveryOnlyHunks };
 }
 
 export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
@@ -928,8 +932,8 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
 
   // ADR 0027: a large change fans round 1 out over the slices of its diff. The plan and every slice's delivery are fixed here, before any session exists, so no session's prompt depends on another's timing.
   const sliceFanout = prepareSliceFanout(changeSet, structure?.context ?? null, options.slices);
-  // A hunk delivered in parts is covered by delivery alone (ADR 0004 Part I as amended, dogfood F-258): a part's session reads its own lines, and that must not pass for a review of the lines a failed part carried, nor of a remainder no slice was spare for.
-  for (const { path, hunkIndex } of sliceFanout?.splitHunks ?? []) changeCoverage.markSplit(path, hunkIndex);
+  // Every hunk of a diff delivered in parts is covered by delivery alone (ADR 0004 Part I as amended, dogfood F-258, F-259): a part's session reads its own part, and that must not pass for a review of a failed part's lines — its own sessions' read no more than a sibling's — nor of a remainder no slice was spare for.
+  for (const { path, hunkIndex } of sliceFanout?.deliveryOnlyHunks ?? []) changeCoverage.markDeliveryOnly(path, hunkIndex);
   const sliceFailures: SliceFailure[] = [];
   /**
    * What became of a failed slice's diff is known only once the run is over: a coverage pass may have delivered it, or a budget or the cap may have ended the run first. The ledger's count is taken when the slice fails and again wherever the run ends (dogfood F-241).

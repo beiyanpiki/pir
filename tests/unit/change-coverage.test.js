@@ -326,7 +326,7 @@ test("recordHunk places a part where it lies: parts of one hunk replay in any or
   assert.deepEqual(pass.hunks.map(delivered), [[0, 8, 8, 0]]);
   assert.deepEqual(pass.hunks[0].lines, body.slice(8, 16));
   assert.equal(pass.hunks[0].deliveredAfter, 9, "the pass is told the hunk's last lines reached sessions already");
-  assert.equal(pass.hunks[0].split, undefined, "a hunk nobody marked split is an ordinary one to the ledger");
+  assert.equal(pass.hunks[0].deliveredInParts, undefined, "a hunk nobody marked is an ordinary one to the ledger");
   assert.equal(pass.unreadBefore, 1);
   assert.equal(pass.unreadAfter, 0);
   record(8, 8);
@@ -344,22 +344,25 @@ test("recordHunk places a part where it lies: parts of one hunk replay in any or
   wide.recordHunk("src/gen.ts", 0, 5, 15);
   assert.equal(wide.counts().hunksCovered, 1);
   assert.equal(wide.nextCoveragePass(bound), null);
-  // Two gaps are two runs, each delivered as it comes.
+  // Two gaps are two runs, each delivered as it comes — and what a pass leaves counts every run still to come, so the hunk is not reported delivered while one is (dogfood F-262).
   const twice = oversized().ledger;
   for (const [offset, lines] of [[5, 5], [15, 5]]) twice.recordHunk("src/gen.ts", 0, lines, offset);
-  assert.deepEqual(twice.nextCoveragePass(bound).hunks.map(delivered), [[0, 0, 5, 0]]);
+  const opening = twice.nextCoveragePass(bound);
+  assert.deepEqual(opening.hunks.map(delivered), [[0, 0, 5, 10]], "the first run whole, the other two still to come");
+  assert.equal(opening.unreadBefore, 1);
+  assert.equal(opening.unreadAfter, 1, "a pass that leaves two runs of the hunk does not deliver it");
   twice.recordHunk("src/gen.ts", 0, 5, 0);
-  assert.deepEqual(twice.nextCoveragePass(bound).hunks.map(delivered), [[0, 10, 5, 0]]);
-  assert.deepEqual(twice.nextCoveragePass(bound).hunks.map(delivered), [[0, 10, 5, 0]], "planning does not record: the run is planned again until the pass that delivers it is replayed");
+  assert.deepEqual(twice.nextCoveragePass(bound).hunks.map(delivered), [[0, 10, 5, 5]]);
+  assert.deepEqual(twice.nextCoveragePass(bound).hunks.map(delivered), [[0, 10, 5, 5]], "planning does not record: the run is planned again until the pass that delivers it is replayed");
   twice.recordHunk("src/gen.ts", 0, 5, 10);
   assert.deepEqual(twice.nextCoveragePass(bound).hunks.map(delivered), [[0, 20, 5, 0]]);
 });
 
-test("markSplit: a hunk delivered in parts is covered by delivery alone — a read of it stands in for none of its undelivered lines", () => {
-  // The same state — the middle part delivered, its session's read of its own lines replayed — is covered for an ordinary hunk, and is not for a split one.
+test("markDeliveryOnly: every hunk of a diff delivered in parts is covered by delivery alone — a read of it stands in for none of its undelivered lines", () => {
+  // The same state — the middle part delivered, its session's read of its own lines replayed — is covered for an ordinary hunk, and is not for one of a diff delivered in parts.
   const part = (mark) => {
     const c = oversized().ledger;
-    if (mark) c.markSplit("src/gen.ts", 0);
+    if (mark) c.markDeliveryOnly("src/gen.ts", 0);
     c.recordHunk("src/gen.ts", 0, 10, 10);
     c.recordRead("src/gen.ts", { startLine: 11, endLine: 20 });
     return c;
@@ -369,9 +372,11 @@ test("markSplit: a hunk delivered in parts is covered by delivery alone — a re
   assert.deepEqual(c.counts(), { hunksTotal: 1, hunksCovered: 0, filesTotal: 1, filesCovered: 0 });
   assert.deepEqual(c.unreadHunks(10), [{ path: "src/gen.ts", hunkIndex: 0 }]);
   // What no completing session received is the passes' to deliver: the leading part's lines, whole under a bound that fits them.
-  const first = c.nextCoveragePass(BOUNDS).hunks[0];
-  assert.equal(first.split, true, "the pass is told the hunk was split: what precedes its delivery may have reached slice sessions");
-  assert.deepEqual(delivered(first), [0, 0, 10, 0]);
+  const opening = c.nextCoveragePass(BOUNDS);
+  const first = opening.hunks[0];
+  assert.equal(first.deliveredInParts, true, "the pass is told the hunk reached sessions in parts: what precedes its delivery may have reached slice sessions");
+  assert.deepEqual(delivered(first), [0, 0, 10, 5], "the leading run whole, the trailing one still to come");
+  assert.equal(opening.unreadAfter, 1, "one run delivered is not the hunk delivered");
   assert.equal(first.deliveredAfter, 0, "nothing after the run was delivered: the last part's lines are a later pass's");
   c.recordHunk("src/gen.ts", 0, 10, 0);
   assert.equal(c.counts().hunksCovered, 0, "the read of the middle part covers neither of the other two");
@@ -381,11 +386,19 @@ test("markSplit: a hunk delivered in parts is covered by delivery alone — a re
   assert.equal(c.nextCoveragePass(BOUNDS), null);
   // Marked after the fact, the rule holds from then on; an unknown hunk is ignored as everywhere else.
   const late = oversized().ledger;
-  late.markSplit("src/gen.ts", 9);
-  late.markSplit("nope.ts", 0);
+  late.markDeliveryOnly("src/gen.ts", 9);
+  late.markDeliveryOnly("nope.ts", 0);
   late.recordHunk("src/gen.ts", 0, 10, 0);
   late.recordRead("src/gen.ts", { startLine: 1, endLine: 25 });
   assert.equal(late.counts().hunksCovered, 1);
+  // A hunk that fits whole in a part is under the same rule (dogfood F-259): its failed sessions reading it is no delivery of it.
+  const whole = oversized().ledger;
+  whole.markDeliveryOnly("src/gen.ts", 0);
+  whole.recordRead("src/gen.ts", { startLine: 1, endLine: 25 });
+  assert.deepEqual(whole.counts(), { hunksTotal: 1, hunksCovered: 0, filesTotal: 1, filesCovered: 0 });
+  assert.deepEqual(whole.nextCoveragePass(BOUNDS).hunks.map(delivered), [[0, 0, 25, 0]], "delivered again, whole");
+  whole.recordHunk("src/gen.ts", 0, 25);
+  assert.equal(whole.counts().hunksCovered, 1);
 });
 
 test("recordHunk: a get_change page, or a delivered count reaching the hunk's line count, covers a partly delivered hunk whole", () => {

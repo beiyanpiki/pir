@@ -576,11 +576,11 @@ test("reviewer prompt: a sliced hunk says its remainder continues in a later pas
 test("reviewer prompt: a pass continuing a hunk that was delivered in parts says its earlier lines may have reached slice sessions, and names the lines delivered after its run (coverage pass, dogfood F-258)", () => {
   const blockOf = (hunks) => coveragePassLines({ ...PASS, files: [{ path: "src/pay.ts", status: "modified", hunks }] })[1];
   // The lines of a part whose sessions failed: what precedes them reached slices or passes, what follows them slices.
-  const gap = blockOf([{ ...CONTINUED_HUNK, split: true, deliveredAfter: 925 }]);
+  const gap = blockOf([{ ...CONTINUED_HUNK, deliveredInParts: true, deliveredAfter: 925 }]);
   assert.ok(gap.includes("hunkIndex: 1; @@ -40,200 +41,400 @@ big\n[… the first 398 raw line(s) of this hunk were delivered already — by an earlier pass, or by the slice sessions that reviewed this change in parallel.]\n-old\n+new\n ctx\n[… the last 925 raw line(s) of this hunk were delivered already — to the slice sessions that reviewed this change in parallel.]\n"));
   assert.equal(gap.includes("continue in a later pass"), false, "the gap is delivered whole");
   // A gap larger than one pass keeps the pass's own note for what is left of it; the delivered tail is named after that.
-  const splitGap = blockOf([{ ...SLICED_HUNK, offset: 398, remainingLines: 12, split: true, deliveredAfter: 5 }]);
+  const splitGap = blockOf([{ ...SLICED_HUNK, offset: 398, remainingLines: 12, deliveredInParts: true, deliveredAfter: 5 }]);
   assert.ok(splitGap.includes("[… the first 398 raw line(s) of this hunk were delivered already — by an earlier pass, or by the slice sessions that reviewed this change in parallel.]\n-old\n+new\n[… 12 more raw line(s) of this hunk continue in a later pass; do not page ahead.]\n[… the last 5 raw line(s) of this hunk were delivered already — to the slice sessions that reviewed this change in parallel.]\n"));
   // Neither note without the mark and the count: a hunk the passes alone continue reads as before.
   const plain = blockOf([{ ...CONTINUED_HUNK, deliveredAfter: 0 }]);

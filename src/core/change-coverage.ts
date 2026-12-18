@@ -21,10 +21,10 @@ import type { DiffHunk } from "../changes/diff.js";
  *    covered only once its last lines land. A slice session of a large
  *    change (ADR 0027) receives its files' diff the same way.
  *
- * A hunk whose diff is delivered in parts to parallel sessions — an
+ * Every hunk of a diff delivered in parts to parallel sessions — an
  * oversized diff (ADR 0004 Part I as amended) — is covered by delivery
- * alone (`markSplit`): channel 2 is a hunk's rule, and there a part's session
- * reads no more than its own lines.
+ * alone (`markDeliveryOnly`): channel 2 is a hunk's rule, and there a part's
+ * session reads no more than its own part.
  *
  * Body-less listings (file labels, bare hunk headers, omitted notices) and
  * mechanically collected candidate evidence are deliberately not reads: an
@@ -61,7 +61,11 @@ export interface CoveragePassHunk {
   header: string;
   /** The raw lines delivered in this pass: the hunk's from `offset` on, unless `remainingLines` is positive. */
   lines: string[];
-  /** Raw lines of this hunk this pass left undelivered; the next pass continues there (zero once the hunk is delivered whole). */
+  /**
+   * Raw lines of the hunk later passes deliver: what this pass left of the
+   * run it delivers, and the lines of the hunk's other undelivered runs.
+   * Zero once nothing of the hunk is left for a pass.
+   */
   remainingLines: number;
   /** Raw lines of this hunk earlier passes already delivered (zero when this pass starts at the hunk's first line). */
   offset: number;
@@ -74,8 +78,8 @@ export interface CoveragePassHunk {
    * deliver lies in between.
    */
   deliveredAfter: number;
-  /** The hunk's diff is delivered in parts to parallel sessions (`markSplit`): what precedes this delivery reached slice sessions, not only earlier passes. */
-  split?: true;
+  /** The hunk's diff reached sessions in the parts of an oversized diff (`markDeliveryOnly`): what precedes this delivery reached slice sessions, not only earlier passes. */
+  deliveredInParts?: true;
 }
 
 /** One coverage pass's delivery: a bounded run of unread hunks, plus the ledger counts that frame it. */
@@ -126,8 +130,8 @@ export class ChangeCoverage {
    * order. A whole hunk needs no entry here.
    */
   private readonly delivered = new Map<string, Array<[number, number]>>();
-  /** Hunks whose diff is delivered in parts to parallel sessions: covered by delivery alone (ADR 0004 Part I as amended). */
-  private readonly split = new Set<string>();
+  /** Hunks of a diff delivered in parts to parallel sessions: covered by delivery alone (ADR 0004 Part I as amended). */
+  private readonly deliveryOnly = new Set<string>();
   private readonly reads = new Map<string, ReadRange[]>();
 
   constructor(changeSet: ChangeSet) {
@@ -176,16 +180,17 @@ export class ChangeCoverage {
   }
 
   /**
-   * The hunk's diff is delivered in parts to parallel sessions (ADR 0004
-   * Part I as amended). From then on it is covered by delivery alone: a read
-   * of it is a part's session reading its own lines, which is no review of
-   * the lines a failed part carried, nor of a remainder no slice was spare
-   * for. Those are the passes' to deliver, whatever was read.
+   * The hunk belongs to a diff delivered in parts to parallel sessions (ADR
+   * 0004 Part I as amended). From then on it is covered by delivery alone: a
+   * read of it is some part's session reading its own part, which is no
+   * review of a failed part's lines, nor of a remainder no slice was spare
+   * for. Those are the passes' to deliver, whatever was read — by the
+   * failed sessions themselves no less than by their siblings.
    */
-  markSplit(path: string, hunkIndex: number): void {
+  markDeliveryOnly(path: string, hunkIndex: number): void {
     const regions = this.regions.get(path);
     if (!regions || hunkIndex < 0 || hunkIndex >= regions.length) return;
-    this.split.add(`${path}\u0000${hunkIndex}`);
+    this.deliveryOnly.add(`${path}\u0000${hunkIndex}`);
   }
 
   /** Head-revision `read_code` window; intersections mark hunks covered. */
@@ -282,7 +287,7 @@ export class ChangeCoverage {
     const chunk = (): CoveragePassChunk => ({
       hunks, hunksTotal: counts.hunksTotal, filesTotal: counts.filesTotal,
       unreadBefore,
-      // A hunk this pass only continues is still unread once the pass was prompted.
+      // A hunk this pass only continues is still unread once the pass was prompted — as is one of whose other runs something is still undelivered.
       unreadAfter: unreadBefore - hunks.filter((hunk) => hunk.remainingLines === 0).length,
     });
     for (const [path, bodies] of this.bodies) {
@@ -293,7 +298,8 @@ export class ChangeCoverage {
         const total = hunk.lines.length;
         // The hunk's first undelivered run: from its first line no session received to the next one some did — a remainder, or the lines of a part whose sessions failed.
         const key = `${path}\u0000${hunkIndex}`;
-        const [[from, until] = [0, total]] = this.undelivered(key, total);
+        const runs = this.undelivered(key, total);
+        const [[from, until] = [0, total]] = runs;
         const pending = hunk.lines.slice(from, until);
         const size = hunkChars(hunk.header, pending);
         // A non-empty chunk stops at the first part it cannot take: the hunk
@@ -304,7 +310,9 @@ export class ChangeCoverage {
         // Delivered lines the run does not reach lie after it only when they run to the hunk's end; between the two there may be another run still to deliver.
         const tail = this.delivered.get(key)?.at(-1);
         const deliveredAfter = tail && tail[1] === total ? total - tail[0] : 0;
-        hunks.push({ path, hunkIndex, header: hunk.header, lines, remainingLines: pending.length - lines.length, offset: from, newStart: hunk.newStart, newLineCount: hunk.newLineCount, deliveredAfter, ...(this.split.has(key) ? { split: true as const } : {}) });
+        // Later passes deliver the rest of this run and every other undelivered run of the hunk.
+        const remainingLines = runs.reduce((sum, [start, end], index) => sum + (end - start - (index === 0 ? lines.length : 0)), 0);
+        hunks.push({ path, hunkIndex, header: hunk.header, lines, remainingLines, offset: from, newStart: hunk.newStart, newLineCount: hunk.newLineCount, deliveredAfter, ...(this.deliveryOnly.has(key) ? { deliveredInParts: true as const } : {}) });
         used += hunkChars(hunk.header, lines);
       }
     }
@@ -331,7 +339,7 @@ export class ChangeCoverage {
     if (total > 0 && this.undelivered(key, total).length === 0) return true;
     const region = this.regions.get(path)![index];
     if (!region) return false;
-    if (this.split.has(key)) return false;
+    if (this.deliveryOnly.has(key)) return false;
     return (this.reads.get(path) ?? []).some((read) => intersects(read, region));
   }
 }
