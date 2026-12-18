@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+## v0.11.0 - 2026-12-18
+
+### Highlights
+
+- An oversized diff is reviewed in parts instead of being excluded (PR #194, ADR 0004 Part I amended): a selected file whose diff exceeds 200,000 bytes no longer drops out of `pir find` behind a snapshot audit — it is marked `oversized`, and the slice fan-out delivers its diff in contiguous parts to several round-1 sessions, each owning the lines it carries, until the sixteen-slice budget is spent; what no slice takes goes to the coverage passes. A part whose sessions all fail is delivered again, exactly its lines, and such a diff is covered by delivery alone — every line must have reached a session that completed. On a scratch change adding a 10,357-line file (~600 KB of diff) with a planted crash, the fan-out covered every hunk in round 1 with no coverage pass and found the crash at line 10,353 — the crash sat in territory the old cap would have excluded outright. `find --preview` now shows `oversized` per file with a count, and its JSON policy carries `oversizedDiffBytes`. Only audit's own cap (1,000,000 bytes, `MAX_AUDIT_FILE_BYTES`) still excludes, for audit's reason. Five dogfood findings found by this change's own self-review (F-258 through F-262) are fixed in the same PR.
+- A continued hunk's read check asks for the lines the pass delivers (PR #193, ADR 0025 dated note): a session that received part of a hunk too large for one delivery was asked, before `finish_round` was accepted, to read the hunk's whole new-side interval — for a large new file, the file entire in every session that received a piece of it. A part now carries the interval from its first to its last added line, so a session is refused for what it received and nothing more. This is the rule that makes reviewing an oversized diff in parallel parts possible at all.
+- The Pi extension records sub-session usage in the host session (PR #192): after `/review-find`, `/review-audit`, `/review-memory bootstrap` and `/review-memory refresh` settle, the run's measured usage is appended to the host pi session as one record (`kind` `pir-review` / `pir-memory`) via `pi.appendUsage()` (pi ≥ 1.8.0), so the footer's cost and the session stats include the review's spend. The append is best-effort by contract: hosts without the API are skipped silently, a throwing host never fails the review that produced the usage, and a run without measurements appends nothing. The memory lane previously discarded its sessions' usage on dispose; `bootstrap`/`refresh` now report the sum through the new optional `usage` field.
+- pi-coding-agent upgraded from 1.6.0 to 1.10.0 (PR #191): refreshed model catalog (GPT-6.2 Astra/Sol, GPT-6.3 Astra, Claude Fable 5.2, Qwen Token Plan gateway moves), much wider automatic-retry coverage for transient provider errors (socket errors, gateway 5xx, Anthropic streaming `api_error`, Google `MALFORMED_RESPONSE`, Bedrock throttling), correct context-overflow detection on OpenCode Go/LiteLLM, and transitive security bumps (undici, cross-spawn, minimatch). Since SDK 1.9.1 the prompt assembly appends `<model>` and `<cwd>` sections even under a custom prompt with no opt-out, so every reviewer/verifier session now carries them — pinned by an offline real-SDK test so the next SDK addition fails in CI instead of silently reaching reviews.
+
+### Upgrade notes
+
+The 200,000-byte single-file diff cap is now a mark, not an exclusion. Changes that previously stood excluded from `find` (a snapshot audit standing in for them, the user asked how to close the gap) are now reviewed in full — expect more reviewer sessions and more tokens on changes that contain such files, and no more gap-closing prompts for them. Only a single-file diff over 1,000,000 bytes is still excluded, under the same `oversized-diff` gate. JSON consumers take note: `files[].oversized` and `filter.oversizedDiffBytes` are new, and `maxDiffBytes` now reports 1,000,000 (the audit cap) instead of 200,000 — anything that parsed `maxDiffBytes` as the exclusion boundary should read `filter.oversizedDiffBytes` instead. There is no flag that turns the part split off; `--slices off` restores the single general session, whose coverage passes then deliver such a diff serially.
+
+Extension usage recording needs pi ≥ 1.8.0 on the host; older hosts are skipped silently and need no action. Reviewer/verifier sessions now carry the SDK-appended `<model>`/`<cwd>` prompt sections (SDK ≥ 1.9.1 behavior, no opt-out); no pir configuration changes, but anyone diffing session transcripts will see the two extra sections.
+
+20 万字节的单文件 diff 上限从「排除」变为「标记」：此前被 `find` 排除、由快照审计代审的大文件 diff 现在会被完整评审——包含此类文件的变更会有更多评审会话与更多 token 消耗，也不再弹出「如何补齐缺口」的询问；仅超过 1,000,000 字节的单文件 diff 仍以同样的 `oversized-diff` 门被排除。JSON 消费方注意：新增 `files[].oversized` 与 `filter.oversizedDiffBytes`，`maxDiffBytes` 现在报 1,000,000（审计上限）而非 200,000——把它当排除边界解析的代码应改读 `filter.oversizedDiffBytes`。分片拆分没有开关；`--slices off` 恢复单会话评审，其 coverage pass 会串行送达此类 diff。
+
+扩展的使用量记录要求宿主 pi ≥ 1.8.0，更旧的宿主静默跳过、无需动作。评审/验证会话现在带 SDK 追加的 `<model>`/`<cwd>` 提示段（SDK ≥ 1.9.1 行为，无开关）；pir 配置无变化，但对比会话转录的人会看到这两段。
+
 ## v0.10.1 - 2026-12-08
 
 ### Highlights
