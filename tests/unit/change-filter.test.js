@@ -7,6 +7,7 @@ import {
   FILTER_VERSION,
   MAX_AUDIT_FILE_BYTES,
   MAX_DIFF_FILE_BYTES,
+  OVERSIZED_DIFF_BYTES,
   applyChangeFilter,
   classifyEntry,
   diffBodyBytes,
@@ -142,25 +143,42 @@ test("Change-mode filter gate 3 (skip patterns): explicit --skip first, then the
   assert.equal(select(file("src/app.ts")).selected, true);
 });
 
-test("Change-mode filter gate 4 (oversized diff): bytes of the pageable diff body, cap boundary exact", () => {
-  const atCap = file("src/exact.ts", { hunks: [{ newStart: 1, newLineCount: 1, oldStart: 1, oldLineCount: 1, header: HEADER, lines: ["x".repeat(MAX_DIFF_FILE_BYTES - HEADER.length - 2)] }] });
+/** A one-hunk file whose diff body — hunk header, raw line, one newline each — is exactly `bytes` bytes. */
+function diffOfBytes(path, bytes) {
+  return file(path, { hunks: [{ newStart: 1, newLineCount: 1, oldStart: 1, oldLineCount: 1, header: HEADER, lines: ["x".repeat(bytes - HEADER.length - 2)] }] });
+}
+
+test("Change-mode filter gate 4 (oversized diff): bytes of the pageable diff body, the mark and the cap each exact", () => {
+  // The exclusion cap is audit's own; the mark sits where the cap used to exclude.
+  assert.equal(MAX_DIFF_FILE_BYTES, MAX_AUDIT_FILE_BYTES);
+  assert.equal(OVERSIZED_DIFF_BYTES, 200_000);
+  assert.ok(OVERSIZED_DIFF_BYTES < MAX_DIFF_FILE_BYTES);
+  const atMark = diffOfBytes("src/mark.ts", OVERSIZED_DIFF_BYTES);
+  assert.equal(diffBodyBytes(atMark), OVERSIZED_DIFF_BYTES);
+  assert.deepEqual(select(atMark), { path: "src/mark.ts", selected: true }, "exactly at the mark is an ordinary reviewed file");
+  const overMark = diffOfBytes("src/large.ts", OVERSIZED_DIFF_BYTES + 1);
+  assert.deepEqual(select(overMark), { path: "src/large.ts", selected: true, oversized: true }, "one byte over the mark is reviewed — and marked, because it is too large for one prompt");
+  const atCap = diffOfBytes("src/exact.ts", MAX_DIFF_FILE_BYTES);
   assert.equal(diffBodyBytes(atCap), MAX_DIFF_FILE_BYTES);
-  assert.equal(select(atCap).selected, true, "exactly at the cap is still reviewable");
-  const overCap = file("src/big.ts", { hunks: [{ newStart: 1, newLineCount: 1, oldStart: 1, oldLineCount: 1, header: HEADER, lines: ["x".repeat(MAX_DIFF_FILE_BYTES)] }] });
-  const decision = select(overCap);
+  assert.deepEqual(select(atCap), { path: "src/exact.ts", selected: true, oversized: true }, "exactly at the cap is still reviewable");
+  const decision = select(diffOfBytes("src/big.ts", MAX_DIFF_FILE_BYTES + 1));
   assert.equal(decision.gate, "oversized-diff");
   assert.match(decision.reason, new RegExp(`oversized file diff \\(\\d+ bytes > ${MAX_DIFF_FILE_BYTES}\\)`));
-  // Multi-byte content is measured in bytes, not UTF-16 code units.
-  const multibyte = file("src/i18n.ts", { hunks: [{ newStart: 1, newLineCount: 1, oldStart: 1, oldLineCount: 1, header: HEADER, lines: ["+\u4e2d".repeat(MAX_DIFF_FILE_BYTES / 3 + 1)] }] });
+  assert.equal(decision.oversized, undefined, "an excluded file is not also marked");
+  // Multi-byte content is measured in bytes, not UTF-16 code units: past the mark with a third of the characters, and past the cap the same way.
+  const cjk = (path, characters) => file(path, { hunks: [{ newStart: 1, newLineCount: 1, oldStart: 1, oldLineCount: 1, header: HEADER, lines: ["\u4e2d".repeat(characters)] }] });
+  assert.equal(select(cjk("src/wide.ts", Math.floor(OVERSIZED_DIFF_BYTES / 3) + 1)).oversized, true);
+  const multibyte = cjk("src/i18n.ts", MAX_DIFF_FILE_BYTES / 3 + 1);
   assert.ok(diffBodyBytes(multibyte) > MAX_DIFF_FILE_BYTES);
+  assert.equal(select(multibyte).gate, "oversized-diff");
 });
 
 test("Change-mode filter include bypass: include rescues skip patterns and oversized diffs, never binary or secret", () => {
   // Bypass: an explicit include overrides the default policy and the size cap.
   assert.equal(select(file("dist/bundle.js"), { includePaths: ["dist/bundle.js"] }).selected, true);
   assert.equal(select(file("dist"), { includePaths: ["dist"] }).selected, true, "dir prefixes include a subtree");
-  const big = file("src/big.ts", { hunks: [{ newStart: 1, newLineCount: 1, oldStart: 1, oldLineCount: 1, header: HEADER, lines: ["x".repeat(MAX_DIFF_FILE_BYTES)] }] });
-  assert.equal(select(big, { includePaths: ["src"] }).selected, true);
+  // The cap is lifted, the mark is not: a large diff is delivered in parts whoever asked for it.
+  assert.deepEqual(select(diffOfBytes("src/big.ts", MAX_DIFF_FILE_BYTES + 1), { includePaths: ["src"] }), { path: "src/big.ts", selected: true, oversized: true });
   // No bypass: the non-overridable gates still win.
   assert.equal(select(file("assets/logo.png"), { includePaths: ["assets/logo.png"] }).gate, "binary");
   const secret = select(file(".env"), { includePaths: [".env"] });
@@ -200,7 +218,19 @@ test("applyChangeFilter: metadata and churn stay, hunks go, clean change sets pa
   // Churn stays the change-set total: filtered files are visible, not deleted.
   assert.equal(filtered.churn, 19);
   assert.equal(filtered.patch, "raw merge-base..head patch");
-  // Nothing excluded -> identical object, i.e. zero behavioral change.
+  // Nothing excluded and nothing marked -> identical object, i.e. zero behavioral change.
   const clean = { ...changeSet, files: [file("src/app.ts")] };
   assert.equal(applyChangeFilter(clean), clean);
+  // An oversized diff is marked with its hunks intact: the fan-out delivers them in parts, and nothing is withheld.
+  const large = diffOfBytes("src/large.ts", OVERSIZED_DIFF_BYTES + 1);
+  const app = file("src/app.ts");
+  const marked = applyChangeFilter({ ...changeSet, files: [app, large] });
+  assert.notEqual(marked, changeSet);
+  assert.equal(marked.files[0], app, "an ordinary file beside it is passed through as the same object");
+  assert.deepEqual([marked.files[1].oversized, marked.files[1].excluded, marked.files[1].hunks], [true, undefined, large.hunks]);
+  // Marked once: the gate does not copy a marked file again.
+  assert.equal(applyChangeFilter(marked), marked);
+  // Past the cap the diff body is withheld as it always was.
+  const withheld = applyChangeFilter({ ...changeSet, files: [diffOfBytes("src/huge.ts", MAX_DIFF_FILE_BYTES + 1)] }).files[0];
+  assert.deepEqual([withheld.excluded, withheld.hunks.length, withheld.oversized], [true, 0, undefined]);
 });
