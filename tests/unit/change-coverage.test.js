@@ -316,7 +316,7 @@ test("nextCoveragePass: a delivered part's region is the new-side interval of th
   const passes = [];
   for (let pass = c.nextCoveragePass(two); pass; pass = c.nextCoveragePass(two)) {
     passes.push(pass.hunks[0]);
-    c.recordHunk(pass.hunks[0].path, 0, pass.hunks[0].lines.length);
+    c.recordHunk(pass.hunks[0].path, 0, pass.hunks[0].lines.length, pass.hunks[0].offset);
   }
   // Removed and context lines ahead of an added line move its new-side number; a part carrying none has no region to read.
   assert.deepEqual(passes.map(region), [[0, 2, 1, 0], [2, 2, 2, 1], [4, 2, 4, 1], [6, 2, 6, 1]]);
@@ -328,7 +328,7 @@ test("nextCoveragePass: a delivered part's region is the new-side interval of th
   // A context line delivered between two added lines is a new-side line too, so it lies inside their region.
   const wideLedger = coverage(patch);
   const first = wideLedger.nextCoveragePass(two).hunks[0];
-  wideLedger.recordHunk(first.path, 0, first.lines.length);
+  wideLedger.recordHunk(first.path, 0, first.lines.length, first.offset);
   const wide = wideLedger.nextCoveragePass({ maxChars: header.length + 3 * 11, maxHunks: 40 }).hunks[0];
   assert.deepEqual([wide.offset, wide.lines.length], [2, 3]);
   assert.deepEqual([wide.newStart, wide.newLineCount], [2, 3]);
