@@ -21,6 +21,11 @@ import type { DiffHunk } from "../changes/diff.js";
  *    covered only once its last lines land. A slice session of a large
  *    change (ADR 0027) receives its files' diff the same way.
  *
+ * A hunk whose diff is delivered in parts to parallel sessions — an
+ * oversized diff (ADR 0004 Part I as amended) — is covered by delivery
+ * alone (`markSplit`): channel 2 is a hunk's rule, and there a part's session
+ * reads no more than its own lines.
+ *
  * Body-less listings (file labels, bare hunk headers, omitted notices) and
  * mechanically collected candidate evidence are deliberately not reads: an
  * account of "did the reviewer read the change" must not be padded by
@@ -62,6 +67,15 @@ export interface CoveragePassHunk {
   offset: number;
   newStart: number;
   newLineCount: number;
+  /**
+   * Raw lines at the hunk's end that sessions received already — the parts
+   * after one whose sessions failed — when they follow this delivery's run;
+   * zero when the run reaches the hunk's end, or when another run still to
+   * deliver lies in between.
+   */
+  deliveredAfter: number;
+  /** The hunk's diff is delivered in parts to parallel sessions (`markSplit`): what precedes this delivery reached slice sessions, not only earlier passes. */
+  split?: true;
 }
 
 /** One coverage pass's delivery: a bounded run of unread hunks, plus the ledger counts that frame it. */
@@ -106,8 +120,14 @@ export class ChangeCoverage {
   /** Raw hunks per accounted file, in change-set order — what a coverage pass delivers. */
   private readonly bodies = new Map<string, readonly DiffHunk[]>();
   private readonly paged = new Set<string>();
-  /** Raw lines delivered so far, per hunk a pass could only partly deliver; a whole hunk needs no entry here. */
-  private readonly partial = new Map<string, number>();
+  /**
+   * Raw lines of a hunk that completing sessions received, per hunk delivered
+   * only in part: half-open intervals of its raw lines, disjoint and in
+   * order. A whole hunk needs no entry here.
+   */
+  private readonly delivered = new Map<string, Array<[number, number]>>();
+  /** Hunks whose diff is delivered in parts to parallel sessions: covered by delivery alone (ADR 0004 Part I as amended). */
+  private readonly split = new Set<string>();
   private readonly reads = new Map<string, ReadRange[]>();
 
   constructor(changeSet: ChangeSet) {
@@ -132,20 +152,40 @@ export class ChangeCoverage {
   /**
    * Raw diff lines of one hunk reached a session. Without `lines` the hunk
    * is whole: a `get_change` page or a listing that inlines it covers a hunk
-   * exactly as before. With `lines` a coverage pass delivered a leading
-   * part of a hunk too large for one pass (ADR 0025), so the count
-   * accumulates and the hunk is covered only once its last line lands.
+   * exactly as before. With `lines`, a prompt delivered that many of the
+   * hunk's raw lines starting `offset` lines into it — a coverage pass's
+   * leading part of a hunk too large for one pass (ADR 0025), or one part of
+   * a diff delivered in parts (ADR 0004 Part I as amended) — and the hunk is
+   * covered only once every one of its lines has landed.
+   *
+   * A delivery is placed where it lies in the hunk, never merely counted.
+   * Passes continue one another, but the parts of one hunk reach their
+   * sessions in parallel: they settle in any order, and one that fails leaves
+   * a gap between the parts that did — a gap a count would skip over.
    */
-  recordHunk(path: string, hunkIndex: number, lines?: number): void {
+  recordHunk(path: string, hunkIndex: number, lines?: number, offset = 0): void {
     const regions = this.regions.get(path);
     if (!regions || hunkIndex < 0 || hunkIndex >= regions.length) return;
     const key = `${path}\u0000${hunkIndex}`;
     const total = this.bodies.get(path)?.[hunkIndex]?.lines.length ?? 0;
-    if (lines === undefined || lines >= total) {
+    if (lines === undefined || (offset <= 0 && lines >= total)) {
       this.paged.add(key);
       return;
     }
-    this.partial.set(key, (this.partial.get(key) ?? 0) + lines);
+    this.delivered.set(key, mergedIntervals([...(this.delivered.get(key) ?? []), [Math.max(offset, 0), Math.min(offset + lines, total)]]));
+  }
+
+  /**
+   * The hunk's diff is delivered in parts to parallel sessions (ADR 0004
+   * Part I as amended). From then on it is covered by delivery alone: a read
+   * of it is a part's session reading its own lines, which is no review of
+   * the lines a failed part carried, nor of a remainder no slice was spare
+   * for. Those are the passes' to deliver, whatever was read.
+   */
+  markSplit(path: string, hunkIndex: number): void {
+    const regions = this.regions.get(path);
+    if (!regions || hunkIndex < 0 || hunkIndex >= regions.length) return;
+    this.split.add(`${path}\u0000${hunkIndex}`);
   }
 
   /** Head-revision `read_code` window; intersections mark hunks covered. */
@@ -213,8 +253,12 @@ export class ChangeCoverage {
    * A hunk too large for one pass is continued at line granularity: the
    * first pass delivers the longest leading slice of whole lines that fits,
    * and each later pass resumes at the first line still undelivered — the
-   * remainder whole when it fits, otherwise its own leading slice. The
-   * first undelivered part is always taken even when it alone exceeds
+   * remainder whole when it fits, otherwise its own leading slice. A hunk
+   * delivered in parts resumes the same way, and stops where the next
+   * delivered part begins: a pass delivers the lines of the part whose
+   * sessions failed, and no other part's.
+   *
+   * The first undelivered part is always taken even when it alone exceeds
    * `maxChars`, so every pass makes progress (a new hunk, or at least one
    * further line) and the passes end. Planning touches nothing: delivered
    * lines count only once `recordHunk` replays them from the session that
@@ -246,31 +290,61 @@ export class ChangeCoverage {
       for (let hunkIndex = 0; hunkIndex < bodies.length; hunkIndex++) {
         if (this.isCovered(path, hunkIndex)) continue;
         const hunk = bodies[hunkIndex]!;
-        const offset = this.partial.get(`${path}\u0000${hunkIndex}`) ?? 0;
-        const pending = hunk.lines.slice(offset);
+        const total = hunk.lines.length;
+        // The hunk's first undelivered run: from its first line no session received to the next one some did — a remainder, or the lines of a part whose sessions failed.
+        const key = `${path}\u0000${hunkIndex}`;
+        const [[from, until] = [0, total]] = this.undelivered(key, total);
+        const pending = hunk.lines.slice(from, until);
         const size = hunkChars(hunk.header, pending);
         // A non-empty chunk stops at the first part it cannot take: the hunk
         // cap, the character bound, or both. The next pass opens with it.
         if (hunks.length > 0 && (hunks.length >= options.maxHunks || used + size > options.maxChars)) return chunk();
         const fits = used + size <= options.maxChars;
         const lines = fits ? pending : leadingSlice(hunk, pending, options.maxChars);
-        hunks.push({ path, hunkIndex, header: hunk.header, lines, remainingLines: pending.length - lines.length, offset, newStart: hunk.newStart, newLineCount: hunk.newLineCount });
+        // Delivered lines the run does not reach lie after it only when they run to the hunk's end; between the two there may be another run still to deliver.
+        const tail = this.delivered.get(key)?.at(-1);
+        const deliveredAfter = tail && tail[1] === total ? total - tail[0] : 0;
+        hunks.push({ path, hunkIndex, header: hunk.header, lines, remainingLines: pending.length - lines.length, offset: from, newStart: hunk.newStart, newLineCount: hunk.newLineCount, deliveredAfter, ...(this.split.has(key) ? { split: true as const } : {}) });
         used += hunkChars(hunk.header, lines);
       }
     }
     return hunks.length > 0 ? chunk() : null;
   }
 
+  /** A hunk's raw lines no completing session received: maximal intervals, in order. */
+  private undelivered(key: string, total: number): Array<[number, number]> {
+    const runs: Array<[number, number]> = [];
+    let cursor = 0;
+    for (const [start, end] of this.delivered.get(key) ?? []) {
+      if (start > cursor) runs.push([cursor, start]);
+      cursor = Math.max(cursor, end);
+    }
+    if (cursor < total) runs.push([cursor, total]);
+    return runs;
+  }
+
   private isCovered(path: string, index: number): boolean {
     const key = `${path}\u0000${index}`;
     if (this.paged.has(key)) return true;
     // Checked before the head-region test: a deletion-only hunk has no region, yet its raw lines still arrive slice by slice.
-    const delivered = this.partial.get(key);
-    if (delivered !== undefined && delivered >= (this.bodies.get(path)?.[index]?.lines.length ?? 0)) return true;
+    const total = this.bodies.get(path)?.[index]?.lines.length ?? 0;
+    if (total > 0 && this.undelivered(key, total).length === 0) return true;
     const region = this.regions.get(path)![index];
     if (!region) return false;
+    if (this.split.has(key)) return false;
     return (this.reads.get(path) ?? []).some((read) => intersects(read, region));
   }
+}
+
+/** Half-open intervals with the overlapping and touching ones merged, in order. */
+function mergedIntervals(intervals: ReadonlyArray<readonly [number, number]>): Array<[number, number]> {
+  const merged: Array<[number, number]> = [];
+  for (const [start, end] of [...intervals].sort((left, right) => left[0] - right[0])) {
+    const last = merged.at(-1);
+    if (last && start <= last[1]) last[1] = Math.max(last[1], end);
+    else merged.push([start, end]);
+  }
+  return merged;
 }
 
 /** Characters one delivered part occupies in the prompt: the hunk's header and each raw line, one newline each. The slice planner measures a file's diff with the same rule (ADR 0027), so its thresholds mean exactly what an inlined block would carry. */

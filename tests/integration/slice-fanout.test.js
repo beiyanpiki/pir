@@ -102,7 +102,7 @@ function expectedParts(repo, path, limit = Number.POSITIVE_INFINITY) {
     chunk && lines.length < limit;
     chunk = ledger.nextCoveragePass({ maxChars: SLICE_INLINE_MAX_CHARS, maxHunks: Number.POSITIVE_INFINITY, paths: new Set([path]) })) {
     lines.push(chunk.hunks.reduce((sum, hunk) => sum + hunk.lines.length, 0));
-    for (const hunk of chunk.hunks) ledger.recordHunk(hunk.path, hunk.hunkIndex, hunk.lines.length);
+    for (const hunk of chunk.hunks) ledger.recordHunk(hunk.path, hunk.hunkIndex, hunk.lines.length, hunk.offset);
   }
   return lines;
 }
@@ -482,13 +482,15 @@ test("slice fan-out: an oversized diff is reviewed in round 1 — one session pe
   const delivered = factory.reviewerPrompts.map((prompt) => rawLinesOf(deliveredBlock(prompt)));
   assert.deepEqual(delivered.map((lines) => lines.length), parts);
   assert.deepEqual(delivered.flat(), file.hunks[0].lines);
-  // Each part is bounded, and each names the sibling sessions its hunk continues from and into — never a pass, because none is needed.
+  // Each part is bounded, and each names the sibling sessions its hunk continues from and into — every one of them, a run once there is more than one — never a pass, because none is needed.
   const linesBefore = (index) => delivered.slice(0, index).reduce((sum, lines) => sum + lines.length, 0);
+  // Slice positions run 1-based over the parts; a run of one session is named by that session alone.
+  const sessions = (first, last) => (first === last ? `slice ${first}` : `slices ${first}-${last}`);
   factory.reviewerPrompts.forEach((prompt, index) => {
     const block = deliveredBlock(prompt);
     assert.ok(hunkChars(file.hunks[0].header, delivered[index]) <= SLICE_INLINE_MAX_CHARS, "the part fits the inline cap");
-    if (index > 0) assert.ok(block.includes(`[… the first ${linesBefore(index)} raw line(s) of this hunk were delivered to slice ${index} of this round.]`), `part ${index + 1} says where its hunk started`);
-    if (index < parts.length - 1) assert.ok(block.includes(`[… ${file.hunks[0].lines.length - linesBefore(index + 1)} more raw line(s) of this hunk are delivered to slice ${index + 2} of this round; do not page ahead.]`), `part ${index + 1} says where its hunk continues`);
+    if (index > 0) assert.ok(block.includes(`[… the first ${linesBefore(index)} raw line(s) of this hunk were delivered to ${sessions(1, index)} of this round.]`), `part ${index + 1} says where its hunk started`);
+    if (index < parts.length - 1) assert.ok(block.includes(`[… ${file.hunks[0].lines.length - linesBefore(index + 1)} more raw line(s) of this hunk are delivered to ${sessions(index + 2, parts.length)} of this round; do not page ahead.]`), `part ${index + 1} says where its hunk continues`);
     assert.doesNotMatch(block, /delivered by an earlier pass|continue in a later pass/);
     assert.equal(prompt.includes("did not fit this prompt"), false, "nothing is left for a pass, so nothing says so");
   });
@@ -537,11 +539,25 @@ test("slice fan-out: an oversized diff beside small files — every slice keeps 
   assert.equal(outcome.incomplete, false);
 });
 
-test("slice fan-out: a part that fails twice is recorded like any slice — the run ends incomplete naming it, and a pass delivers its lines", async () => {
+/** The raw lines each prompt delivered: by part for the fan-out's, in order for the passes' — what reaching a session is pinned with. */
+const deliveredBy = (prompts) => {
+  const parts = new Map();
+  const passes = [];
+  for (const prompt of prompts) {
+    const part = sliceOf(prompt)?.part?.number;
+    if (part) parts.set(part, rawLinesOf(deliveredBlock(prompt)));
+    else if (!sliceOf(prompt)) passes.push(rawLinesOf(deliveredBlock(prompt)));
+  }
+  return { parts: [...parts.entries()].sort(([left], [right]) => left - right).map(([, lines]) => lines), passes };
+};
+
+test("slice fan-out: a part that fails twice is recorded like any slice — the run ends incomplete naming it, and a pass delivers its lines, those and no others", async () => {
   const repo = setupSliceRepo([{ name: "big", lines: OVERSIZED_LINES }]);
   const parts = expectedParts(repo, "src/big.ts").length;
   const failing = 3;
   assert.ok(parts > failing);
+  // Read before the run: `run` removes the repo when the review settles.
+  const [file] = parseUnifiedDiff(git(repo.dir, ["diff", "--no-color", "-M", "-U3", "HEAD^", "HEAD"])).files;
   const factory = new FakeSessionFactory({
     reviewer: async (tool, prompt) => {
       // The third part's two sessions record a candidate and then end without finish_round; every other session reads nothing.
@@ -557,21 +573,61 @@ test("slice fan-out: a part that fails twice is recorded like any slice — the 
   const outcome = await run(repo, factory, { maxRounds: 1 }, events);
   // Six sessions for the parts — five parts once, the third twice — then the passes that deliver what the third carried.
   assert.equal(factory.reviewerPrompts.filter((prompt) => sliceOf(prompt)).length, parts + 1);
-  assert.ok(passEvents(events).length > 0, "the failed part's lines are delivered after the fan-out");
   assert.deepEqual(outcome.sliceFailures.map((failure) => [failure.slice, failure.files, failure.unreadHunks]), [[failing, ["src/big.ts"], 0]], "recorded under its position, owning its file, with nothing left unread once the passes ran");
   assert.deepEqual(outcome.rounds[0].slices, { total: parts, failed: [failing] });
+  // After the fan-out the third part's lines are nobody's, and the ledger says so; only the passes make the hunk covered.
+  assert.deepEqual(outcome.rounds[0].coverage, coverage(1, 0));
   assert.deepEqual(outcome.rounds.at(-1).coverage, coverage(1, 1));
   assert.equal(outcome.incomplete, true, "no session reviewed the third part as its own");
   assert.equal(outcome.findings.length, 1, "what the failed part's sessions recorded was recovered and verified like any candidate");
+  // What reached a session is pinned line by line: the parts lay end to end are the hunk, and the passes deliver the third part's lines again — exactly those, never the last part's.
+  const { parts: delivered, passes } = deliveredBy(factory.reviewerPrompts);
+  assert.equal(delivered.length, parts, "one delivery per part");
+  assert.deepEqual(delivered.flat(), file.hunks[0].lines);
+  assert.equal(passes.length, passEvents(events).length);
+  assert.deepEqual(passes.flat(), delivered[failing - 1], "the passes deliver the failed part's lines, and no other part's");
+  // Their block frames the hunk as one the parts delivered around: what precedes the delivery reached sessions already, and so did the lines after the gap.
+  const before = delivered.slice(0, failing - 1).reduce((sum, lines) => sum + lines.length, 0);
+  const after = delivered.slice(failing).reduce((sum, lines) => sum + lines.length, 0);
+  const passPrompts = factory.reviewerPrompts.filter((prompt) => !sliceOf(prompt));
+  assert.ok(passPrompts[0].includes(`[… the first ${before} raw line(s) of this hunk were delivered already — by an earlier pass, or by the slice sessions that reviewed this change in parallel.]`), "the first pass says where the hunk's earlier lines went");
+  assert.ok(passPrompts.at(-1).includes(`[… the last ${after} raw line(s) of this hunk were delivered already — to the slice sessions that reviewed this change in parallel.]`), "the last pass says where the hunk's later lines went");
+  assert.doesNotMatch(deliveredBlock(passPrompts.at(-1)), /continue in a later pass/, "nothing of the gap is left once the last pass was prompted");
 });
 
-test("slice fan-out: an oversized diff gets the slices to spare and no more — sixteen at most, the rest to coverage passes", async () => {
+test("slice fan-out: a failed part's lines are delivered again though every session read the file — a part's read covers its own lines, never another part's (dogfood F-258)", async () => {
+  const repo = setupSliceRepo([{ name: "big", lines: OVERSIZED_LINES }]);
+  const parts = expectedParts(repo, "src/big.ts").length;
+  const failing = 3;
+  assert.ok(parts > failing);
+  const factory = new FakeSessionFactory({
+    reviewer: async (tool, prompt) => {
+      // Every session reads the whole file at head, the third part's two included; they then end without finish_round.
+      await tool("read_code").execute({ path: "src/big.ts" });
+      if (sliceOf(prompt)?.part?.number === failing) return;
+      await finishUntilAccepted(tool);
+    },
+  });
+  const events = [];
+  const outcome = await run(repo, factory, { maxRounds: 1 }, events);
+  // A read that touches a hunk covers a hunk (ADR 0025), but a hunk delivered in parts is covered by delivery alone: had the reads counted, no pass would run and the third part's lines would reach no completing session.
+  assert.deepEqual(outcome.rounds[0].coverage, coverage(1, 0), "the other parts' reads stand in for none of the third's lines");
+  assert.ok(passEvents(events).length > 0);
+  const { parts: delivered, passes } = deliveredBy(factory.reviewerPrompts);
+  assert.equal(delivered.length, parts);
+  assert.deepEqual(passes.flat(), delivered[failing - 1], "the passes deliver the third part's lines, and no other part's");
+  assert.deepEqual(outcome.rounds.at(-1).coverage, coverage(1, 1));
+  assert.deepEqual(outcome.sliceFailures.map((failure) => [failure.slice, failure.unreadHunks]), [[failing, 0]]);
+  assert.equal(outcome.incomplete, true);
+});
+test("slice fan-out: an oversized diff gets the slices to spare and no more — sixteen at most, the rest to coverage passes though every part read the file", async () => {
   // About 14,000 lines: more than sixteen parts of the inline cap, so the fan-out stops at its budget and a pass carries the rest.
   const repo = setupSliceRepo([{ name: "big", lines: 14_000 }]);
   assert.ok(expectedParts(repo, "src/big.ts").length > MAX_SLICES, "the diff takes more parts than the fan-out has slices");
   const chars = diffChars(repo).get("src/big.ts");
   const [file] = parseUnifiedDiff(git(repo.dir, ["diff", "--no-color", "-M", "-U3", "HEAD^", "HEAD"])).files;
-  const factory = new FakeSessionFactory({ reviewer: async (tool) => { await finishUntilAccepted(tool); } });
+  // Every session reads the file at head. A read that touches a hunk covers a hunk (ADR 0025), but not one delivered in parts: the remainder no slice was spare for is the passes' all the same (dogfood F-258).
+  const factory = new FakeSessionFactory({ reviewer: async (tool) => { await tool("read_code").execute({ path: "src/big.ts" }); await finishUntilAccepted(tool); } });
   const events = [];
   const outcome = await run(repo, factory, { maxRounds: 1 }, events);
   const slices = factory.reviewerPrompts.map(sliceOf).filter(Boolean);
@@ -582,6 +638,7 @@ test("slice fan-out: an oversized diff gets the slices to spare and no more — 
   const last = factory.reviewerPrompts[MAX_SLICES - 1];
   assert.match(deliveredBlock(last), /\[… \d+ more raw line\(s\) of this hunk continue in a later pass; do not page ahead\.\]\n=== END SLICE DIFF ===$/);
   assert.match(last, / 1 hunk\(s\) of your files did not fit this prompt: coverage passes deliver them after this round/);
+  assert.deepEqual(outcome.rounds[0].coverage, coverage(1, 0), "the parts' reads stand in for none of the remainder's lines");
   assert.ok(passEvents(events).length > 0);
   // Every line reached a session exactly once: the parts first, then the passes.
   const lines = factory.reviewerPrompts.map((prompt) => rawLinesOf(deliveredBlock(prompt)));

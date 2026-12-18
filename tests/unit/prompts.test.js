@@ -573,6 +573,21 @@ test("reviewer prompt: a sliced hunk says its remainder continues in a later pas
   assert.ok(middle.includes("@@ -40,200 +41,400 @@ big\n[… the first 398 raw line(s) of this hunk were delivered by an earlier pass.]\n-old\n+new\n[… 12 more raw line(s) of this hunk continue in a later pass; do not page ahead.]"));
 });
 
+test("reviewer prompt: a pass continuing a hunk that was delivered in parts says its earlier lines may have reached slice sessions, and names the lines delivered after its run (coverage pass, dogfood F-258)", () => {
+  const blockOf = (hunks) => coveragePassLines({ ...PASS, files: [{ path: "src/pay.ts", status: "modified", hunks }] })[1];
+  // The lines of a part whose sessions failed: what precedes them reached slices or passes, what follows them slices.
+  const gap = blockOf([{ ...CONTINUED_HUNK, split: true, deliveredAfter: 925 }]);
+  assert.ok(gap.includes("hunkIndex: 1; @@ -40,200 +41,400 @@ big\n[… the first 398 raw line(s) of this hunk were delivered already — by an earlier pass, or by the slice sessions that reviewed this change in parallel.]\n-old\n+new\n ctx\n[… the last 925 raw line(s) of this hunk were delivered already — to the slice sessions that reviewed this change in parallel.]\n"));
+  assert.equal(gap.includes("continue in a later pass"), false, "the gap is delivered whole");
+  // A gap larger than one pass keeps the pass's own note for what is left of it; the delivered tail is named after that.
+  const splitGap = blockOf([{ ...SLICED_HUNK, offset: 398, remainingLines: 12, split: true, deliveredAfter: 5 }]);
+  assert.ok(splitGap.includes("[… the first 398 raw line(s) of this hunk were delivered already — by an earlier pass, or by the slice sessions that reviewed this change in parallel.]\n-old\n+new\n[… 12 more raw line(s) of this hunk continue in a later pass; do not page ahead.]\n[… the last 5 raw line(s) of this hunk were delivered already — to the slice sessions that reviewed this change in parallel.]\n"));
+  // Neither note without the mark and the count: a hunk the passes alone continue reads as before.
+  const plain = blockOf([{ ...CONTINUED_HUNK, deliveredAfter: 0 }]);
+  assert.ok(plain.includes("[… the first 398 raw line(s) of this hunk were delivered by an earlier pass.]\n-old\n+new\n ctx\n"));
+  assert.equal(plain.includes("delivered already"), false);
+});
+
 test("reviewer prompt: the section states how many hunks remain, or that the change is now fully delivered (coverage pass)", () => {
   assert.match(coveragePassLines(PASS)[0], /2 unread hunk\(s\) are left for later passes; do not read ahead\.$/);
   assert.match(coveragePassLines({ ...PASS, unreadAfter: 0 })[0], /With this pass every hunk of the change has been delivered\.$/);
@@ -675,7 +690,7 @@ test("reviewer coverage pass: finish_round is refused until the delivered hunk's
     ]);
     assert.equal(result.submitted, true);
     // The delivered hunk is ledger evidence like a paged one, and only the head read is a read.
-    assert.deepEqual(result.coverageEvidence.hunks, [{ path: "counter.ts", hunkIndex: 0, lines: 2 }]);
+    assert.deepEqual(result.coverageEvidence.hunks, [{ path: "counter.ts", hunkIndex: 0, lines: 2, offset: 0 }]);
     assert.deepEqual(result.coverageEvidence.reads, [{ path: "counter.ts", range: { startLine: 1, endLine: 1 } }]);
   } finally {
     evidence.repo.cleanup();
@@ -695,7 +710,7 @@ test("reviewer coverage pass: finish_round is refused at most twice, so a sessio
     const result = await runReviewerRound({ ...reviewerDeps(f), ctx: evidence.ctx, coveragePass: REVIEWER_PASS });
     assert.deepEqual(outcomes, [READ_REFUSAL, READ_REFUSAL, "accepted"]);
     assert.equal(result.submitted, true);
-    assert.deepEqual(result.coverageEvidence.hunks, [{ path: "counter.ts", hunkIndex: 0, lines: 2 }]);
+    assert.deepEqual(result.coverageEvidence.hunks, [{ path: "counter.ts", hunkIndex: 0, lines: 2, offset: 0 }]);
     assert.deepEqual(result.coverageEvidence.reads, []);
   } finally {
     evidence.repo.cleanup();
@@ -712,7 +727,7 @@ test("reviewer coverage pass: a deletion-only hunk has no head region, so nothin
     });
     const result = await runReviewerRound({ ...reviewerDeps(f), ctx: evidence.ctx, coveragePass: deletionOnly });
     assert.equal(accepted, true, "no read is demanded for a hunk with no new-side lines");
-    assert.deepEqual(result.coverageEvidence.hunks, [{ path: "counter.ts", hunkIndex: 0, lines: 1 }], "the evidence carries the lines delivered, here the hunk's single line");
+    assert.deepEqual(result.coverageEvidence.hunks, [{ path: "counter.ts", hunkIndex: 0, lines: 1, offset: 0 }], "the evidence carries the lines delivered, here the hunk's single line");
   } finally {
     evidence.repo.cleanup();
   }
@@ -726,14 +741,14 @@ test("reviewer coverage pass: a session that fails after the prompt still delive
     await assert.rejects(runReviewerRound({ ...reviewerDeps(failed), ctx: evidence.ctx, coveragePass: REVIEWER_PASS }), (error) => {
       assert.ok(error instanceof ReviewerRoundError);
       assert.match(error.message, /finish_round/);
-      assert.deepEqual(error.coverageEvidence.hunks, [{ path: "counter.ts", hunkIndex: 0, lines: 2 }]);
+      assert.deepEqual(error.coverageEvidence.hunks, [{ path: "counter.ts", hunkIndex: 0, lines: 2, offset: 0 }]);
       return true;
     });
     // A provider error reported on the last turn is a failure too, with the same evidence.
     const errored = factory(async () => {}, { providerError: "transport dropped" });
     await assert.rejects(runReviewerRound({ ...reviewerDeps(errored), ctx: evidence.ctx, coveragePass: REVIEWER_PASS }), (error) => {
       assert.ok(error instanceof ReviewerRoundError);
-      assert.deepEqual(error.coverageEvidence.hunks, [{ path: "counter.ts", hunkIndex: 0, lines: 2 }]);
+      assert.deepEqual(error.coverageEvidence.hunks, [{ path: "counter.ts", hunkIndex: 0, lines: 2, offset: 0 }]);
       return true;
     });
     // createSession itself threw: the prompt was never sent, so nothing was delivered.
@@ -749,7 +764,7 @@ test("reviewer coverage pass: a session that fails after the prompt still delive
       ...reviewerDeps(sliced), ctx: evidence.ctx,
       coveragePass: { ...REVIEWER_PASS, files: [{ ...REVIEWER_PASS.files[0], hunks: [{ ...REVIEWER_PASS.files[0].hunks[0], lines: ["+export const next = (n: number) => n + 2;"], remainingLines: 1 }] }] },
     });
-    assert.deepEqual(partial.coverageEvidence.hunks, [{ path: "counter.ts", hunkIndex: 0, lines: 1 }]);
+    assert.deepEqual(partial.coverageEvidence.hunks, [{ path: "counter.ts", hunkIndex: 0, lines: 1, offset: 0 }]);
     // A discovery round records only what its tools paged: no delivered hunks exist.
     const paged = factory(async (tool) => { await tool("finish_round").execute(FINISH); });
     const discovery = await runReviewerRound({ ...reviewerDeps(paged), ctx: evidence.ctx });
@@ -1050,8 +1065,8 @@ const PART = {
   total: 6,
   files: [{ path: "src/big.ts", status: "modified" }],
   delivery: [{ path: "src/big.ts", status: "modified", hunks: [
-    { ...CONTINUED_HUNK, startedBySlice: 3 },
-    { ...SLICED_HUNK, hunkIndex: 1, continuedBySlice: 5 },
+    { ...CONTINUED_HUNK, startedBySlices: { first: 3, last: 3 } },
+    { ...SLICED_HUNK, hunkIndex: 1, continuedBySlices: { first: 5, last: 5 } },
   ] }],
   hunksUndelivered: 0,
   part: { number: 2, of: 3 },
@@ -1071,7 +1086,6 @@ test("reviewer prompt: a part of an oversized diff owns the lines it carries, an
   // The ownership rule narrows with it: a part records the defects of the lines it carries, not of its file.
   assert.ok(prompt.includes("PROCESS\n\nYou own the files the slice section names."));
   assert.ok(prompt.includes("The other slices are other sessions' responsibility — for your files, that includes the sessions that received the other parts of their diff. Read them only as context — a caller, a callee, a contract — and record_candidate only for defects whose faulty lines are among the diff lines delivered to this session. You are one of 6 parallel sessions and the reporting cap is shared across all of them: report your part's strongest distinct findings."));
-  // The first two PROCESS lines and the finish line are the slice's own, unchanged.
   // The first PROCESS line, the read check's ask and the finish line are the slice's own, unchanged; the check's scope sentence is the part's — its lines, read by the sibling sessions, not a pass.
   const [firstProcess, secondProcess] = SLICE_PROCESS;
   assert.ok(prompt.includes(firstProcess));
@@ -1084,6 +1098,18 @@ test("reviewer prompt: a part of an oversized diff owns the lines it carries, an
   const leftover = sliceLines({ ...PART, hunksUndelivered: 1 })[0].split("\n")[0];
   assert.ok(leftover.startsWith(PART_INTRO));
   assert.ok(leftover.endsWith(" 1 hunk(s) of your files did not fit this prompt: coverage passes deliver them after this round, so page one with get_change only when a specific question about your files needs it."));
+});
+
+test("reviewer prompt: a part's notes name every sibling session its hunk continues from and into — a run, once there is more than one (slice fan-out)", () => {
+  const blockOf = (delivery) => sliceLines({ ...PART, delivery })[1];
+  // Six parts of one hunk, this the fourth: the first three lines' worth went to slices 2-4 before it and the rest to slices 6-7 after it.
+  const run = blockOf([{ path: "src/big.ts", status: "modified", hunks: [
+    { ...CONTINUED_HUNK, startedBySlices: { first: 2, last: 4 } },
+    { ...SLICED_HUNK, hunkIndex: 1, continuedBySlices: { first: 6, last: 7 } },
+  ] }]);
+  assert.ok(run.includes("@@ -40,200 +41,400 @@ big\n[… the first 398 raw line(s) of this hunk were delivered to slices 2-4 of this round.]\n-old\n+new\n ctx"));
+  assert.ok(run.includes("hunkIndex: 1; @@ -40,200 +41,400 @@ big\n-old\n+new\n[… 398 more raw line(s) of this hunk are delivered to slices 6-7 of this round; do not page ahead.]"));
+  assert.equal(run.includes("slice 3 of this round"), false, "no run of several is narrowed to its last session");
 });
 
 test("reviewer prompt: a slice that is not a part keeps the whole-file ownership sentence, whatever its delivery says (slice fan-out)", () => {
@@ -1232,7 +1258,7 @@ test("reviewer slice: finish_round is refused until every delivered hunk's regio
     assert.deepEqual(texts, [SLICE_READ_REFUSAL, "base-read", SLICE_READ_REFUSAL, "snapshot: revision=head commit=" + evidence.ctx.headCommit + ' path="counter.ts"', "accepted"]);
     assert.equal(result.submitted, true);
     // The delivered hunk is ledger evidence like a paged one, with its line count; only the head read is a read.
-    assert.deepEqual(result.coverageEvidence.hunks, [{ path: "counter.ts", hunkIndex: 0, lines: 2 }]);
+    assert.deepEqual(result.coverageEvidence.hunks, [{ path: "counter.ts", hunkIndex: 0, lines: 2, offset: 0 }]);
     assert.deepEqual(result.coverageEvidence.reads, [{ path: "counter.ts", range: { startLine: 1, endLine: 1 } }]);
     // A session that will not read is refused at most twice, so it cannot loop.
     const outcomes = [];
@@ -1258,7 +1284,7 @@ test("reviewer slice: a session that fails after the prompt still delivered its 
     await assert.rejects(runReviewerRound({ ...reviewerDeps(failed), ctx: evidence.ctx, slice: REVIEWER_SLICE }), (error) => {
       assert.ok(error instanceof ReviewerRoundError);
       assert.match(error.message, /finish_round/);
-      assert.deepEqual(error.coverageEvidence.hunks, [{ path: "counter.ts", hunkIndex: 0, lines: 2 }], "the error carries the delivered hunks; the slice path of the supervisor replays the reads and the pages, never these");
+      assert.deepEqual(error.coverageEvidence.hunks, [{ path: "counter.ts", hunkIndex: 0, lines: 2, offset: 0 }], "the error carries the delivered hunks; the slice path of the supervisor replays the reads and the pages, never these");
       assert.deepEqual(error.coverageEvidence.reads, []);
       return true;
     });
@@ -1267,7 +1293,7 @@ test("reviewer slice: a session that fails after the prompt still delivered its 
     const errored = factory(async () => {}, { providerError: "transport dropped" });
     await assert.rejects(runReviewerRound({ ...reviewerDeps(errored), ctx: evidence.ctx, slice: REVIEWER_SLICE }), (error) => {
       assert.ok(error instanceof ReviewerRoundError);
-      assert.deepEqual(error.coverageEvidence.hunks, [{ path: "counter.ts", hunkIndex: 0, lines: 2 }]);
+      assert.deepEqual(error.coverageEvidence.hunks, [{ path: "counter.ts", hunkIndex: 0, lines: 2, offset: 0 }]);
       return true;
     });
     // A slice that delivered only a leading slice reports the lines it delivered, so the ledger does not take the slice for the hunk.
@@ -1276,7 +1302,7 @@ test("reviewer slice: a session that fails after the prompt still delivered its 
       ...reviewerDeps(sliced), ctx: evidence.ctx,
       slice: { ...REVIEWER_SLICE, hunksUndelivered: 1, delivery: [{ ...REVIEWER_PASS.files[0], hunks: [{ ...REVIEWER_PASS.files[0].hunks[0], lines: ["+export const next = (n: number) => n + 2;"], remainingLines: 1 }] }] },
     });
-    assert.deepEqual(partial.coverageEvidence.hunks, [{ path: "counter.ts", hunkIndex: 0, lines: 1 }]);
+    assert.deepEqual(partial.coverageEvidence.hunks, [{ path: "counter.ts", hunkIndex: 0, lines: 1, offset: 0 }]);
   } finally {
     evidence.repo.cleanup();
   }

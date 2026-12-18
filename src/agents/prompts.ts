@@ -277,6 +277,21 @@ function changedFileLines(files?: readonly ChangedFileLine[], slice?: boolean): 
  * `newLineCount` are the hunk's new-side interval at head, the region the
  * pass must read.
  */
+/**
+ * A run of consecutive slice sessions of one round — its first and its last
+ * — as a hunk delivered in parts names the sessions that carry its other
+ * parts.
+ */
+export interface SliceRun {
+  first: number;
+  last: number;
+}
+
+/** A run as a delivered part's note names it: the one slice when it is one, else the first and the last. */
+function sliceRunText(run: SliceRun): string {
+  return run.first === run.last ? `slice ${run.first}` : `slices ${run.first}-${run.last}`;
+}
+
 export interface CoveragePassContext {
   /** 1-based pass number within the run. */
   index: number;
@@ -297,12 +312,25 @@ export interface CoveragePassContext {
       newStart: number;
       newLineCount: number;
       /**
-       * Slice fan-out: the slice session of this round an earlier part of
-       * this hunk was delivered to, and the one its remaining lines are
-       * delivered to. Absent when a coverage pass did or will deliver them.
+       * Slice fan-out: the run of slice sessions of this round an earlier
+       * part of this hunk was delivered to, and the run its remaining lines
+       * are delivered to. Absent when a coverage pass did or will deliver
+       * them.
        */
-      startedBySlice?: number;
-      continuedBySlice?: number;
+      startedBySlices?: SliceRun;
+      continuedBySlices?: SliceRun;
+      /**
+       * Raw lines at the hunk's end that sessions received already — the
+       * parts after one whose sessions failed — when they follow this
+       * delivery's run. Absent when the run reaches the hunk's end.
+       */
+      deliveredAfter?: number;
+      /**
+       * The hunk's diff is delivered in parts to parallel sessions, and this
+       * delivery is a pass's: what precedes it reached slice sessions, not
+       * only earlier passes.
+       */
+      split?: true;
     }>;
   }>;
 }
@@ -311,8 +339,10 @@ export interface CoveragePassContext {
  * The body of a delivered diff block: one header per file, then each hunk's
  * index and header and its raw lines. A hunk an earlier delivery only started,
  * or that a later one continues, is framed by a note of the prompt's own —
- * naming a coverage pass, or the slice session of the same round when the
- * delivery is a part of an oversized file's diff. Shared by the coverage
+ * naming a coverage pass, or the slice sessions of the same round when the
+ * delivery is a part of an oversized file's diff; a pass that continues a
+ * hunk which was split names both, either being able to have delivered what
+ * precedes it. Shared by the coverage
  * pass and the slice section (ADR 0027): both deliver the same raw lines,
  * and only the block's label differs.
  *
@@ -327,15 +357,20 @@ function deliveredDiffLines(files: CoveragePassContext["files"]): string[] {
     for (const hunk of file.hunks) {
       body.push(`hunkIndex: ${hunk.hunkIndex}; ${hunk.header}`);
       if (hunk.offset > 0) {
-        body.push(hunk.startedBySlice === undefined
-          ? `[… the first ${hunk.offset} raw line(s) of this hunk were delivered by an earlier pass.]`
-          : `[… the first ${hunk.offset} raw line(s) of this hunk were delivered to slice ${hunk.startedBySlice} of this round.]`);
+        body.push(hunk.startedBySlices === undefined
+          ? hunk.split
+            ? `[… the first ${hunk.offset} raw line(s) of this hunk were delivered already — by an earlier pass, or by the slice sessions that reviewed this change in parallel.]`
+            : `[… the first ${hunk.offset} raw line(s) of this hunk were delivered by an earlier pass.]`
+          : `[… the first ${hunk.offset} raw line(s) of this hunk were delivered to ${sliceRunText(hunk.startedBySlices)} of this round.]`);
       }
       body.push(...hunk.lines);
       if (hunk.remainingLines > 0) {
-        body.push(hunk.continuedBySlice === undefined
+        body.push(hunk.continuedBySlices === undefined
           ? `[… ${hunk.remainingLines} more raw line(s) of this hunk continue in a later pass; do not page ahead.]`
-          : `[… ${hunk.remainingLines} more raw line(s) of this hunk are delivered to slice ${hunk.continuedBySlice} of this round; do not page ahead.]`);
+          : `[… ${hunk.remainingLines} more raw line(s) of this hunk are delivered to ${sliceRunText(hunk.continuedBySlices)} of this round; do not page ahead.]`);
+      }
+      if ((hunk.deliveredAfter ?? 0) > 0) {
+        body.push(`[… the last ${hunk.deliveredAfter} raw line(s) of this hunk were delivered already — to the slice sessions that reviewed this change in parallel.]`);
       }
     }
   }
