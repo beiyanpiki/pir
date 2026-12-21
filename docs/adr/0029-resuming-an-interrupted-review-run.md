@@ -258,7 +258,12 @@ not the row's alone: a `running` row over a stale heartbeat is a process that
 died mid-round, which finalizes nothing, and the page reads that run as
 stopped — incomplete, Resume… offered, watched for its resume — until a stream
 delivers its events again, which are the segment that resumes it whatever the
-snapshot taken before it said (dogfood F-401). A `run-start` that is a
+snapshot taken before it said (dogfood F-401). A page opened while the run
+executed elsewhere asks for no wait, and is answered `unavailable`, which
+ends its stream for good; when it reads that the run stopped it asks to
+wait, and the stream is opened again for that — the one turn that reopens
+a stream, the other, the wait ending because the segment it waited for
+began, being the live one (dogfood F-436, F-437). A `run-start` that is a
 connection's replay of the segment that ended is history and reopens nothing;
 a connection that opens, or reopens, after a resume began is answered with the
 segment that is running now, and from its `run-start` on those frames are
@@ -272,7 +277,10 @@ it ended still lands past what a page folded. The base is the segment's
 highest seq, kept beside the buffer rather than read off its last event: the
 budget's passes thin that buffer — deltas first, then its front — and a run
 still held without its end can have lost the event that carried the seq
-(dogfood F-399). The segment's `run-end` carries the run's duration and spend,
+(dogfood F-399). The bases are kept for a bounded number of runs, and a run
+still held is not the one that goes when the store is full: its base is
+shifting that run's segment now (dogfood F-435). The segment's `run-end`
+carries the run's duration and spend,
 segments together, as the manifest written beside it does.
 
 ### Consequences
