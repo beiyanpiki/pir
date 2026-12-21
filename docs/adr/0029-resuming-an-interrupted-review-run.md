@@ -247,21 +247,32 @@ kept, the ended record cleared. A page opened while the run lay stopped would
 learn nothing from a stream that closes at once: its request asks the events
 stream to wait (`waitForResume=1`), the server answers `waiting` instead of
 `unavailable` and holds the stream for the segment that continues the run in
-its process, and the page goes live from that segment's first event. The
-page asks to wait for a run that stopped, not one executing elsewhere — a
-checkpoint says resumable from the moment it is first written — so a review
-running in a terminal is still reported as not connected, not as watched. A
-`run-start` that is a connection's replay of the segment that ended is
-history and reopens nothing; a connection that opens, or reopens, after a
-resume began is answered with the segment that is running now, and from its
-`run-start` on those frames are live: the page reopens on them and follows
-the run across a dropped connection. A segment's first event is its
-`run-start` — the sink holds what is narrated before it — so a resumed
-segment's events are shifted past the segment before them whole, and a
-refused resume emits nothing. The shift outlives the registry's buffer: a
-run's sequence base is kept past the grace that evicts the segment's events,
-so a segment that continues a run long after it ended still lands past what
-a page folded. The segment's `run-end` carries the run's duration and spend,
+its process, and the page goes live from that segment's first event — its
+timeline too: the sessions fold starts over with the cursor, or it would drop
+the segment's `session-start` frames as already seen and show the sessions of
+the segment before (dogfood F-400). The page asks to wait for a run that
+stopped, not one executing elsewhere — a checkpoint says resumable from the
+moment it is first written — so a review running in a terminal is still
+reported as not connected, not as watched. Liveness is the heartbeat's to say,
+not the row's alone: a `running` row over a stale heartbeat is a process that
+died mid-round, which finalizes nothing, and the page reads that run as
+stopped — incomplete, Resume… offered, watched for its resume — until a stream
+delivers its events again, which are the segment that resumes it whatever the
+snapshot taken before it said (dogfood F-401). A `run-start` that is a
+connection's replay of the segment that ended is history and reopens nothing;
+a connection that opens, or reopens, after a resume began is answered with the
+segment that is running now, and from its `run-start` on those frames are
+live: the page reopens on them and follows the run across a dropped
+connection. A segment's first event is its `run-start` — the sink holds what
+is narrated before it — so a resumed segment's events are shifted past the
+segment before them whole, and a refused resume emits nothing. The shift
+outlives the registry's buffer: a run's sequence base is kept past the grace
+that evicts the segment's events, so a segment that continues a run long after
+it ended still lands past what a page folded. The base is the segment's
+highest seq, kept beside the buffer rather than read off its last event: the
+budget's passes thin that buffer — deltas first, then its front — and a run
+still held without its end can have lost the event that carried the seq
+(dogfood F-399). The segment's `run-end` carries the run's duration and spend,
 segments together, as the manifest written beside it does.
 
 ### Consequences
