@@ -633,9 +633,12 @@ function resumeFor(db: DatabaseSync, row: RawRunRow, runId: string, now: number)
   });
   let reason: string | null = null;
   if (Number(stored.resumable) !== 1) {
+    // Worded as `resolveResume` refuses it: an incomplete run with nothing to
+    // continue had its reviewer signal completion — the stop reason may still
+    // be the findings cap, which the loop checks before completion.
     reason = row.status === "completed"
       ? "the run is complete — there is nothing to continue"
-      : checkpoint.stoppedBecause === "reviewer signaled completion"
+      : row.status === "incomplete"
         ? "its reviewer signaled completion; what it left unfinished is not work a resume picks up"
         : "the run has nothing a resume can continue";
   } else if (checkpoint.mode === "audit") {

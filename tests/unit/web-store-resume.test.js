@@ -97,7 +97,7 @@ test("web-store resume: a run whose heartbeat is fresh looks live; once stale it
   }
 });
 
-test("web-store resume: a completed run, a completion-stopped one and an audit say why they cannot be continued", async () => {
+test("web-store resume: a completed run, a completion-stopped one, a capped one and an audit say why they cannot be continued", async () => {
   const f = await fixture();
   try {
     const complete = f.memory.findings.createRun({ base: "b".repeat(40), head: "h".repeat(40) });
@@ -112,6 +112,13 @@ test("web-store resume: a completed run, a completion-stopped one and an audit s
     assert.equal(f.detail(broken.id).resumable, false);
     assert.match(f.detail(broken.id).reason, /^its reviewer signaled completion; what it left unfinished is not work a resume picks up$/);
     assert.equal(f.detail(broken.id).pendingCandidates, 0);
+
+    // Capped with an empty queue and a reviewer that had signaled completion: the cap is the stop reason of an incomplete run (dogfood F-269).
+    const capped = f.memory.findings.createRun({ base: "b".repeat(40), head: "h".repeat(40) });
+    f.memory.findings.finishRun(capped.id, { rounds: 1, candidates: 10, confirmed: 10, rejected: 0, uncertain: 0, status: "incomplete", notes: "max findings reached (10); 0 pending" });
+    f.memory.checkpoints.save(capped.id, checkpoint({ round: 1, stoppedBecause: "max findings reached (10)", loop: { ...checkpoint().loop, needsReview: false, pending: [] } }), false);
+    assert.equal(f.detail(capped.id).resumable, false);
+    assert.equal(f.detail(capped.id).reason, "its reviewer signaled completion; what it left unfinished is not work a resume picks up", "the reason follows the run's status, as the refusal does");
 
     const audit = f.memory.findings.createRun({ base: null, head: "h".repeat(40), mode: "audit" });
     f.memory.findings.finishRun(audit.id, { rounds: 1, candidates: 0, confirmed: 0, rejected: 0, uncertain: 0, status: "incomplete", notes: "token budget exhausted (12 tokens); 3 files unreviewed" });
