@@ -115,7 +115,11 @@ export async function resolveResume<S extends RunCheckpoint>(memory: Memory, req
     throw new ResumeRefusedError(`run ${runId} has no checkpoint to continue from: nothing of its progress was kept — it predates run checkpoints, or its process died before the first one was written — start a new run`);
   }
   if (!isRunCheckpoint(row.checkpoint)) {
-    throw new ResumeRefusedError(`run ${runId} has a checkpoint this pir cannot read (schema ${row.schemaVersion}, this pir reads ${row.schemaVersion === 1 ? "nothing else" : "1"})`);
+    // The schema number names the build that wrote the checkpoint. One under this build's own number that still fails to read is not of another schema: its content is not a checkpoint — truncated, or written under a build that read more into the schema than this one does (dogfood F-371).
+    const unreadable = row.schemaVersion === 1
+      ? "its content is not a checkpoint this pir can read: truncated, or written under a build that read more into the schema than this one does"
+      : "this pir reads schema 1";
+    throw new ResumeRefusedError(`run ${runId} has a checkpoint this pir cannot read (schema ${row.schemaVersion}: ${unreadable})`);
   }
   const checkpoint = row.checkpoint as S;
   if (!row.resumable) {

@@ -1486,8 +1486,8 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
     // The one stop that is no refusal: a review its reviewer completed, on a row still `running`. The process died after
     // its last round boundary and before it wrote the run down — that boundary's checkpoint says resumable, and the
     // verified findings exist nowhere but in it. Refused, the run could never be written down; the resumed segment runs
-    // no session, its loop stops at once, and the terminal path writes the run down (dogfood F-343).
-    const diedBeforeWritingDown = first.kind === "stop" && first.reason === "reviewer signaled completion" && resume.run.status === "running";
+    // no session, its loop stops at once, and the terminal path writes the run down (dogfood F-343). What tells the crash is the review being over — its reviewer done, nothing queued — not the loop's wording of it: at the findings cap the loop says the cap first, completion or not (dogfood F-372).
+    const diedBeforeWritingDown = first.kind === "stop" && resume.run.status === "running" && !needsReview && state.pending.length === 0;
     if (first.kind === "stop" && !diedBeforeWritingDown) {
       throw new ResumeRefusedError(wouldStopMessage(run.id, first.reason, {
         mode: "change", stoppedBecause: first.reason, roundsUsed: state.round, limits,

@@ -139,7 +139,9 @@ a resume takes is one whose process died after its last round boundary,
 before it wrote the run down: its row still says `running`, its findings
 exist nowhere but in that boundary's checkpoint, and a refusal would leave
 them there for good — the resumed segment runs no session and writes the run
-down (dogfood F-343). Diff no session has read
+down (dogfood F-343). What tells that crash is the review being over — its
+reviewer done, nothing queued — not the loop's wording of the stop, which
+at the findings cap is the cap (dogfood F-372). Diff no session has read
 is work: the loop's next step for an empty queue is a coverage pass (ADR
 0025), and a run whose ceiling refused it is written resumable and prints
 the command that raises the ceiling — the reviewer's completion outranks the

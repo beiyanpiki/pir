@@ -751,6 +751,35 @@ test("resume: a priority the user moved on a candidate still queued is the one i
   } finally { f.cleanup(); }
 });
 
+test("resume: a review its reviewer completed at its findings cap, on a row still running, is written down by the resume as well — the cap is how the loop words a complete review, not work left (dogfood F-372)", async () => {
+  const f = await fixture();
+  const completing = factory(async (tools) => { await record(tools, 0); await finish(tools); }, async (tools) => {
+    await submitVerdictWithEvidence(tools, { verdict: "confirmed", rationale: "The arithmetic is wrong at src/counter.ts:1" }, "src/counter.ts");
+  });
+  try {
+    // One finding confirmed under a cap of one, and a reviewer asking for no more rounds: the loop stops at the cap, checked as it always is before completion — and the process dies before the run is written down.
+    const memory = f.ctx.memory;
+    const finishRun = memory.findings.finishRun.bind(memory.findings);
+    memory.findings.finishRun = () => { throw new Error("process died before writing the run down"); };
+    await assert.rejects(findIssues({ ...f.ctx, factory: completing, options: { maxFindings: 1 } }), /process died before writing the run down/);
+    memory.findings.finishRun = finishRun;
+    const runId = memory.findings.latestRun("change").id;
+    assert.equal(memory.findings.runById(runId).status, "running");
+    memory.store.run("UPDATE review_runs SET updated_at = ? WHERE id = ?", Date.now() - RESUME_HEARTBEAT_STALE_MS, runId);
+
+    // Nothing is queued and the reviewer is done: there is no cap to raise and no work a raise would let in. The resume writes the run down, under the cap the run started with.
+    const idle = idleFactory();
+    const after = await findIssues({ ...f.ctx, factory: idle, options: { maxFindings: 1, resume: { selector: runId } } });
+    assert.equal(idle.sessions.length, 0);
+    assert.equal(after.resumed, true);
+    assert.equal(after.stoppedBecause, "max findings reached (1)", "written as the run would have written itself down");
+    assert.equal(after.incomplete, false);
+    assert.deepEqual(after.findings.map((finding) => finding.status), ["confirmed"]);
+    assert.equal(after.runVerdict, "incorrect");
+    assert.equal(memory.findings.runById(runId).status, "completed");
+    assert.equal(memory.checkpoints.load(runId).resumable, false);
+  } finally { f.cleanup(); }
+});
 
 test("resume: a run that stopped at its findings cap with nothing a resume picks up is not resumable (dogfood F-269)", async () => {
   const f = await fixture();
@@ -1015,4 +1044,26 @@ test("resume: the run-end event of a resumed segment carries the run's duration,
     off();
     f.cleanup();
   }
+});
+
+test("resume: a checkpoint under this pir's own schema that it cannot read is refused as content it cannot read, not as another schema (dogfood F-371)", async () => {
+  const f = await fixture();
+  const idle = idleFactory();
+  try {
+    const before = await findIssues({ ...f.ctx, factory: factory(async (tools) => { await record(tools, 0); await finish(tools, ["the counter's callers"]); }, reject), options: { maxRounds: 1 } });
+    assert.equal(before.resumable, true);
+    // The schema number is this pir's; what is stored under it is not a checkpoint.
+    f.ctx.memory.store.run("UPDATE run_checkpoints SET checkpoint = ? WHERE run_id = ?", "{}", before.runId);
+    await assert.rejects(
+      findIssues({ ...f.ctx, factory: idle, options: { maxRounds: 3, resume: { selector: before.runId } } }),
+      refused(/has a checkpoint this pir cannot read \(schema 1: its content is not a checkpoint this pir can read: truncated, or written under a build that read more into the schema than this one does\)$/),
+    );
+    assert.equal(idle.sessions.length, 0);
+    // One written under another schema is told apart by its number.
+    f.ctx.memory.store.run("UPDATE run_checkpoints SET schema_version = 2 WHERE run_id = ?", before.runId);
+    await assert.rejects(
+      findIssues({ ...f.ctx, factory: idle, options: { maxRounds: 3, resume: { selector: before.runId } } }),
+      refused(/has a checkpoint this pir cannot read \(schema 2: this pir reads schema 1\)$/),
+    );
+  } finally { f.cleanup(); }
 });
