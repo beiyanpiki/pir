@@ -265,11 +265,24 @@ test("wouldStopMessage: each way a resume would stop at once names the limit tha
   );
   // What the new ceiling has to clear is what was already spent — estimated where a session reported no usage — and the suggestion is the exact number the flag takes, never an abbreviation it would reject.
   assert.equal(
-    wouldStopMessage(RUN, "token budget exhausted (85000000 tokens)", standing({ limits: limits({ maxTokens: 85_000_000 }), usageComplete: false })),
+    wouldStopMessage(RUN, "token budget exhausted (85000000 tokens)", standing({ roundsUsed: 5, limits: limits({ maxTokens: 85_000_000 }), usageComplete: false })),
     `run ${RUN} has already spent ~85.0M tokens, and tokens are cumulative across a resume: --max-tokens must be above that or unlimited (try --max-tokens 127500000)`,
+  );
+  // A run standing at more than one ceiling is told of every raise at once: the loop checks the findings cap before the round limit and the budget last, so its reason names the first of them, and raising that alone is refused again for the next (dogfood F-321).
+  assert.equal(
+    wouldStopMessage(RUN, "token budget exhausted (85000000 tokens)", standing({ limits: limits({ maxTokens: 85_000_000 }) })),
+    `run ${RUN} has already spent 85.0M tokens, and tokens are cumulative across a resume: --max-tokens must be above that or unlimited, and no round is left to spend them in: --max-rounds must be above 12 (try --max-rounds 18 --max-tokens 127500000)`,
+  );
+  assert.equal(
+    wouldStopMessage(RUN, "max rounds reached (12)", standing({ limits: limits({ maxTokens: 85_000_000 }) })),
+    `run ${RUN} has already run 12 round(s), and rounds are cumulative across a resume: --max-rounds must be above 12 (try --max-rounds 18 --max-tokens 127500000)`,
   );
   assert.equal(
     wouldStopMessage(RUN, "max findings reached (10)", standing({ limits: limits({ maxFindings: 10 }) })),
+    `run ${RUN} reached its --max-findings cap of 10 with work still queued: raise --max-findings or pass --max-findings unlimited, and no round is left to verify what the cap lets in: --max-rounds must be above 12 (try --max-rounds 18 --max-findings 20)`,
+  );
+  assert.equal(
+    wouldStopMessage(RUN, "max findings reached (10)", standing({ roundsUsed: 5, limits: limits({ maxFindings: 10 }) })),
     `run ${RUN} reached its --max-findings cap of 10 with work still queued: raise --max-findings or pass --max-findings unlimited (try --max-findings 20)`,
   );
   // Nothing to raise: said so, and no session is started to find out.

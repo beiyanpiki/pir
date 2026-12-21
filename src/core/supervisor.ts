@@ -1014,11 +1014,15 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
       if (row && row.status !== "candidate") finding.status = row.status as VerifiedFinding["status"];
     }
     // A queued candidate whose row the user decided between two segments is not
-    // verified again: the decision stands, the row is left as it is, and the
-    // resumed report does not count it (dogfood F-288).
+    // verified again: the decision stands and the row is left as it is. One the
+    // user confirmed is the report's as a confirmed finding — left out, it
+    // would vanish from the resumed report, its verdict and its counts (dogfood
+    // F-314); one decided against stays out of the report (dogfood F-288).
     state.pending = state.pending.filter((candidate) => {
       const row = candidate.rowId === undefined ? null : deps.memory.findings.get(candidate.rowId);
-      return row === null || row.status === "candidate";
+      if (row === null || row.status === "candidate") return true;
+      if (row.status === "confirmed") state.verified.push({ ...candidate, status: "confirmed", memoryMatches: [] });
+      return false;
     });
   }
   const transcriptDir = transcriptsEnabled() ? runTranscriptDir(deps.memory.store.dbPath, run.id) : undefined;

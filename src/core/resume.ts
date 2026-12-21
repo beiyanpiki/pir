@@ -358,33 +358,46 @@ export function formatTokens(tokens: number, estimated = false): string {
   return `${estimated ? "~" : ""}${text}`;
 }
 
+/** Every raise the resume needs, spelled as the flags take them and in the order `resumeCommand` prints them. */
+function tryHint(suggested: ResumeOverrides): string {
+  const flags: string[] = [];
+  if (suggested.maxRounds !== undefined) flags.push(`--max-rounds ${suggested.maxRounds}`);
+  if (suggested.maxTokens !== undefined) flags.push(`--max-tokens ${suggested.maxTokens === null ? "unlimited" : suggested.maxTokens}`);
+  if (suggested.maxFindings !== undefined) flags.push(`--max-findings ${suggested.maxFindings === null ? "unlimited" : suggested.maxFindings}`);
+  return flags.length === 0 ? "" : ` (try ${flags.join(" ")})`;
+}
+
 /**
  * Why a resume would stop the moment it starts — the loop's own reason, in
  * the loop's own words — and the limit that moves it, or the fact that none
  * does. The reason is matched by the same prefixes `suggestResumeLimits`
- * reads, so the two cannot point at different flags.
+ * reads, so the two cannot point at different flags. The hint names every
+ * raise, not only the one the reason names: the loop checks the findings cap
+ * before the round limit and the budget last, so the reason is the first of
+ * several ceilings a run stands at, and raising it alone is refused again
+ * for the next (dogfood F-321).
  */
 export function wouldStopMessage(runId: string, reason: string, standing: ResumeStanding): string {
   const tokens = `${formatTokens(standing.tokensSpent, !standing.usageComplete)} tokens`;
   const suggested = suggestResumeLimits({ ...standing, stoppedBecause: reason });
   if (suggested.maxRounds !== undefined && reason.startsWith("max rounds reached")) {
-    return `run ${runId} has already run ${standing.roundsUsed} round(s), and rounds are cumulative across a resume: --max-rounds must be above ${standing.roundsUsed} (try --max-rounds ${suggested.maxRounds})`;
+    return `run ${runId} has already run ${standing.roundsUsed} round(s), and rounds are cumulative across a resume: --max-rounds must be above ${standing.roundsUsed}${tryHint(suggested)}`;
   }
   if (/token budget exhausted/.test(reason)) {
     // The spend reads as an operator reads it; the suggestion is spelled exactly as the flag takes it, so it can be typed as it stands.
-    const ceiling = suggested.maxTokens === undefined ? "" : ` (try --max-tokens ${suggested.maxTokens === null ? "unlimited" : suggested.maxTokens})`;
-    return `run ${runId} has already spent ${tokens}, and tokens are cumulative across a resume: --max-tokens must be above that or unlimited${ceiling}`;
+    const rounds = suggested.maxRounds === undefined ? "" : `, and no round is left to spend them in: --max-rounds must be above ${standing.roundsUsed}`;
+    return `run ${runId} has already spent ${tokens}, and tokens are cumulative across a resume: --max-tokens must be above that or unlimited${rounds}${tryHint(suggested)}`;
   }
   if (reason.startsWith("max findings reached")) {
-    const cap = suggested.maxFindings === undefined ? "" : ` (try --max-findings ${suggested.maxFindings})`;
-    return `run ${runId} reached its --max-findings cap of ${standing.limits.maxFindings} with work still queued: raise --max-findings or pass --max-findings unlimited${cap}`;
+    const rounds = suggested.maxRounds === undefined ? "" : `, and no round is left to verify what the cap lets in: --max-rounds must be above ${standing.roundsUsed}`;
+    return `run ${runId} reached its --max-findings cap of ${standing.limits.maxFindings} with work still queued: raise --max-findings or pass --max-findings unlimited${rounds}${tryHint(suggested)}`;
   }
   if (reason.startsWith("converged")) {
     return `run ${runId} converged — its last rounds brought nothing new — and no limit lifts that; start a new run to review the change again`;
   }
   // Completion with the queue empty and the ceiling spent: the resume would run the coverage pass the ceiling refused, so the ceiling is what moves it.
   if (suggested.maxTokens !== undefined && standing.limits.maxTokens !== null && standing.tokensSpent >= standing.limits.maxTokens) {
-    return `run ${runId} stopped because ${reason} with its token ceiling spent and diff still unread: the coverage pass a resume would run needs --max-tokens above ${tokens} or unlimited (try --max-tokens ${suggested.maxTokens === null ? "unlimited" : suggested.maxTokens})`;
+    return `run ${runId} stopped because ${reason} with its token ceiling spent and diff still unread: the coverage pass a resume would run needs --max-tokens above ${tokens} or unlimited${tryHint(suggested)}`;
   }
   return `run ${runId} has nothing a resume can continue: it stopped because ${reason}, and no limit lifts that`;
 }

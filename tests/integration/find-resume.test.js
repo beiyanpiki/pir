@@ -513,6 +513,40 @@ test("resume: a queued candidate the user decided between two segments is not ve
   } finally { f.cleanup(); }
 });
 
+test("resume: a queued candidate the user confirmed between two segments is the report's as confirmed, and is not verified again (dogfood F-314)", async () => {
+  const f = await fixture();
+  let verdicts = 0;
+  const first = factory(async (tools) => { await record(tools, 0); await finish(tools, ["the counter's callers"]); }, async (tools) => {
+    verdicts += 1;
+    await submitVerdictWithEvidence(tools, { verdict: "confirmed", rationale: "The arithmetic is wrong at src/counter.ts:1" }, "src/counter.ts");
+  });
+  const second = factory(async (tools) => { await finish(tools); }, reject);
+  try {
+    const before = await findIssues({ ...f.ctx, factory: first, options: { maxTokens: USAGE.totalTokens } });
+    assert.equal(before.stoppedBecause, "token budget exhausted (12 tokens)");
+    assert.equal(before.pendingCandidates, 1);
+    const queued = f.ctx.memory.findings.list({ status: "candidate" })[0];
+    assert.ok(queued, "the queued candidate's row is written as a candidate");
+    // Between the segments the user confirms the queued candidate (`pir feedback F-N confirmed`): its row is the record of that.
+    f.ctx.memory.findings.updateStatus(queued.id, "confirmed");
+    const decided = f.ctx.memory.findings.get(queued.id);
+
+    const after = await findIssues({ ...f.ctx, factory: second, options: { maxTokens: 100, resume: { selector: before.runId } } });
+
+    assert.equal(after.resumed, true);
+    assert.equal(verdicts, 0, "no verifier was asked about a candidate the user already decided");
+    assert.equal(f.ctx.memory.findings.get(queued.id).status, "confirmed");
+    assert.equal(f.ctx.memory.findings.get(queued.id).updatedAt, decided.updatedAt, "the resumed run did not so much as touch the row");
+    assert.deepEqual(after.findings.map((finding) => [finding.id, finding.status]), [[queued.id, "confirmed"]], "the report lists it as the confirmed finding the user made of it");
+    assert.deepEqual(after.pendingFindings, []);
+    assert.equal(after.pendingCandidates, 0);
+    assert.equal(f.ctx.memory.findings.list().length, 1, "and wrote nothing beside it");
+    assert.equal(after.runVerdict, "incorrect", "the verdict the same finding confirmed by a verifier would have given");
+    assert.equal(f.ctx.memory.findings.runById(before.runId)?.confirmed, 1, "and the run row's count");
+    assert.equal(after.incomplete, false);
+  } finally { f.cleanup(); }
+});
+
 test("resume: a run that failed with nothing left to pick up is written not resumable, so latest passes it over (dogfood F-289)", async () => {
   const f = await fixture();
   const older = factory(async (tools) => { await record(tools, 0); await finish(tools, ["the counter's callers"]); }, reject);
