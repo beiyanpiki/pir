@@ -218,8 +218,8 @@ incomplete one, or a complete one with diff left unread. The loop's top-of-round
 decision moved into the function the preflight shares; what it decides for
 a run that started here did not move. `--resume` is refused with
 `--uncommitted` (a resumed run reviews the range it started with),
-`--angles` and `--slices` (they shape round 1, which is over), and
-`--preview`. Remotely it is forwarded as sent, like any flag: the server
+`--angles` and `--slices` (a resume keeps the fan-out the run started with —
+from the round-0 checkpoint it plans one itself), and `--preview`. Remotely it is forwarded as sent, like any flag: the server
 continues the run from its own project memory, which must therefore hold
 the run, and needs the same pir version to read the checkpoint.
 

@@ -134,7 +134,7 @@ Usage:
                       checkpoint, one whose heartbeat looks live, or one
                       that would stop at once.
                       Cannot be combined with --uncommitted, --angles or
-                      --slices — round 1 is over. Remote: forwarded as sent;
+                      --slices — the run's own stand. Remote: forwarded as sent;
                       the server continues the run from its own memory and
                       needs the same pir version
   --resume-force      continue a run whose heartbeat still looks live — only
@@ -1181,8 +1181,8 @@ export function maxTokensFlag(flags: Map<string, string | boolean>): number | nu
  * `--resume <run-id|latest>` with `--resume-force` (ADR 0029 Part I): the
  * stopped change review `find` continues instead of starting one. Only what
  * cannot shape a continued run is refused here — `--uncommitted` has its own
- * range, and `--angles`/`--slices` shape round 1, which is over by the time
- * a run can be resumed. Whether the run may be continued at all — its
+ * range, and `--angles`/`--slices` are the run's own: a resume keeps the
+ * options the run started with. Whether the run may be continued at all — its
  * inputs, its heartbeat, whether anything is left to do — is decided by the
  * supervisor before any session exists, and reported as a usage error too.
  */
@@ -1198,7 +1198,7 @@ export function resumeFlag(flags: Map<string, string | boolean>): { selector: st
     throw new UsageError("invalid --resume: a run id or `latest` is required");
   }
   if (flags.has("--angles") || flags.has("--slices")) {
-    throw new UsageError("--resume continues past round 1, the only round --angles and --slices shape — remove them");
+    throw new UsageError("--resume continues a run with the options it started with, and --angles and --slices are among them — remove them");
   }
   return { selector: raw.trim(), force: flags.get("--resume-force") === true };
 }

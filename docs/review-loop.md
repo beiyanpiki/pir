@@ -183,8 +183,9 @@ limit is inherited, and the wall clock restarts. The convergence counter
 starts over. Queued candidates are verified against their own rows and are
 never discovered again; a row that already carries a verdict is not
 rewritten, so a `pir feedback` decision made between two segments stands.
-Round 1 is over, so its fan-outs (`--angles`, `--slices`) are neither
-repeated nor accepted with `--resume`.
+The run's fan-outs (`--angles`, `--slices`) are its own, planned from the
+options it started with: a resume neither repeats nor accepts them — not
+even one from the round-0 checkpoint, which plans them itself.
 
 ## Audit scheduling and coverage
 

@@ -91,8 +91,8 @@ test("find --resume: an incomplete result prints the command that continues it, 
     await usage(["find", "--uncommitted", "--resume", "latest"], /--resume continues the run's own range, and --uncommitted starts a review of the working tree — remove one/);
     // A resume's other flag is refused here too, before any snapshot is written (dogfood F-347).
     await usage(["find", "--uncommitted", "--resume-force"], /--resume continues the run's own range, and --uncommitted starts a review of the working tree — remove one/);
-    await usage(["find", "--resume", "latest", "--angles", "security"], /--resume continues past round 1, the only round --angles and --slices shape — remove them/);
-    await usage(["find", "--resume", "latest", "--slices", "off"], /the only round --angles and --slices shape/);
+    await usage(["find", "--resume", "latest", "--angles", "security"], /--resume continues a run with the options it started with, and --angles and --slices are among them — remove them/);
+    await usage(["find", "--resume", "latest", "--slices", "off"], /--angles and --slices are among them — remove them/);
     // An audit resume is its own mode (ADR 0029 Part II): a project with no audit run that stopped with work left names none.
     await usage(["audit", "--resume", "latest"], /no audit can be resumed in this project/);
     await usage(["summarize", "--resume", "latest"], /--resume shapes a find\/audit run; summarize runs one session with no such knobs/);
