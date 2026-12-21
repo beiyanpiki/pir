@@ -124,11 +124,14 @@ export interface RunEventOptions {
  * for a replay. One turn does reopen it: a page that asked for no wait, opened
  * while the run executed elsewhere and answered `unavailable` — which ends a
  * connection for good — reads that the run stopped and asks to wait (dogfood
- * F-436, F-437). The latch is taken in the render that asks, not in an effect
- * after it: a page opened on a stopped run asks in the render its record
- * arrives, the same render that enables the stream, and a latch one render
- * late would reopen the stream that render had just opened — two connections,
- * one aborted, for every such page.
+ * F-436, F-437). Every such turn does, not the first alone: a page that
+ * watched a stopped run, then read it executing elsewhere and lost its
+ * stream, is answered `unavailable` on reconnecting and must ask again once
+ * it reads that the run stopped (dogfood F-464). A turn is counted in the
+ * render that makes it, not in an effect after it: a page opened on a stopped
+ * run asks in the render its record arrives, the same render that enables the
+ * stream, and a count taken one render late would reopen the stream that
+ * render had just opened — two connections, one aborted, for every such page.
  */
 export function useRunEvents(
   runId: string | null,
@@ -145,8 +148,10 @@ export function useRunEvents(
   locationRef.current = location;
   const waitForResumeRef = useRef(options.waitForResume === true);
   waitForResumeRef.current = options.waitForResume === true;
-  const [waitAsked, setWaitAsked] = useState(options.waitForResume === true);
-  if (options.waitForResume === true && !waitAsked) setWaitAsked(true);
+  const askedBefore = useRef(options.waitForResume === true);
+  const [waitTurns, setWaitTurns] = useState(options.waitForResume === true ? 1 : 0);
+  if (options.waitForResume === true && !askedBefore.current) setWaitTurns((turns) => turns + 1);
+  askedBefore.current = options.waitForResume === true;
 
   useEffect(() => {
     if (!enabled || runId === null) {
@@ -276,7 +281,7 @@ export function useRunEvents(
       active = false;
       controller.abort();
     };
-  }, [runId, enabled, navigate, waitAsked]);
+  }, [runId, enabled, navigate, waitTurns]);
 
   return status;
 }

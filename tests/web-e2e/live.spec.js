@@ -458,3 +458,42 @@ test("a page opened while the run executed elsewhere — answered `unavailable`,
   await expect(page.getByText("Watching for a resume")).toBeVisible();
   await expect(page.getByText("This page is watching for it")).toBeVisible();
 });
+
+test("a page that watched a stopped run, then read it executing elsewhere and lost its stream, watches again once it reads that the run stopped: every turn to waiting reopens the stream, not the first alone (dogfood F-464)", async ({ page }) => {
+  // As pir serve answers a stream that asks for no wait on a run it does not hold: `unavailable`, and the stream ends.
+  await page.route("**/api/events?*", (route) => {
+    if (new URL(route.request().url()).searchParams.get("waitForResume") === "1") return route.fallback();
+    route.fulfill({ status: 200, contentType: "text/event-stream", body: frame({ kind: "unavailable", runId: liveRun }) });
+  });
+  const phaseRef = { phase: "stopped" };
+  await page.route("**/api/runs/*/*", (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.split("/").length > 5) return route.fallback();
+    // Stopped, with work to continue; then executing in a terminal, its heartbeat fresh; then stopped again.
+    route.fulfill({ json: phaseRef.phase === "running" ? { ...liveDetail, resume: { ...stoppedStanding, looksLive: true } } : detailFor("stopped") });
+  });
+  const eventRequests = [];
+  page.on("request", (request) => { const url = new URL(request.url()); if (url.pathname === "/api/events") eventRequests.push(url.search); });
+  const refresh = async () => {
+    const read = page.waitForResponse((response) => new URL(response.url()).pathname === `/api/runs/${projectA}/${liveRun}`);
+    await page.getByRole("button", { name: "Refresh run" }).click();
+    await read;
+  };
+  await page.goto(`runs/${projectA}/${liveRun}?tab=overview`);
+  await expect(page.getByText("This page is watching for it")).toBeVisible();
+
+  // The run is continued from a terminal: the page reads it executing elsewhere, and its wait is over.
+  phaseRef.phase = "running";
+  await refresh();
+  // The stream drops; the reconnection asks for no wait now, and is answered `unavailable`, which ends it for good.
+  streams.filter((stream) => !stream.destroyed && !stream.writableEnded)[0].destroy();
+  await expect.poll(() => eventRequests.some((search) => !search.includes("waitForResume=1"))).toBe(true);
+  await expect(page.getByText("Live unavailable")).toBeVisible();
+
+  // The run stops again: the page reads it, and asks to wait — a second time.
+  phaseRef.phase = "stopped";
+  await refresh();
+  await expect(page.getByText("This page is watching for it")).toBeVisible();
+  await expect(page.getByText("Live unavailable")).toHaveCount(0);
+  expect(eventRequests.filter((search) => search.includes("waitForResume=1")).length).toBe(2);
+});
