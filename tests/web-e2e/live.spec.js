@@ -497,3 +497,29 @@ test("a page that watched a stopped run, then read it executing elsewhere and lo
   await expect(page.getByText("Live unavailable")).toHaveCount(0);
   expect(eventRequests.filter((search) => search.includes("waitForResume=1")).length).toBe(2);
 });
+
+test("a page that folded a run's segment, back on a serve process that has since restarted and already runs the segment that continues the run, follows it: a run-start newer than the folded end starts the sequence over (ADR 0029, dogfood F-466)", async ({ page }) => {
+  // The first process holds the ended segment: the page folds it, past seq 3.
+  opening = [
+    liveRunStart(1),
+    { kind: "progress", seq: 2, ts: 1, runId: liveRun, projectId: projectA, phase: "round-end", round: 1, message: "round 1", roundInfo: roundOne },
+    { kind: "run-end", seq: 3, ts: 2, runId: liveRun, projectId: projectA, status: "incomplete", stoppedBecause: "max rounds reached (1)", durationMs: 9000, counts: { rounds: 1, candidates: 1, confirmed: 0, rejected: 0, uncertain: 0, pending: 1 }, findings: [] },
+    { kind: "ready", runId: liveRun },
+  ];
+  const phaseRef = { phase: "stopped" };
+  await stoppedRunPage(page, phaseRef);
+  // The stream drops and comes back to a restarted process in which the resume has already begun: it holds the running segment — numbered from its own 1, having never seen the segment before — and answers with its replay and `ready`, not with `waiting`.
+  opening = [
+    liveRunStart(1),
+    { kind: "progress", seq: 2, ts: Date.now(), runId: liveRun, projectId: projectA, phase: "verify", round: 2, message: "Verifying F-102", roundInfo: { round: 2, candidates: 0, fresh: 0, confirmed: 0, rejected: 0, uncertain: 1, pending: 0, summary: "Verifying", reviewerRan: false } },
+    { kind: "ready", runId: liveRun },
+  ];
+  phaseRef.phase = "running";
+  streams.filter((stream) => !stream.destroyed && !stream.writableEnded)[0].destroy();
+  // Taken for a sequence the page had already passed, the segment would have stayed invisible: the page would have gone on showing the segment that ended.
+  await expect(page.getByRole("heading", { name: "In progress · verify" })).toBeVisible();
+  await expect(page.getByText("Review incomplete")).toHaveCount(0);
+  phaseRef.phase = "completed";
+  send(0, liveRunEnd(3));
+  await expect(page.getByRole("heading", { name: "Review finished" })).toBeVisible();
+});

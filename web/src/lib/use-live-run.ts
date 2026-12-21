@@ -41,6 +41,8 @@ export function useLiveRun(input: {
   const pendingRef = useRef<Array<{ event: RunEvent; replay: boolean }>>([]);
   const flushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const maxSeqRef = useRef(0);
+  // The ts of the last `run-end` this page folded, when it folded one.
+  const foldedEndTsRef = useRef<number | null>(null);
   const readyRef = useRef(false);
   const verifierIdsRef = useRef(new Set<string>());
   const calibrationTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -70,6 +72,24 @@ export function useLiveRun(input: {
     setProjection((previous) => pending.reduce((state, { event, replay }) => reduceLiveRunProjection(state, { type: "event", event, replay }), previous));
   }, []);
 
+  // Whatever this page folded was another process's sequence, or one the
+  // server numbers from its own first: the cursor starts over with the live
+  // state, or every event of the segment to come would be dropped as already
+  // seen. The run's record stays, read again from the detail.
+  const startSequenceOver = useCallback(() => {
+    maxSeqRef.current = 0;
+    foldedEndTsRef.current = null;
+    verifierIdsRef.current.clear();
+    pendingRef.current = [];
+    setEvents(null);
+    const current = detailRef.current;
+    setProjection((previous) => {
+      let fresh = reduceLiveRunProjection(createLiveRunProjection(runId), { type: "connection", state: previous.connectionState });
+      if (current) fresh = reduceLiveRunProjection(fresh, { type: "detail", detail: current });
+      return fresh;
+    });
+  }, [runId]);
+
   // A different run owns a different sequence space; reset everything before
   // the next SSE connection opens, otherwise its early events are dropped.
   useEffect(() => {
@@ -80,6 +100,7 @@ export function useLiveRun(input: {
     pendingRef.current = [];
     verifierIdsRef.current = new Set();
     maxSeqRef.current = 0;
+    foldedEndTsRef.current = null;
     readyRef.current = false;
     lastCalibrationRef.current = 0;
     setEvents(null);
@@ -107,29 +128,28 @@ export function useLiveRun(input: {
     }
     if (event.kind === "waiting") {
       // The server holds no events for this run and keeps the stream open for a
-      // segment that continues it. Whatever this page folded was another
-      // process's sequence, or a buffer the grace has evicted, and the segment
-      // to come starts a sequence of its own: the cursor starts over with the
-      // live state, or every event of it would be dropped as already seen
-      // (dogfood F-358). The run's record stays, read again from the detail.
-      maxSeqRef.current = 0;
-      verifierIdsRef.current.clear();
-      pendingRef.current = [];
-      setEvents(null);
-      const current = detailRef.current;
-      setProjection((previous) => {
-        let fresh = reduceLiveRunProjection(createLiveRunProjection(runId), { type: "connection", state: previous.connectionState });
-        if (current) fresh = reduceLiveRunProjection(fresh, { type: "detail", detail: current });
-        return fresh;
-      });
+      // segment that continues it: the segment to come starts a sequence of
+      // its own (dogfood F-358).
+      startSequenceOver();
       return;
     }
     if (event.kind === "unavailable") {
       calibrate();
       return;
     }
-    if (event.runId !== runId || event.projectId !== projectId || event.seq <= maxSeqRef.current) return;
+    if (event.runId !== runId || event.projectId !== projectId) return;
+    // A `run-start` newer than the end this page folded, at a seq the cursor
+    // has passed, is the segment that continues the run as a serve process
+    // that did not see the one before numbers it — from its own 1, since the
+    // base that shifts a resumed segment lives in the process that saw its
+    // predecessor — and such a process answers the reconnection with its
+    // replay, not with `waiting` (dogfood F-466). Dropped as already seen, the
+    // page would stay on the ended segment for the whole resumed one.
+    const foldedEnd = foldedEndTsRef.current;
+    if (event.kind === "run-start" && foldedEnd !== null && event.ts > foldedEnd && event.seq <= maxSeqRef.current) startSequenceOver();
+    if (event.seq <= maxSeqRef.current) return;
     maxSeqRef.current = event.seq;
+    if (event.kind === "run-end") foldedEndTsRef.current = event.ts;
     if (event.kind === "session-start" && event.sessionKind === "verifier") verifierIdsRef.current.add(event.sessionId);
     pendingRef.current.push({ event, replay });
     if (flushTimerRef.current === null) flushTimerRef.current = setTimeout(flush, 80);
@@ -140,7 +160,7 @@ export function useLiveRun(input: {
     ) {
       calibrate();
     }
-  }, [calibrate, flush, projectId, runId]);
+  }, [calibrate, flush, projectId, runId, startSequenceOver]);
 
   const connection = useRunEvents(enabled ? runId : null, true, onEvent, { waitForResume });
 
