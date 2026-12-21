@@ -210,7 +210,7 @@ different head or limiting a working-tree review.
 
 `--uncommitted` applies only to `find` and cannot be combined with `--head`
 or `--repo`. Audit reads the committed tree at `--head` (default `HEAD`) and
-rejects `--base`, `--uncommitted`, `--branch`, and `--max-rounds`.
+rejects `--base`, `--uncommitted`, `--branch`, `--max-rounds`, and `--resume`.
 
 Audit `--path` is a literal file/directory prefix, repeatable as a union.
 `--skip` is repeatable and accepts `*`, `**`, `?`, or a literal prefix. Quote
@@ -253,6 +253,7 @@ Limits:
 | `--max-findings N` | `10`; confirmed plus uncertain reports; ceiling, not target |
 | `--max-rounds N` | `2` for `find`; includes verification-only rounds. Coverage passes are scheduled separately — see the coverage ledger below |
 | `--max-tokens N` | no default token ceiling for `find` or `audit`: an absent flag and `unlimited` are equivalent, and rounds and the findings cap bound the run. A numeric `N` sets one hard whole-run ceiling in measured total tokens, checked between sessions; it also refuses new verifier admissions mid-drain, leaving pending candidates unverified, and the stop is recorded in `stoppedBecause` (and `budgetStop` in the run manifest) with `incomplete` computed as usual. A remote run follows the executing server's version, so pass `unlimited` explicitly against a server that still applies the removed defaults. The Gitea PR-review webhook lane cannot pass the flag on a command line: its reviews run with no token ceiling unless the trigger policy sets `maxTokens` |
+| `--resume <id\|latest>` | continue a stopped `find` under its own run id (ADR 0029) instead of starting over; `latest` is the project's most recent run that stopped with work left. The run keeps its range, model, language packs, project rules and user background — a flag that names another is exit `2` — and the rounds and tokens already spent count against `--max-rounds`/`--max-tokens`: raise what stopped the run, every other limit is inherited, and the wall clock restarts. Exit `2` as well for a completed run, a run without a checkpoint, a resume that would stop at once (the message names the flag to raise), or a `running` run whose heartbeat is under ten minutes old; `--resume-force` continues the last of these and nothing else. Refused with `--uncommitted`, `--angles`, `--slices` and `--preview`. `audit --resume` is not built yet |
 | `--model-timeout N` | per-task model request timeout in seconds, including reviewer and verifier requests; `0` requests Pi's disabled setting, omitted uses Pi's default |
 | `--verify-concurrency N` | `1` (serial); parallel verifier sessions per verification drain, 1–8; `PIR_VERIFY_CONCURRENCY` env when the flag is absent |
 | `--min-confidence X` | `0` (off); bucket confirmed findings with verifier confidence below this 0–1 threshold into `lowConfidenceFindings` (`PIR_MIN_CONFIDENCE` env when the flag is absent); bucketing never deletes — the findings stay reported and count toward `--max-findings` |
@@ -319,6 +320,12 @@ For review results, inspect these fields in order:
    (other confirmed), `needs-review` (uncertain, nothing confirmed), or
    `correct`.
 4. `data.pendingCandidates` and `pendingFindings`: list unresolved work.
+   `data.resume` is the command that continues an incomplete `find` with the
+   limit that stopped it raised — run it rather than starting over, which
+   would spend the rounds again; it is `null` when nothing is left to
+   continue. `data.run.resumed` says an earlier segment of the run already
+   ran, `data.run.limits` is the stop policy the run ran under, and with
+   either the rounds, usage and duration are the whole run's.
 5. Audit `data.coverage` and `suspectedDuplicates`: account for scope.
    In change mode, `data.run.files[]` lists every changed file; a file with
    `excluded: true` (+ `excludedReason`) had its diff body withheld by the
@@ -392,7 +399,7 @@ reviewed in parts, and only one over `maxDiffBytes` (1,000,000) is excluded
 under `oversized-diff` — no run, no model, no
 writes. Run-shaping flags (`--max-rounds`, `--max-tokens`,
 `--max-findings`, `--verify-concurrency`, `--min-confidence`,
-`--fail-on`, `--model`, `--model-timeout`, `--verify-model`, `--angles`, `--slices`, `--plugins`)
+`--fail-on`, `--model`, `--model-timeout`, `--verify-model`, `--angles`, `--slices`, `--plugins`, `--resume`, `--resume-force`)
 are rejected with exit 2 rather than silently ignored.
 
 `--max-findings unlimited` (#57) removes the report cap: the result envelope
@@ -426,7 +433,7 @@ In remote mode, `find`/`audit --detach` (#53) submits and returns immediately: s
 
 In local mode, the same flag detaches the run from the terminal instead (ADR 0016 Part IV): the CLI re-executes itself as a background process, prints a `find.detach`/`audit.detach` envelope (`jobId`, `mode: "local"`, `logPath`, `receiptPath`, `followUp`), and exits `0` once the child is accepted. The log is `~/.pir/logs/<jobId>.log` (0600, following `PIR_CONFIG_DIR`); the receipt settles with the child's final `exitCode`; `--fail-on` cannot gate the parent. `--detach` is refused with `find --preview`, `audit --dry-run`, `audit coverage` and any command other than find/audit (exit `2`).
 
-A local detach has no watchdog: an unsettled receipt whose log stopped growing means the child was killed, not that the review is still running, and nothing resumes it. Two concurrent detaches are told apart by their receipts and logs, never by `pir audit coverage --latest` (which names the newest run).
+A local detach has no watchdog: an unsettled receipt whose log stopped growing means the child was killed, not that the review is still running, and nothing resumes it by itself — a killed `find` is continued by hand with `pir find --resume <run-id>` once its heartbeat is ten minutes old (ADR 0029). Two concurrent detaches are told apart by their receipts and logs, never by `pir audit coverage --latest` (which names the newest run).
 
 ```bash
 pir jobs list --json
@@ -768,7 +775,9 @@ own 120-second request timeout.
 | Sync request timeout | inspect jobs before retrying; increase `PIR_REMOTE_TIMEOUT` or use asynchronous submission |
 | `failed to prepare the review bundle locally …` | a LOCAL git error, not server connectivity; bundling itself is read-only since #46, so this now means missing objects or temp-dir problems (the bundle-free `findings list/show` lane needs no bundle unless the server demands full history) |
 | Long audit cost unknown | `pir audit --dry-run --list-files` previews the exact scope and unit count first (#56) |
-| Findings capped too early | rerun with `--max-findings unlimited` (#57); JSON reports `run.maxFindingsMode` |
+| Findings capped too early | continue the run with `pir find --resume latest --max-findings unlimited` (ADR 0029): the candidates that stayed pending are verified, nothing is discovered twice; a new run with the flag spends the rounds again. JSON reports `run.maxFindingsMode` |
+| `stopped: max rounds reached (N)` or `token budget exhausted (…)` | the review is incomplete, not clean: continue it with the `resume:` command the result prints (`pir find --resume <run-id>` with that limit raised) and report the whole run. Never present the incomplete result as a review, and do not start a new run for it |
+| `--resume` refused, exit 2 | the message says which: an input that differs (pass the run's own `--model`, `--background`, `--rule`, range), a limit still spent (`--max-rounds`/`--max-tokens` must exceed what the run already used), a run with nothing left to continue, or a heartbeat under ten minutes old — `--resume-force` only when that process is known to be gone |
 | Submit-and-continue | `pir find/audit --detach` returns after acceptance: remote picks up with `pir jobs wait` (#53); local keeps running with `~/.pir/logs/<jobId>.log` and a receipt whose `exitCode` settles the run (ADR 0016 Part IV) |
 | Job ID missing after restart | `pir receipts list` — the local receipt names the job, project and run; `pir jobs fetch` still works while the registry lives |
 | Run URL from the web UI | `pir runs status <run-url>` / `pir findings list --run <run-url>` / `pir findings export --run <run-url>` — no checkout needed |

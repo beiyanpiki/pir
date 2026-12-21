@@ -141,8 +141,43 @@ Stored pending candidates can be inspected with:
 pir findings list --status candidate --json
 ```
 
-This is inspection, not automatic queue resumption. A new invocation starts a
-new review run.
+This is inspection, not automatic queue resumption: a new invocation starts
+a new review run. A run that stopped is continued explicitly (ADR 0029):
+
+```bash
+pir find --resume <run-id> --max-rounds 18   # or: --resume latest
+```
+
+The run keeps a checkpoint — one JSON row per run, rewritten at every round
+boundary and at every terminal path, in the same transaction as the finding
+rows — and the resume starts from that and nothing else. It restores the
+reviewer's carry-over (the last summary, the focus, the verifier's code-only
+feedback), the round counter and the round records, the coverage ledger, the
+tokens spent, the candidate list with its dedup baseline, and the queue with
+each queued candidate's row. Three things are checked before any session
+exists:
+
+- **Identity.** Base and head, the model and the verifier model, the thinking
+  level, the language packs with their activation, the project-rules hash
+  and the user background's hash must be the run's own. Any difference
+  refuses the resume whole (exit 2), naming each field and both values. The
+  pir build may differ: that is reported in a progress line, and the resume
+  goes on.
+- **Standing.** The decision the loop would make at the top of its next
+  round, made on the restored state. A resume that would stop at once is
+  refused with the loop's own reason and the limit that moves it.
+- **Liveness.** A `running` row whose heartbeat (`review_runs.updated_at`,
+  kept fresh by session events) is under ten minutes old is taken for live.
+  `--resume-force` continues it anyway, and skips nothing else.
+
+The resumed segment continues the same run row. Rounds and tokens already
+spent count against the limits — raise what stopped the run, every other
+limit is inherited, and the wall clock restarts. The convergence counter
+starts over. Queued candidates are verified against their own rows and are
+never discovered again; a row that already carries a verdict is not
+rewritten, so a `pir feedback` decision made between two segments stands.
+Round 1 is over, so its fan-outs (`--angles`, `--slices`) are neither
+repeated nor accepted with `--resume`.
 
 ## Audit scheduling and coverage
 
@@ -154,7 +189,7 @@ but those context reads do not expand the unit's coverage obligation.
 The same pending queue and verification drain are shared across units.
 Verification drains before another discovery session is scheduled. Global
 deduplication, `--max-findings`, and the optional token budget span the whole
-audit. Audit rejects `--base`, `--uncommitted`, `--branch`, and `--max-rounds`.
+audit. Audit rejects `--base`, `--uncommitted`, `--branch`, `--max-rounds`, and `--resume` (audit resume is not built yet — ADR 0029 records it as Part II).
 
 Each unit gets up to two discovery attempts by default. The prompt asks the
 reviewer to read its owned ranges; the current completion check verifies that
@@ -167,9 +202,9 @@ Audit candidates are checkpointed after discovery sessions, before their
 verification. Verdicts update the same durable rows. File and unit transitions
 are also stored as the run progresses, so stored findings and coverage can be
 examined before a long audit ends. There is no automatic restart/resume of an
-interrupted audit.
+interrupted audit, and no `audit --resume` yet: a stopped audit starts over.
 
-A long local audit can outlive its terminal with `pir audit --detach` (ADR 0016 Part IV): the run continues as a detached background process, its log is `~/.pir/logs/<jobId>.log`, and its receipt records the final exit code once it settles. That is durability, not resume — a killed detach is not restarted or continued (ADR 0016 Part II's no-go stands), and an unsettled receipt whose log stopped growing is how a killed detach is told apart from a running one; there is no watchdog. Two concurrent detaches are distinguished by their receipts and logs, not by `pir audit coverage --latest`.
+A long local audit can outlive its terminal with `pir audit --detach` (ADR 0016 Part IV): the run continues as a detached background process, its log is `~/.pir/logs/<jobId>.log`, and its receipt records the final exit code once it settles. That is durability, not resume — a killed detach is not restarted or continued by itself, and an unsettled receipt whose log stopped growing is how a killed detach is told apart from a running one; there is no watchdog. For a change review, `pir find --resume <run-id>` continues such a run by hand (ADR 0029); audit resume remains unbuilt — ADR 0016 Part II's no-go stands for the audit until ADR 0029 Part II — so a stopped audit starts over. Two concurrent detaches are distinguished by their receipts and logs, not by `pir audit coverage --latest`.
 
 Coverage records the work that was completed:
 

@@ -154,6 +154,8 @@ pir memory refresh            # after large refactors
 
 Reviews run LLM sessions and consume tokens of the configured model. `find` has no default token ceiling — rounds and `--max-findings` are what bound a run — so pass `--max-tokens N` when a run must stay inside a token budget, and don't loop `find` unattended. `--max-rounds` bounds discovery and verification rounds only: coverage passes that deliver still-unread diff hunks are scheduled separately, until the diff is covered or a budget stops them. A large change — over 48,000 diff characters, or over 24 files with at least 12,000 — is reviewed in slices instead: round 1 runs one reviewer session per slice, at most 4 at a time, each with its files' diff in its prompt, and a slice whose session fails twice leaves the run `incomplete` naming it rather than failing the review — only a round in which every slice fails fails it; `--slices off` restores one general session. Every slice records candidates for its own files, so a large change can reach `--max-findings` with candidates left pending (`incomplete`): raise it, or pass `--max-findings unlimited`, when every candidate must be verified.
 
+A `find` that stops on `--max-rounds`, `--max-tokens` or `--max-findings` is **incomplete, not clean** — candidates stayed unverified and diff may be unread. Do not report it as a review, and do not start a new run, which spends the rounds again: continue it with the `resume:` command the result prints (`pir find --resume <run-id> --max-rounds N`, or `--resume latest`; ADR 0029). Limits are cumulative for a resumed run — raise the one that stopped it; every other flag is inherited, so pass the run's own `--model`/`--background`/`--rule` again or not at all, never different ones. A refusal (exit 2) names its reason: a differing input, a limit still spent, a run with nothing left to continue, or a heartbeat under ten minutes old (`--resume-force` only when that process is known to be gone).
+
 ## Troubleshooting
 
 | Symptom | Fix |
@@ -165,6 +167,8 @@ Reviews run LLM sessions and consume tokens of the configured model. `find` has 
 | `reviewer session failed` | provider credentials broken — check `~/.pi/agent/auth.json` |
 | `codegraph` warnings | harmless; file-level review without the structural index |
 | remote command times out (`UND_ERR_HEADERS_TIMEOUT`) | audits are async by default; for other long commands raise `PIR_REMOTE_TIMEOUT` (seconds, `0` = unlimited) or set `PIR_REMOTE_ASYNC=1` |
+| `stopped: max rounds reached (N)` / `review incomplete` | not a clean review: continue it with the printed `resume:` command (`pir find --resume <run-id>` with that limit raised) instead of rerunning from scratch |
+| `--resume` refused (exit 2) | the message names it: a differing input (pass the run's own `--model`/`--background`/`--rule`), a limit still spent (raise it above what the run already used), nothing left to continue, or a heartbeat under 10 min old — `--resume-force` only if that process is gone |
 | "where is my audit output?" | `pir jobs list` → `pir jobs fetch <id>` (a serve restart loses pending job ids; findings persist in the project db) |
 
 Deep references: `docs/for-llm.md` (deployment + JSON contract),
