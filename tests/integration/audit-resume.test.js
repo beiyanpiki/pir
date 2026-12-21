@@ -1,0 +1,288 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import path from "node:path";
+import { createTempGitRepo, submitVerdictWithEvidence } from "../fixtures/helpers.js";
+import { createAppContext } from "../../dist/app/context.js";
+import { auditIssues } from "../../dist/core/supervisor.js";
+import { ResumeRefusedError, RESUME_HEARTBEAT_STALE_MS } from "../../dist/core/resume.js";
+
+/**
+ * `audit --resume` (ADR 0029 Part II): a stopped or interrupted audit
+ * continues under its own run id, from what its rows say — the ledger rows
+ * (reviewed units are not run again, a failed unit runs again while attempts
+ * are left, a blocked unit stays blocked), the finding rows (a candidate is
+ * verified where it stood, a verdict stands as the user left it) and the
+ * checkpoint (carry-over, round history, tokens spent).
+ */
+
+async function fixture(prefix = "pir-audit-resume-") {
+  const repo = createTempGitRepo(prefix);
+  repo.write("src/a/util.ts", "export const id = (x) => x;\n");
+  repo.write("src/b/calc.ts", "export const add = (a, b) => a + b;\n");
+  repo.commit("code");
+  const dbPath = path.join(repo.dir, "memory.sqlite");
+  const ctx = await createAppContext(repo.dir, { noSyncIndex: true, dbPath });
+  return { repo, dbPath, ctx, cleanup() { try { ctx.memory.close(); } catch { /* closed by the test */ } repo.cleanup(); } };
+}
+
+function factory(reviewer, verifier) {
+  const sessions = [];
+  return {
+    sessions,
+    async createSession(config) {
+      sessions.push(config);
+      return {
+        async prompt(text) {
+          const tools = (name) => {
+            const found = config.tools.find((tool) => tool.name === name);
+            assert.ok(found, `missing tool ${name}`);
+            return found;
+          };
+          await (config.systemRole === "code reviewer" ? reviewer : verifier)(tools, text, config);
+        },
+        getLastAssistantText: () => "done",
+        getLastAssistantError: () => undefined,
+        getUsage: () => ({ inputTokens: 10, outputTokens: 2, totalTokens: 12 }),
+        dispose() {},
+      };
+    },
+  };
+}
+
+function idleFactory() {
+  const refuse = async () => { assert.fail("no session may start"); };
+  return factory(refuse, refuse);
+}
+
+function ownedFromPrompt(prompt) {
+  return [...prompt.matchAll(/^- (\S+) \((?:from line \d+ to end|lines \d+-\d+)\)/gm)].map((match) => match[1]);
+}
+
+const refused = (pattern) => (error) => error instanceof ResumeRefusedError && pattern.test(error.message);
+
+/** A reviewer that covers its unit: pinned reads of every owned file, then finishes. */
+const coverAndFinish = async (tools, prompt) => {
+  const owned = ownedFromPrompt(prompt);
+  for (const file of owned) {
+    const read = await tools("read_code").execute({ path: file });
+    assert.ok(!read.text.startsWith("ERROR"), read.text);
+  }
+  await tools("finish_round").execute({ summary: `covered ${owned.join(", ")}`, nextFocus: [], needsMoreRounds: false });
+  return owned;
+};
+
+const confirmVerifier = async (tools) => {
+  await submitVerdictWithEvidence(tools, { verdict: "confirmed", rationale: "reachable at the pinned snapshot" }, "src/a/util.ts");
+};
+
+test("audit resume: a budget-stopped audit continues under its own id; reviewed units are reused and the queued candidate is verified", async () => {
+  const f = await fixture();
+  let reviewerRuns = 0;
+  const first = factory(async (tools, prompt) => {
+    reviewerRuns += 1;
+    const owned = ownedFromPrompt(prompt);
+    for (const file of owned) await tools("read_code").execute({ path: file });
+    if (reviewerRuns === 1) {
+      await tools("record_candidate").execute({
+        title: "Unused guard", claim: "Snapshot defect reachable in the first unit", trigger: "normal operation",
+        category: "correctness", severity: "P1",
+        anchors: [{ path: owned[0], startLine: 1 }],
+        evidence: [{ kind: "code", path: owned[0], startLine: 1, excerpt: "export const" }],
+      });
+    }
+    await tools("finish_round").execute({ summary: `covered ${owned.join(", ")}`, nextFocus: [], needsMoreRounds: false });
+  }, confirmVerifier);
+  try {
+    const before = await auditIssues({ ...f.ctx, factory: first, options: { maxTokens: 1 } });
+    assert.equal(before.stoppedBecause, "token budget exhausted (12 tokens)");
+    assert.equal(before.incomplete, true);
+    assert.equal(reviewerRuns, 1, "the ceiling stopped the audit after its first unit");
+    assert.equal(before.units.filter((unit) => unit.state === "reviewed").length, 1);
+    assert.equal(before.pendingCandidates, 1, "the unit's candidate waits for its verifier");
+    const candidateRows = f.ctx.memory.findings.list({ status: "candidate" });
+    assert.equal(candidateRows.length, 1);
+    assert.equal(f.ctx.memory.checkpoints.load(before.runId).resumable, true);
+    assert.equal(before.resumed, false);
+    assert.equal(before.limits.maxTokens, 1);
+
+    // Resumed with a ceiling that lets the rest of the audit run.
+    const second = factory(coverAndFinish, confirmVerifier);
+    const after = await auditIssues({ ...f.ctx, factory: second, options: { maxTokens: 1_000, resume: { selector: before.runId } } });
+
+    assert.equal(after.runId, before.runId, "one run, one id");
+    assert.equal(after.resumed, true);
+    assert.equal(after.stoppedBecause, "audit discovery complete");
+    assert.equal(after.incomplete, false);
+    assert.equal(after.limits.maxTokens, 1_000);
+    // Only what was left ran: the units not yet reviewed, and the queued candidate's verifier — never the reviewed unit, never a second discovery of the candidate.
+    const remainingUnits = before.units.filter((unit) => unit.state !== "reviewed").length;
+    assert.equal(second.sessions.filter((config) => config.systemRole === "code reviewer").length, remainingUnits);
+    assert.equal(second.sessions.filter((config) => config.systemRole === "finding verifier").length, 1);
+    // The candidate row became its verdict's row in place — same row, same display id, nothing inserted twice.
+    const row = f.ctx.memory.findings.get(candidateRows[0].id);
+    assert.equal(row.status, "confirmed");
+    assert.equal(row.displayId, candidateRows[0].displayId);
+    assert.equal(f.ctx.memory.findings.listByRun(after.runId).length, 1);
+    // The whole run: rounds and tokens of both segments, one coverage ledger, one run row.
+    assert.equal(after.rounds.length, before.rounds.length + 2, "the drain round and the remaining unit's round");
+    assert.equal(after.rounds[0].round, 1);
+    assert.equal(after.estimatedTokens, before.estimatedTokens + second.sessions.length * 12);
+    assert.equal(after.usage.totalTokens, after.estimatedTokens);
+    assert.equal(after.coverage.batchesCompleted, after.coverage.batchesTotal);
+    assert.equal(after.coverage.filesReviewed, after.coverage.filesInScope);
+    const stored = f.ctx.memory.checkpoints.load(after.runId);
+    assert.equal(stored.resumable, false, "a finished audit has nothing left to continue");
+    assert.equal(stored.checkpoint.resumes.length, 1);
+    assert.equal(stored.checkpoint.resumes[0].limits.maxTokens, 1_000);
+    assert.equal(stored.checkpoint.resumes[0].fromStoppedBecause, "token budget exhausted (12 tokens)");
+    assert.equal(stored.checkpoint.startedAt, f.ctx.memory.findings.runById(after.runId).startedAt);
+    assert.equal(f.ctx.memory.findings.runById(after.runId).status, "completed");
+    assert.equal(f.ctx.memory.store.get("SELECT COUNT(*) AS n FROM review_runs").n, 1, "one run, one row");
+  } finally { f.cleanup(); }
+});
+
+test("audit resume: a unit failed with attempts left runs again; a reviewed unit is not", async () => {
+  const f = await fixture();
+  let reviewerRuns = 0;
+  const first = factory(async (tools, prompt) => {
+    reviewerRuns += 1;
+    if (reviewerRuns === 1) throw new Error("provider down");
+    await coverAndFinish(tools, prompt);
+  }, confirmVerifier);
+  try {
+    const before = await auditIssues({ ...f.ctx, factory: first });
+    assert.equal(before.stoppedBecause, "audit discovery complete");
+    assert.equal(before.incomplete, true, "a failed unit leaves the audit incomplete");
+    const failed = before.units.filter((unit) => unit.state === "failed");
+    assert.equal(failed.length, 1);
+    assert.equal(failed[0].attempts, 1);
+    assert.equal(before.units.filter((unit) => unit.state === "reviewed").length, 1);
+    assert.equal(f.ctx.memory.checkpoints.load(before.runId).resumable, true, "the failed unit has an attempt left under the cap");
+
+    const progress = [];
+    const second = factory(coverAndFinish, confirmVerifier);
+    const after = await auditIssues({ ...f.ctx, factory: second, options: { resume: { selector: before.runId } }, onProgress: (event) => progress.push(event.message) });
+    assert.equal(after.resumed, true);
+    assert.equal(after.incomplete, false);
+    assert.equal(second.sessions.filter((config) => config.systemRole === "code reviewer").length, 1, "only the failed unit runs again");
+    assert.ok(progress.some((message) => /^unit .* attempt 2\/2/.test(message)), "its attempt count carried over the resume");
+    const unit = after.units.find((candidate) => candidate.id === failed[0].id);
+    assert.equal(unit.state, "reviewed");
+    assert.equal(unit.attempts, 2);
+    assert.equal(after.coverage.filesFailed, 0);
+    assert.equal(after.coverage.batchesCompleted, after.coverage.batchesTotal);
+    assert.equal(f.ctx.memory.findings.runById(after.runId).status, "completed");
+  } finally { f.cleanup(); }
+});
+
+test("audit resume: a blocked unit stays blocked, and an audit with nothing left to run is not resumable", async () => {
+  const f = await fixture();
+  // The reviewer finishes without the pinned owned-file reads: attempt 1 re-queues it, attempt 2 blocks it.
+  const first = factory(async (tools) => {
+    await tools("finish_round").execute({ summary: "done without reading", nextFocus: [], needsMoreRounds: false });
+  }, confirmVerifier);
+  try {
+    const before = await auditIssues({ ...f.ctx, factory: first });
+    assert.equal(before.incomplete, true);
+    assert.ok(before.units.every((unit) => unit.state === "blocked"));
+    assert.equal(f.ctx.memory.checkpoints.load(before.runId).resumable, false, "a blocked unit is not work a resume picks up");
+    const idle = idleFactory();
+    await assert.rejects(
+      auditIssues({ ...f.ctx, factory: idle, options: { resume: { selector: before.runId } } }),
+      refused(/has nothing a resume can continue: no work unit is left to run and no candidate awaits verification — start a new audit$/),
+    );
+    assert.equal(idle.sessions.length, 0);
+    assert.equal(f.ctx.memory.checkpoints.latestResumableRunId("audit"), null);
+  } finally { f.cleanup(); }
+});
+
+test("audit resume: the run's own ceiling, scope, snapshot and model are checked before any session", async () => {
+  const f = await fixture();
+  let reviewerRuns = 0;
+  const first = factory(async (tools, prompt) => {
+    reviewerRuns += 1;
+    const owned = ownedFromPrompt(prompt);
+    for (const file of owned) await tools("read_code").execute({ path: file });
+    if (reviewerRuns === 1) {
+      await tools("record_candidate").execute({
+        title: "Unused guard", claim: "Snapshot defect reachable in the first unit", trigger: "normal operation",
+        category: "correctness", severity: "P1",
+        anchors: [{ path: owned[0], startLine: 1 }],
+        evidence: [{ kind: "code", path: owned[0], startLine: 1, excerpt: "export const" }],
+      });
+    }
+    await tools("finish_round").execute({ summary: `covered ${owned.join(", ")}`, nextFocus: [], needsMoreRounds: false });
+  }, confirmVerifier);
+  const idle = idleFactory();
+  try {
+    const before = await auditIssues({ ...f.ctx, factory: first, options: { maxTokens: 1 } });
+    const { runId } = before;
+    const later = f.repo.commit("later");
+    // A ceiling still spent — inherited or restated — would stop the resume at once.
+    await assert.rejects(
+      auditIssues({ ...f.ctx, factory: idle, options: { resume: { selector: runId } } }),
+      refused(/has already spent 12 tokens, and tokens are cumulative across a resume: --max-tokens must be above that or unlimited \(try --max-tokens 18\)$/),
+    );
+    await assert.rejects(
+      auditIssues({ ...f.ctx, factory: idle, options: { maxTokens: 1, resume: { selector: runId } } }),
+      refused(/--max-tokens must be above that or unlimited/),
+    );
+    // Another model, another scope, another snapshot commit: each is the caller's to fix, named with both sides.
+    await assert.rejects(auditIssues({ ...f.ctx, factory: idle, options: { maxTokens: 100, model: "other/model", resume: { selector: runId } } }), refused(/model differs from the run's/));
+    await assert.rejects(auditIssues({ ...f.ctx, factory: idle, options: { maxTokens: 100, includePaths: ["src/a"], resume: { selector: runId } } }), refused(/the audit's scope differs: run .* audits the whole snapshot, the request names --path src\/a — a resume audits the run's own scope$/));
+    await assert.rejects(auditIssues({ ...f.ctx, factory: idle, options: { maxTokens: 100, head: "main", resume: { selector: runId } } }), refused(new RegExp(`head differs from the run's: run ${runId} audits commit ${before.head}, the request names main \\(${later}\\)`)));
+    assert.equal(f.ctx.memory.findings.runById(runId).status, "incomplete", "no refused resume touched the run");
+    assert.equal(idle.sessions.length, 0);
+
+    // A live heartbeat: refused, unless the caller forces it and knows the process is gone.
+    f.ctx.memory.store.run("UPDATE review_runs SET status = 'running', finished_at = NULL, updated_at = ? WHERE id = ?", Date.now(), runId);
+    await assert.rejects(auditIssues({ ...f.ctx, factory: idle, options: { maxTokens: 100, resume: { selector: runId } } }), refused(/looks live — its heartbeat is \d+s old/));
+    f.ctx.memory.store.run("UPDATE review_runs SET updated_at = ? WHERE id = ?", Date.now() - RESUME_HEARTBEAT_STALE_MS, runId);
+    // No scope flag: the run's own scope is inherited, and the audit goes on to finish.
+    const resumed = await auditIssues({ ...f.ctx, factory: factory(coverAndFinish, confirmVerifier), options: { maxTokens: 100, resume: { selector: runId } } });
+    assert.equal(resumed.runId, runId);
+    assert.equal(resumed.incomplete, false);
+    assert.equal(f.ctx.memory.findings.runById(runId).status, "completed");
+  } finally { f.cleanup(); }
+});
+
+test("audit resume: a verdict row an earlier segment wrote stands as the user left it", async () => {
+  const f = await fixture();
+  let reviewerRuns = 0;
+  const first = factory(async (tools, prompt) => {
+    reviewerRuns += 1;
+    const owned = ownedFromPrompt(prompt);
+    for (const file of owned) await tools("read_code").execute({ path: file });
+    if (reviewerRuns === 1) {
+      await tools("record_candidate").execute({
+        title: "Unused guard", claim: "Snapshot defect reachable in the first unit", trigger: "normal operation",
+        category: "correctness", severity: "P1",
+        anchors: [{ path: owned[0], startLine: 1 }],
+        evidence: [{ kind: "code", path: owned[0], startLine: 1, excerpt: "export const" }],
+      });
+    }
+    await tools("finish_round").execute({ summary: `covered ${owned.join(", ")}`, nextFocus: [], needsMoreRounds: false });
+  }, confirmVerifier);
+  try {
+    // The first unit runs and its candidate is verified (24 tokens); the ceiling then stops the audit before the second unit.
+    const before = await auditIssues({ ...f.ctx, factory: first, options: { maxTokens: 20 } });
+    assert.match(before.stoppedBecause, /^token budget exhausted/);
+    assert.equal(before.incomplete, true);
+    const confirmed = before.findings.find((row) => row.status === "confirmed");
+    assert.ok(confirmed, "the first unit's candidate was verified in the first segment");
+    assert.equal(before.units.filter((unit) => unit.state === "reviewed").length, 1);
+    // Between the segments the user decides it is expected (`pir feedback F-N expected`): the row is the record of that decision.
+    f.ctx.memory.findings.updateStatus(confirmed.id, "expected");
+    const decided = f.ctx.memory.findings.get(confirmed.id);
+
+    const second = factory(coverAndFinish, confirmVerifier);
+    const after = await auditIssues({ ...f.ctx, factory: second, options: { maxTokens: 1_000, resume: { selector: before.runId } } });
+    assert.equal(after.incomplete, false);
+    assert.equal(second.sessions.filter((config) => config.systemRole === "code reviewer").length, 1, "only the remaining unit ran");
+    const row = f.ctx.memory.findings.get(confirmed.id);
+    assert.equal(row.status, "expected");
+    assert.equal(row.updatedAt, decided.updatedAt, "the resumed segment did not touch the row an earlier one verified");
+    assert.equal(after.findings.find((finding) => finding.id === confirmed.id).status, "expected", "and reports it as it stands");
+    assert.equal(f.ctx.memory.findings.listByRun(after.runId).length, 1, "no finding was written twice");
+  } finally { f.cleanup(); }
+});

@@ -38,8 +38,9 @@ import {
   type RunFindingSummary,
   type RunSessionRef,
 } from "../observability/run-events.js";
-import { captureRunIdentity, isFindLoopState, RUN_CHECKPOINT_SCHEMA_VERSION, type AuditLoopState, type FindLoopState, type RunCheckpoint, type RunLimits, type RunResumeRecord } from "./run-checkpoint.js";
+import { captureRunIdentity, isAuditLoopState, isFindLoopState, RUN_CHECKPOINT_SCHEMA_VERSION, type AuditLoopState, type FindLoopState, type PendingRef, type ReviewStateSnapshot, type RunCheckpoint, type RunLimits, type RunResumeRecord, type StoredCandidate, type StoredVerified } from "./run-checkpoint.js";
 import { compareResumeIdentity, formatTokens, RESUME_HEARTBEAT_STALE_MS, resolveResume, ResumeRefusedError, wouldStopMessage, type ResumePlan } from "./resume.js";
+import type { AuditRunTarget, AuditUnitRow } from "../memory/audit-store.js";
 import path from "node:path";
 
 export interface FindOptions {
@@ -191,7 +192,7 @@ const DEFAULT_MAX_ROUNDS = 2;
 const DEFAULT_MAX_VERIFICATIONS = 8;
 const DEFAULT_MAX_FINDINGS = 10;
 /** Audit: discovery attempts per work unit before it settles as reviewed/blocked. */
-const DEFAULT_MAX_UNIT_ATTEMPTS = 2;
+export const DEFAULT_MAX_UNIT_ATTEMPTS = 2;
 const DEFAULT_VERIFY_CONCURRENCY = 1;
 /** Hard ceiling on parallel verifier sessions during one verification drain. */
 export const MAX_VERIFY_CONCURRENCY = 8;
@@ -927,6 +928,118 @@ function describeLimits(limits: RunLimits): string {
     `max findings ${ceiling(limits.maxFindings)}`,
     ...(limits.maxWallClockMs === null ? [] : [`wall clock ${Math.round(limits.maxWallClockMs / 1000)}s`]),
   ].join(", ");
+}
+
+// ---------------------------------------------------------------------------
+// Resume (ADR 0029 Part II): what the audit loop and an `audit --resume` share.
+// ---------------------------------------------------------------------------
+
+type AuditCheckpoint = RunCheckpoint<AuditLoopState>;
+
+/**
+ * The options a resumed audit runs with: the caller's flags over the run's
+ * own recorded ones. The scope is not here — it comes from the recorded
+ * target, which the caller checks a given scope against — and neither is the
+ * plan; the limits are the run's with the raises already merged
+ * (`resolveResume`), as for a change review.
+ */
+function resumedAuditOptions(flags: AuditOptions, plan: ResumePlan<AuditCheckpoint>): AuditOptions {
+  const { identity, options } = plan.checkpoint;
+  const limits = plan.limits;
+  return {
+    ...flags,
+    head: identity.head,
+    model: plan.model,
+    verifierModel: plan.verifierModel,
+    maxTokens: limits.maxTokens,
+    maxFindings: limits.maxFindings,
+    maxVerificationsPerRound: limits.maxVerificationsPerRound,
+    verifyConcurrency: limits.verifyConcurrency,
+    minConfidence: limits.minConfidence,
+    pluginMode: flags.pluginMode ?? options.pluginMode,
+    manualPlugins: flags.manualPlugins ?? options.manualPlugins,
+  };
+}
+
+/** The audit target a run recorded when it began (`audit.beginRun`); a resume cannot rebuild the snapshot without it. */
+function auditTargetOf(run: { id: string; target: string | null }): AuditRunTarget {
+  let parsed: unknown = null;
+  try { parsed = run.target === null ? null : JSON.parse(run.target); } catch { parsed = null; }
+  const target = parsed as Partial<AuditRunTarget> | null;
+  const scope = target?.scope as { includePaths?: unknown; skipGlobs?: unknown } | undefined;
+  if (
+    !target || typeof target !== "object"
+    || typeof target.commit !== "string" || typeof target.treeId !== "string"
+    || typeof target.scopeVersion !== "number" || typeof target.plannerVersion !== "number"
+    || !scope || !Array.isArray(scope.includePaths) || !Array.isArray(scope.skipGlobs)
+  ) {
+    throw new ResumeRefusedError(`run ${run.id} has no audit target recorded, so the snapshot it audited cannot be rebuilt — start a new audit`);
+  }
+  return target as AuditRunTarget;
+}
+
+function describeScope(scope: { includePaths: readonly string[]; skipGlobs: readonly string[] }): string {
+  const parts: string[] = [];
+  if (scope.includePaths.length > 0) parts.push(`--path ${scope.includePaths.join(", ")}`);
+  if (scope.skipGlobs.length > 0) parts.push(`--skip ${scope.skipGlobs.join(", ")}`);
+  return parts.length > 0 ? parts.join(" ") : "the whole snapshot";
+}
+
+/** The reasons the audit loop stops at the top of an iteration — the findings cap, then the budget. Shared by the loop and a resume's preflight. */
+function auditLoopStop(state: ReviewState, budget: Budget, maxFindings: number | null): string | null {
+  if (maxFindings !== null && reportedCount(state) >= maxFindings) return `max findings reached (${maxFindings})`;
+  return budget.exhausted();
+}
+
+/**
+ * Whether an audit that stopped still has work a resume can pick up: a
+ * queued candidate to verify, or a unit the resume would schedule — never
+ * touched, interrupted mid-session, or failed with attempts left under the
+ * cap. A run whose units are all reviewed, blocked, or failed past the cap
+ * has nothing to continue, however incomplete its coverage summary is.
+ */
+function auditHasResumableWork(pending: number, units: ReadonlyArray<{ unitId: string; state: string }>, attempts: ReadonlyMap<string, number>, maxAttempts: number): boolean {
+  if (pending > 0) return true;
+  return units.some((unit) =>
+    unit.state === "pending" || unit.state === "in-progress"
+    || (unit.state === "failed" && (attempts.get(unit.unitId) ?? 0) < maxAttempts));
+}
+
+/**
+ * The work units a resumed audit still has to run (the ADR 0016 Part II state
+ * table): `reviewed` and `blocked` units are left as they are; a `failed`
+ * unit runs again only while its attempts are under the cap; `pending` and
+ * `in-progress` units are scheduled, in plan order. A unit with no row was
+ * never touched and is pending.
+ */
+function resumedAuditQueue(units: readonly ReviewWorkUnit[], persisted: readonly AuditUnitRow[], maxAttempts: number): ReviewWorkUnit[] {
+  const byId = new Map(persisted.map((row) => [row.unitId, row]));
+  return units.filter((unit) => {
+    const row = byId.get(unit.id);
+    if (!row || row.state === "pending" || row.state === "in-progress") return true;
+    if (row.state === "failed") return row.attempts < maxAttempts;
+    return false;
+  });
+}
+
+/**
+ * The review state a resumed audit continues, rebuilt from the run's finding
+ * rows: every row is a candidate for the dedup baseline, the rows still
+ * `candidate` are the pending queue, and the rows that carry a verdict are
+ * the verified list. The queue holds the same objects as `known`, so the
+ * drain's identity lookup lands as it does mid-run; the round and its history
+ * come from the checkpoint, and the convergence counter starts over.
+ */
+function restoredAuditState(head: string, snapshot: ReviewStateSnapshot, rows: readonly FindingRow[], memory: Memory): ReviewState {
+  const known: StoredCandidate[] = [];
+  const pending: PendingRef[] = [];
+  const verified: StoredVerified[] = [];
+  for (const row of rows) {
+    known.push(memory.findings.toCandidate(row));
+    if (row.status === "candidate") pending.push({ index: known.length - 1, rowId: row.id });
+    else verified.push({ ...memory.findings.toVerified(row), rowId: row.id });
+  }
+  return restoreReviewState("(snapshot)", head, Number.MAX_SAFE_INTEGER, snapshot, known, pending, verified);
 }
 
 export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
@@ -1772,6 +1885,16 @@ export interface AuditOptions {
   verifierModel?: string;
   pluginMode?: "auto" | "manual" | "off";
   manualPlugins?: string[];
+  /**
+   * ADR 0029 Part II: continue a stopped or interrupted audit instead of
+   * starting one — the run's id, or `latest` for the project's most recent
+   * resumable audit. The run keeps its snapshot, scope, model, language
+   * packs and limits — a flag that names another input is a usage error — and
+   * the tokens already spent count against `maxTokens`. `force` continues a
+   * run whose heartbeat still looks live: only for a process the caller
+   * knows is gone.
+   */
+  resume?: { selector: string; force?: boolean };
 }
 
 export interface AuditDeps {
@@ -1844,28 +1967,82 @@ export interface AuditOutcome {
   runVerdict: RunVerdict;
   plugins: ActivePack[];
   transcriptDir?: string;
+  /** ADR 0029 Part II: this invocation continued an earlier segment of the run (`--resume`); false for a run that started here. */
+  resumed: boolean;
+  /** The stop policy the run ran under, every segment together — what a resume inherits and the next raise starts from. */
+  limits: RunLimits;
 }
 
 export async function auditIssues(deps: AuditDeps): Promise<AuditOutcome> {
-  const options = deps.options ?? {};
+  const flags = deps.options ?? {};
+  // --resume (ADR 0029 Part II): which run to continue, and whether it may be
+  // continued at all, is decided before anything else. Refused here, nothing
+  // was written and no session exists; accepted, the run's own recorded
+  // options stand under the flags.
+  const resume = flags.resume
+    ? await resolveResume<AuditCheckpoint>(deps.memory, {
+      selector: flags.resume.selector, mode: "audit", repoRoot: deps.repoRoot, force: flags.resume.force === true,
+      overrides: {
+        maxTokens: flags.maxTokens, maxFindings: flags.maxFindings,
+        maxVerificationsPerRound: flags.maxVerificationsPerRound, verifyConcurrency: flags.verifyConcurrency, minConfidence: flags.minConfidence,
+      },
+      given: { head: flags.head, model: flags.model, verifierModel: flags.verifierModel },
+    })
+    : null;
+  if (resume && !isAuditLoopState(resume.checkpoint.loop)) {
+    throw new ResumeRefusedError(`run ${resume.run.id} has a checkpoint this pir cannot continue: its record of the audit's progress is not one this build knows how to read — start a new audit`);
+  }
+  const target = resume ? auditTargetOf(resume.run) : null;
+  if (resume && target) {
+    // The scope is the run's own: a resume audits what the run audited. Given, it must match the recorded scope; a scope flag left out is inherited.
+    const given = { includePaths: flags.includePaths ?? [], skipGlobs: flags.skipGlobs ?? [] };
+    if ((given.includePaths.length > 0 && JSON.stringify(given.includePaths) !== JSON.stringify(target.scope.includePaths))
+      || (given.skipGlobs.length > 0 && JSON.stringify(given.skipGlobs) !== JSON.stringify(target.scope.skipGlobs))) {
+      throw new ResumeRefusedError(`the audit's scope differs: run ${resume.run.id} audits ${describeScope(target.scope)}, the request names ${describeScope(given)} — a resume audits the run's own scope`);
+    }
+  }
+  const options = resume ? resumedAuditOptions(flags, resume) : flags;
   const maxFindings = options.maxFindings === null ? null : positiveInteger(options.maxFindings ?? DEFAULT_MAX_FINDINGS, "maxFindings");
   const maxVerifications = positiveInteger(options.maxVerificationsPerRound ?? DEFAULT_MAX_VERIFICATIONS, "maxVerificationsPerRound");
   const verifyConcurrency = verifyConcurrencyOption(options.verifyConcurrency, "verifyConcurrency");
   const minConfidence = minConfidenceOption(options.minConfidence, "minConfidence");
   const maxUnitAttempts = DEFAULT_MAX_UNIT_ATTEMPTS;
   // Budget scope: audit keeps the pre-budget semantics — no default ceiling, only an
-  // explicit --max-tokens ("unlimited"/null removes it like an absent flag).
+  // explicit --max-tokens ("unlimited"/null removes it like an absent flag). A
+  // resumed run continues its accounting under the run's own ceiling — or the
+  // raise — so what it already spent counts.
   const maxTokens = options.maxTokens == null ? null : positiveInteger(options.maxTokens, "maxTokens");
   const maxWallClockMs = options.maxWallClockMs === undefined ? undefined : positiveInteger(options.maxWallClockMs, "maxWallClockMs");
-  const budget = new Budget({ maxRounds: Number.MAX_SAFE_INTEGER, maxTokens: maxTokens ?? undefined, maxWallClockMs });
+  const budget = resume
+    ? Budget.restore(resume.checkpoint.budget, { maxRounds: Number.MAX_SAFE_INTEGER, maxTokens: maxTokens ?? undefined, maxWallClockMs })
+    : new Budget({ maxRounds: Number.MAX_SAFE_INTEGER, maxTokens: maxTokens ?? undefined, maxWallClockMs });
 
   const head = options.head ?? (await getHeadCommit(deps.repoRoot));
   const snapshot = await buildRepoSnapshot(deps.repoRoot, head, {
-    includePaths: options.includePaths ?? [],
-    skipGlobs: options.skipGlobs ?? [],
+    includePaths: resume && target ? target.scope.includePaths : options.includePaths ?? [],
+    skipGlobs: resume && target ? target.scope.skipGlobs : options.skipGlobs ?? [],
   });
   const plan = await planAuditUnits(snapshot);
-  const ledger = new CoverageLedger(snapshot, plan.rangesByFile, plan.units);
+  const persistedUnits = resume ? deps.memory.audit.units(resume.run.id) : [];
+  if (resume && target) {
+    // The rebuilt snapshot and plan must be the run's own: a different tree or
+    // scope version, or a planner that now plans differently, would make the
+    // ledger rows and the unit ids the resume reads describe another plan.
+    if (snapshot.treeId !== target.treeId || snapshot.scopeVersion !== target.scopeVersion) {
+      throw new ResumeRefusedError(`run ${resume.run.id} audited tree ${target.treeId.slice(0, 10)} of ${target.commit.slice(0, 10)}; this repository resolves tree ${snapshot.treeId.slice(0, 10)} — a resume audits the run's own snapshot`);
+    }
+    if (PLANNER_VERSION !== target.plannerVersion) {
+      throw new ResumeRefusedError(`run ${resume.run.id} was planned by audit planner version ${target.plannerVersion}; this pir plans version ${PLANNER_VERSION} — a resume continues the run's own plan, so start a new audit`);
+    }
+    const planned = new Set(plan.units.map((unit) => unit.id));
+    const stray = persistedUnits.find((row) => !planned.has(row.unitId));
+    if (stray) {
+      throw new ResumeRefusedError(`run ${resume.run.id} has progress for unit ${stray.unitId}, which this plan does not contain — a resume continues the run's own plan`);
+    }
+  }
+  const ledger = resume
+    ? CoverageLedger.restore(snapshot, plan.rangesByFile, plan.units, persistedUnits)
+    : new CoverageLedger(snapshot, plan.rangesByFile, plan.units);
   const inScopeFiles = snapshot.entries.filter((entry) => entry.selection === "selected").length;
   if (inScopeFiles === 0) {
     throw new AuditScopeError("audit scope is empty: no committed files selected (check --path/--skip)");
@@ -1877,25 +2054,37 @@ export async function auditIssues(deps: AuditDeps): Promise<AuditOutcome> {
   }
   deps.onProgress?.({ type: "info", message: `snapshot ${snapshot.commit.slice(0, 10)}: ${inScopeFiles} files in scope, ${plan.units.length} units` });
 
-  const run = deps.memory.findings.createRun({ base: null, head, mode: "audit" });
-  // Target first, ledger as it happens: mid-run observers (a second serve
-  // request, an operator with sqlite) see scope + progress instead of a
-  // running row with nothing else (#38).
-  deps.memory.audit.beginRun(run.id, {
-    commit: snapshot.commit, treeId: snapshot.treeId, scopeVersion: snapshot.scopeVersion,
-    plannerVersion: PLANNER_VERSION, scope: snapshot.scope,
-  });
-  const state = createReviewState("(snapshot)", head, Number.MAX_SAFE_INTEGER);
+  // One run, one row: a resumed segment continues the run's own row, reopened below once every check has passed.
+  const run = resume ? resume.run : deps.memory.findings.createRun({ base: null, head, mode: "audit" });
+  if (!resume) {
+    // Target first, ledger as it happens: mid-run observers (a second serve
+    // request, an operator with sqlite) see scope + progress instead of a
+    // running row with nothing else (#38).
+    deps.memory.audit.beginRun(run.id, {
+      commit: snapshot.commit, treeId: snapshot.treeId, scopeVersion: snapshot.scopeVersion,
+      plannerVersion: PLANNER_VERSION, scope: snapshot.scope,
+    });
+  }
+  // An audit's rows are its candidate and verdict lists (ADR 0029 Part II): a resumed run rebuilds its review state from them.
+  const restoredRows = resume ? deps.memory.findings.listByRun(run.id) : [];
+  const state = resume
+    ? restoredAuditState(head, resume.checkpoint.loop.review, restoredRows, deps.memory)
+    : createReviewState("(snapshot)", head, Number.MAX_SAFE_INTEGER);
   const transcriptDir = transcriptsEnabled() ? runTranscriptDir(deps.memory.store.dbPath, run.id) : undefined;
-  const startedAtMs = Date.now();
+  // A resumed run reports the whole run: its first segment's start, and the time every segment was active.
+  const startedAtMs = resume ? resume.checkpoint.startedAt : Date.now();
   // Retry lines from sessions (ADR 0028) go straight to the caller; the local onProgress below would re-emit their run event.
-  // The heartbeat beats inside a long session too, not only between units: it is what tells a live run from a dead process's `running` row.
+  // The heartbeat beats inside a long session too, not only between units: it is what tells a live run from a dead process's `running` row — but only once this process holds the row (a resumed segment's heartbeat waits for its reopen).
+  let holdsRun = resume === null;
   const sink = createRunEventSink(run.id, deps.memory.identity.projectId, {
     onInfo: (message) => deps.onProgress?.({ type: "info", message }),
-    onHeartbeat: () => deps.memory.findings.touchRun(run.id),
+    onHeartbeat: () => { if (holdsRun) deps.memory.findings.touchRun(run.id); },
   });
-  const sessionFiles: RunSessionRef[] = [];
-  sink.runStarted({ mode: "audit", base: null, head, model: options.model ?? null });
+  // Transcript references of earlier segments come first; this segment appends its own.
+  const sessionFiles: RunSessionRef[] = resume ? [...resume.checkpoint.sessions] : [];
+  // Where this segment's refs start: only they are mapped to finding ids at the end — an earlier segment's refs already carry theirs, computed with its own runtime ids.
+  const segmentSessionStart = sessionFiles.length;
+  if (!resume) sink.runStarted({ mode: "audit", base: null, head, model: options.model ?? null });
   const onProgress = (event: FindEvent): void => {
     deps.onProgress?.(event);
     sink.progress({
@@ -1927,15 +2116,18 @@ export async function auditIssues(deps: AuditDeps): Promise<AuditOutcome> {
     });
   }
 
-  const queue: ReviewWorkUnit[] = [...plan.units];
-  const attempts = new Map<string, number>();
-  const unitSummaries = new Map<string, string>();
-  const errors = { verificationErrors: 0, uncertaintyReasons: {} as Partial<Record<UncertaintyReason, number>> };
+  const queue: ReviewWorkUnit[] = resume ? resumedAuditQueue(plan.units, persistedUnits, maxUnitAttempts) : [...plan.units];
+  const attempts = new Map<string, number>(persistedUnits.map((row) => [row.unitId, row.attempts]));
+  const unitSummaries = new Map<string, string>(resume ? Object.entries(resume.checkpoint.loop.unitSummaries) : []);
+  const errors = resume
+    ? { verificationErrors: resume.checkpoint.loop.errors.verificationErrors, uncertaintyReasons: { ...resume.checkpoint.loop.errors.uncertaintyReasons } }
+    : { verificationErrors: 0, uncertaintyReasons: {} as Partial<Record<UncertaintyReason, number>> };
   let stoppedBecause = "audit discovery complete";
   // Checkpoint persistence: candidates become durable rows as soon as their
   // discovery session ends; verdicts update the same row, never a re-insert.
   // Keyed by displayId because applyVerdict spreads candidates into new objects.
-  const rowByCandidate = new Map<string, FindingRow>();
+  // A resumed run seeds the map with the rows its earlier segments wrote.
+  const rowByCandidate = new Map<string, FindingRow>(restoredRows.map((row) => [row.displayId, row]));
   // Collector id by durable project id. applyVerdict creates new verified
   // objects, so object identity cannot carry the transcript id through the drain.
   const runtimeIds = new Map<string, string>();
@@ -1952,8 +2144,14 @@ export async function auditIssues(deps: AuditDeps): Promise<AuditOutcome> {
   const persistVerified = (finding: VerifiedFinding): FindingRow => {
     const row = finding.displayId ? rowByCandidate.get(finding.displayId) : undefined;
     if (row) {
-      const updated = deps.memory.findings.updateVerified(row.id, finding);
-      if (updated) return updated;
+      // A row that already carries a verdict stands as it is (ADR 0029): an
+      // earlier segment of this run wrote it, and between the segments the
+      // user may have decided it with `pir feedback`.
+      if (row.status === "candidate") {
+        const updated = deps.memory.findings.updateVerified(row.id, finding);
+        if (updated) return updated;
+      }
+      return row;
     }
     return deps.memory.findings.insert(finding, run.id);
   };
@@ -1991,6 +2189,11 @@ export async function auditIssues(deps: AuditDeps): Promise<AuditOutcome> {
     maxRounds: null, maxTokens, maxWallClockMs: maxWallClockMs ?? null, maxFindings,
     maxVerificationsPerRound: maxVerifications, verifyConcurrency, minConfidence,
   };
+  // When this process took the run, and the segments that resumed it, this one included (ADR 0029).
+  const segmentStartedAt = Date.now();
+  const resumes: RunResumeRecord[] = resume
+    ? [...resume.checkpoint.resumes, { startedAt: segmentStartedAt, limits, fromStoppedBecause: resume.checkpoint.stoppedBecause }]
+    : [];
   const checkpointOf = (stoppedBecause: string | null): RunCheckpoint<AuditLoopState> => ({
     schemaVersion: RUN_CHECKPOINT_SCHEMA_VERSION,
     mode: "audit",
@@ -2000,7 +2203,7 @@ export async function auditIssues(deps: AuditDeps): Promise<AuditOutcome> {
     stoppedBecause,
     limits,
     options: { pluginMode: options.pluginMode ?? "auto", manualPlugins: options.manualPlugins ?? [] },
-    resumes: [],
+    resumes,
     budget: budget.snapshot(),
     sessions: sessionFiles,
     loop: {
@@ -2017,15 +2220,45 @@ export async function auditIssues(deps: AuditDeps): Promise<AuditOutcome> {
     deps.memory.checkpoints.save(run.id, checkpointOf(stoppedBecause), resumable);
   };
 
+  if (resume) {
+    // Every input the run's report rests on must be the run's own (resume.ts). This is the last check before the row says `running` again.
+    const comparison = compareResumeIdentity(resume.checkpoint.identity, identity);
+    if (comparison.mismatches.length > 0) {
+      throw new ResumeRefusedError(
+        `run ${run.id} cannot continue under these inputs — ${comparison.mismatches.join("; ")}. A resumed run keeps the inputs it started with; start a new audit with these`,
+      );
+    }
+    // Nothing starts when nothing can be done: the loop's own stop reasons on the restored state, before the first session.
+    const stop = auditLoopStop(state, budget, maxFindings);
+    if (stop) {
+      throw new ResumeRefusedError(wouldStopMessage(run.id, stop, {
+        mode: "audit", stoppedBecause: stop, roundsUsed: state.round, limits,
+        tokensSpent: budget.tokenEstimate, usageComplete: budget.usageComplete, reported: reportedCount(state),
+      }));
+    }
+    if (state.pending.length === 0 && queue.length === 0) {
+      throw new ResumeRefusedError(`run ${run.id} has nothing a resume can continue: no work unit is left to schedule and no candidate awaits verification — start a new audit`);
+    }
+    // One process per run: the reopen takes the row only where no live heartbeat defends it, and says so where one does.
+    if (!deps.memory.findings.reopenRun(run.id, flags.resume?.force === true ? null : Date.now() - RESUME_HEARTBEAT_STALE_MS)) {
+      throw new ResumeRefusedError(`run ${run.id} looks live — its heartbeat is fresh, so another process may be continuing it; if the one that started it is gone, pass --resume-force`);
+    }
+    holdsRun = true;
+    sink.runStarted({ mode: "audit", base: null, head, model: options.model ?? null });
+    if (comparison.buildChanged) {
+      onProgress({ type: "info", message: `pir was rebuilt since the run started (${comparison.buildChanged.from.slice(0, 12)} → ${comparison.buildChanged.to.slice(0, 12)}): the units that follow run on this build's prompts and code` });
+    }
+    onProgress({
+      type: "info",
+      message: `resuming run ${run.id} (segment ${resume.segment}): ${state.round} round(s) and ${formatTokens(budget.tokenEstimate, !budget.usageComplete)} tokens carried over; ${queue.length} unit(s) left to run, ${state.pending.length} candidate(s) to verify; it stopped because ${resume.checkpoint.stoppedBecause ?? "its process died"}; limits: ${describeLimits(limits)}`,
+    });
+  }
+
   try {
     while (true) {
-      if (maxFindings !== null && reportedCount(state) >= maxFindings) {
-        stoppedBecause = `max findings reached (${maxFindings})`;
-        break;
-      }
-      const exhausted = budget.exhausted();
-      if (exhausted) {
-        stoppedBecause = exhausted;
+      const stop = auditLoopStop(state, budget, maxFindings);
+      if (stop) {
+        stoppedBecause = stop;
         break;
       }
       if (state.pending.length > 0) {
@@ -2155,7 +2388,7 @@ export async function auditIssues(deps: AuditDeps): Promise<AuditOutcome> {
       const pendingRows = state.pending
         .map((candidate) => candidate.displayId ? rowByCandidate.get(candidate.displayId) : undefined)
         .filter((row): row is FindingRow => row !== undefined);
-      mapSessionFindingIds(sessionFiles, [...failureRows, ...pendingRows], [...state.verified, ...state.pending], runtimeIds);
+      mapSessionFindingIds(sessionFiles.slice(segmentSessionStart), [...failureRows, ...pendingRows], [...state.verified, ...state.pending], runtimeIds);
       deps.memory.findings.finishRun(run.id, {
         rounds: state.round, candidates: state.known.length,
         confirmed: state.verified.filter((f) => f.status === "confirmed").length,
@@ -2189,7 +2422,8 @@ export async function auditIssues(deps: AuditDeps): Promise<AuditOutcome> {
       maxFindings, maxFindingsMode: maxFindings === null ? "unlimited" : "capped", rounds: state.rounds,
       plugins: languagePacks.active, sessions: sessionFiles,
       ...(budget.usage ? { usage: budget.usage } : {}),
-      durationMs: budget.elapsedMs, estimatedTokens: budget.tokenEstimate,
+      durationMs: budget.totalDurationMs, estimatedTokens: budget.tokenEstimate,
+      ...(resumes.length > 0 ? { resumes } : {}),
     });
     throw error;
   }
@@ -2226,11 +2460,14 @@ export async function auditIssues(deps: AuditDeps): Promise<AuditOutcome> {
   const pendingFindings = state.pending
     .map((candidate) => (candidate.displayId ? rowByCandidate.get(candidate.displayId) : undefined))
     .filter((row): row is FindingRow => row !== undefined);
-  mapSessionFindingIds(sessionFiles, [...persisted, ...pendingFindings], [...state.verified, ...state.pending], runtimeIds);
+  mapSessionFindingIds(sessionFiles.slice(segmentSessionStart), [...persisted, ...pendingFindings], [...state.verified, ...state.pending], runtimeIds);
   // The run row and the checkpoint land in one commit, after the transcript
   // refs carry their finding ids: a resume reads them as a pair, and carries
-  // those refs on. An incomplete audit can be resumed from here; a completed
-  // one has nothing left to continue.
+  // those refs on. An incomplete audit can be resumed from here when a resume
+  // would have something to do — a queued candidate, or a unit it would
+  // schedule (ADR 0029 Part II); one whose units all finished, blocked or
+  // failed past the cap has nothing to continue.
+  const resumable = incomplete && auditHasResumableWork(state.pending.length, ledger.unitRecords(), attempts, maxUnitAttempts);
   deps.memory.store.transaction(() => {
     deps.memory.findings.finishRun(run.id, {
       rounds: state.round, candidates: state.known.length,
@@ -2240,7 +2477,7 @@ export async function auditIssues(deps: AuditDeps): Promise<AuditOutcome> {
       status: incomplete ? "incomplete" : "completed",
       notes: `${stoppedBecause}; ${incompleteReasons.join("; ") || "full scope reviewed"}`,
     });
-    saveCheckpoint(incomplete, stoppedBecause);
+    saveCheckpoint(resumable, stoppedBecause);
   }, { immediate: true });
   const runVerdict = computeRunVerdict(state);
   const lowConfidenceFindings = lowConfidenceRows(persisted, minConfidence);
@@ -2265,8 +2502,9 @@ export async function auditIssues(deps: AuditDeps): Promise<AuditOutcome> {
     maxFindings, maxFindingsMode: maxFindings === null ? "unlimited" : "capped", rounds: state.rounds,
     plugins: languagePacks.active, sessions: sessionFiles,
     ...(budget.usage ? { usage: budget.usage } : {}),
-    durationMs: budget.elapsedMs, estimatedTokens: budget.tokenEstimate,
+    durationMs: budget.totalDurationMs, estimatedTokens: budget.tokenEstimate,
     coverage, units: unitViews,
+    ...(resumes.length > 0 ? { resumes } : {}),
   });
   return {
     head: snapshot.commit,
@@ -2290,11 +2528,13 @@ export async function auditIssues(deps: AuditDeps): Promise<AuditOutcome> {
     estimatedTokens: budget.tokenEstimate,
     usage: budget.usage,
     usageComplete: budget.usageComplete,
-    durationMs: budget.elapsedMs,
+    durationMs: budget.totalDurationMs,
     runId: run.id,
     maxFindings,
     minConfidence, lowConfidenceFindings, runVerdict,
     plugins: languagePacks.active,
+    resumed: resume !== null,
+    limits,
     ...(transcriptDir ? { transcriptDir } : {}),
   };
 }

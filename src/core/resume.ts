@@ -120,6 +120,9 @@ export async function resolveResume<S extends RunCheckpoint>(memory: Memory, req
   const checkpoint = row.checkpoint as S;
   if (!row.resumable) {
     if (run.status === "incomplete") {
+      if (checkpoint.mode === "audit") {
+        throw new ResumeRefusedError(`run ${runId} has nothing a resume can continue: no work unit is left to run and no candidate awaits verification — start a new audit`);
+      }
       // Incomplete with nothing a resume can pick up: the reviewer signaled
       // completion with an empty queue, and what still makes the run
       // incomplete — a verifier error, a failed slice — is not work a resume
@@ -151,7 +154,8 @@ export async function resolveResume<S extends RunCheckpoint>(memory: Memory, req
   const identity = checkpoint.identity;
 
   // The commits: given, they must be the run's own; either way, this
-  // repository must have them — a resume reviews the run's own change.
+  // repository must have them — a resume reviews the run's own change, or
+  // audits the run's own snapshot commit.
   if (request.mode === "change") {
     for (const field of ["base", "head"] as const) {
       const given = request.given[field];
@@ -161,6 +165,11 @@ export async function resolveResume<S extends RunCheckpoint>(memory: Memory, req
           throw new ResumeRefusedError(`${field} differs from the run's: run ${runId} reviews ${field} ${identity[field]}, the request names ${given}${resolved === null ? "" : ` (${resolved})`}`);
         }
       }
+    }
+  } else if (request.given.head !== undefined) {
+    const resolved = await resolveCommit(request.repoRoot, request.given.head).catch(() => null);
+    if (resolved !== identity.head) {
+      throw new ResumeRefusedError(`head differs from the run's: run ${runId} audits commit ${identity.head}, the request names ${request.given.head}${resolved === null ? "" : ` (${resolved})`}`);
     }
   }
   for (const ref of request.mode === "change" ? [identity.base!, identity.head] : [identity.head]) {
