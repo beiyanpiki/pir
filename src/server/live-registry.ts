@@ -402,7 +402,12 @@ export class LiveRegistry {
   private rememberSequenceBase(runId: string, seq: number): void {
     this.seqOffsets.delete(runId);
     this.seqOffsets.set(runId, seq);
-    while (this.seqOffsets.size > MAX_SEQUENCE_BASES) this.seqOffsets.delete(this.seqOffsets.keys().next().value!);
+    while (this.seqOffsets.size > MAX_SEQUENCE_BASES) {
+      // The oldest base goes, unless its run is still held. A resumed segment's base is seated when its `run-start` arrives and shifts every event of that segment since: evicted while the segment runs, its events would land below what the pages watching it had folded (dogfood F-435). A held run's is the oldest only while every other base is a held run's too.
+      const oldest = [...this.seqOffsets.keys()].find((key) => !this.runs.has(key));
+      if (oldest === undefined) return;
+      this.seqOffsets.delete(oldest);
+    }
   }
 
   /** Drop oldest events (any kind) until the budget holds again. */

@@ -481,6 +481,38 @@ test("a resumed segment continues past the seq its segment reached once the budg
   }
 });
 
+test("the base of a run still held is not the one the cap evicts — a resumed segment goes on landing past what its pages folded (ADR 0029, dogfood F-435)", () => {
+  // A budget one prompt overflows: each ended run is dropped as the next one's prompt arrives, and its base remembered.
+  const registry = new LiveRegistry({ maxBufferedChars: 10, endedRunGraceMs: 60_000, pruneIntervalMs: 60_000 });
+  const runId = "resumed-under-the-cap";
+  try {
+    const delivered = [];
+    const { unsubscribe } = registry.subscribe(runId, (event) => delivered.push(event));
+    emitRunEventForTest(runStart(runId));
+    emitRunEventForTest(sessionStart(runId, "s1", "x".repeat(20)));
+    emitRunEventForTest(runEnd(runId));
+    const endedSeq = delivered.at(-1).seq;
+    // The segment that continues the run is running: its base is seated with its `run-start`.
+    emitRunEventForTest({ ...runStart(runId), seq: 1 });
+    assert.equal(delivered.at(-1).seq, endedSeq + 1);
+
+    // Then as many other runs end as the registry keeps bases for.
+    for (let index = 0; index < 4_100; index += 1) {
+      emitRunEventForTest(runStart(`other-${index}`));
+      emitRunEventForTest(sessionStart(`other-${index}`, "s", "y".repeat(20)));
+      emitRunEventForTest(runEnd(`other-${index}`));
+    }
+    assert.equal(registry.has(runId), true, "the resumed segment is still running, and still held");
+
+    // Its next event still lands past what its pages folded.
+    emitRunEventForTest({ ...delta(runId, "s1", "after"), seq: 2 });
+    assert.equal(delivered.at(-1).seq, endedSeq + 2, "shifted by a base that stayed");
+    unsubscribe();
+  } finally {
+    registry.dispose();
+  }
+});
+
 test("a run the registry does not hold: has() says so, and a subscriber hears the segment that starts it", () => {
   const registry = new LiveRegistry({ endedRunGraceMs: 60_000, pruneIntervalMs: 60_000 });
   const runId = "stopped-run";
