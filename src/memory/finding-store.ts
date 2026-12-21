@@ -254,8 +254,9 @@ export class FindingStore {
    * candidate and verdict lists (ADR 0029 Part II).
    */
   listByRun(runId: string): FindingRow[] {
+    // rowid breaks a created_at tie in the order the rows were written; the display id is text, and sorts "F-10" before "F-2" (dogfood F-379).
     return this.store.all<Record<string, unknown>>(
-      "SELECT * FROM findings WHERE project_id = ? AND run_id = ? ORDER BY created_at ASC, display_id ASC",
+      "SELECT * FROM findings WHERE project_id = ? AND run_id = ? ORDER BY created_at ASC, rowid ASC",
       this.projectId,
       runId,
     ).map(rawToRow);

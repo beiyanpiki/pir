@@ -285,6 +285,93 @@ test("audit resume: the run's own ceiling, scope, snapshot and model are checked
   } finally { f.cleanup(); }
 });
 
+test("audit resume: a unit interrupted on its last attempt is not run again — it stands as failed, and the rest of the audit goes on (dogfood F-376)", async () => {
+  const f = await fixture();
+  let reviewerSessions = 0;
+  // Attempt 1 finishes without the pinned reads, so the unit is re-queued; attempt 2's session never starts, and the audit fails there — with the unit recorded in progress, out of attempts.
+  const first = factory(async (tools) => {
+    await tools("finish_round").execute({ summary: "done without reading", nextFocus: [], needsMoreRounds: false });
+  }, confirmVerifier);
+  const createSession = first.createSession;
+  first.createSession = async (config) => {
+    if (config.systemRole === "code reviewer" && ++reviewerSessions === 2) throw new Error("provider down");
+    return createSession(config);
+  };
+  try {
+    await assert.rejects(auditIssues({ ...f.ctx, factory: first }), /provider down/);
+    const failed = f.ctx.memory.findings.latestRun("audit");
+    assert.equal(failed.status, "failed");
+    const spent = f.ctx.memory.audit.units(failed.id).find((row) => row.state === "in-progress");
+    assert.ok(spent, "the unit died in progress");
+    assert.equal(spent.attempts, 2, "on its last allowed attempt");
+    assert.equal(f.ctx.memory.checkpoints.load(failed.id).resumable, true, "the other unit is still to run");
+
+    const progress = [];
+    const second = factory(coverAndFinish, confirmVerifier);
+    const after = await auditIssues({ ...f.ctx, factory: second, options: { resume: { selector: failed.id } }, onProgress: (event) => progress.push(event.message) });
+    assert.equal(after.resumed, true);
+    assert.equal(second.sessions.filter((config) => config.systemRole === "code reviewer").length, 1, "only the untouched unit runs");
+    assert.ok(progress.some((message) => /^unit .* attempt 1\/2/.test(message)), "under its own count");
+    assert.ok(!progress.some((message) => /attempt 3\/2/.test(message)), "no attempt past the cap");
+    assert.ok(progress.some((message) => /^unit .*not run again — its last attempt \(2\/2\) was interrupted, so it stands as failed$/.test(message)), "and the line says what became of the other");
+    const unit = after.units.find((candidate) => candidate.id === spent.unitId);
+    assert.equal(unit.state, "failed");
+    assert.equal(unit.attempts, 2);
+    assert.equal(f.ctx.memory.audit.units(after.runId).find((row) => row.unitId === spent.unitId).state, "failed", "its row says so too");
+    assert.equal(after.incomplete, true, "a failed unit leaves the audit incomplete, as one that failed live does");
+    assert.equal(f.ctx.memory.checkpoints.load(after.runId).resumable, false, "with nothing left to schedule or verify");
+  } finally { f.cleanup(); }
+});
+
+test("audit resume: a scope spelled another way is the run's own scope — a resume naming it is not refused (dogfood F-377)", async () => {
+  const f = await fixture();
+  const idle = idleFactory();
+  try {
+    // A run that audits the whole tree: no --path was given. `.` and `./` select what no path selects, so neither is another scope.
+    for (const spelled of [["."], ["./"]]) {
+      const before = await auditIssues({ ...f.ctx, factory: factory(coverAndFinish, confirmVerifier), options: { maxTokens: 1 } });
+      assert.equal(before.stoppedBecause, "token budget exhausted (12 tokens)");
+      const after = await auditIssues({ ...f.ctx, factory: factory(coverAndFinish, confirmVerifier), options: { maxTokens: 1_000, includePaths: spelled, resume: { selector: before.runId } } });
+      assert.equal(after.runId, before.runId, `--path ${spelled[0]} names the run's own scope`);
+      assert.equal(after.incomplete, false);
+      assert.equal(f.ctx.memory.findings.runById(after.runId).status, "completed");
+    }
+    // The same paths in another order are the same scope, and a directory with a trailing slash is the directory.
+    const scoped = await auditIssues({ ...f.ctx, factory: factory(coverAndFinish, confirmVerifier), options: { maxTokens: 1, includePaths: ["src/a", "src/b"], skipGlobs: ["c/**", "d/**"] } });
+    assert.equal(scoped.stoppedBecause, "token budget exhausted (12 tokens)");
+    const reordered = await auditIssues({ ...f.ctx, factory: factory(coverAndFinish, confirmVerifier), options: { maxTokens: 1_000, includePaths: ["./src/b/", "src/a/"], skipGlobs: ["d/**", "c/**"], resume: { selector: scoped.runId } } });
+    assert.equal(reordered.runId, scoped.runId, "the same paths in another order, spelled another way, are the run's own scope");
+    assert.equal(reordered.incomplete, false);
+    // Another scope is still refused, in any spelling.
+    const narrower = await auditIssues({ ...f.ctx, factory: factory(coverAndFinish, confirmVerifier), options: { maxTokens: 1, includePaths: ["src/a", "src/b"] } });
+    await assert.rejects(auditIssues({ ...f.ctx, factory: idle, options: { maxTokens: 1_000, includePaths: ["src/a/"], resume: { selector: narrower.runId } } }), refused(/the audit's scope differs: run .* audits --path src\/a, src\/b, the request names --path src\/a\/ — a resume audits the run's own scope$/));
+  } finally { f.cleanup(); }
+});
+
+test("audit resume: an audit that failed with no work left is written not resumable, so latest passes it over (dogfood F-378)", async () => {
+  const f = await fixture();
+  const first = factory(coverAndFinish, confirmVerifier);
+  // The checkpoint after the last unit fails to write: the audit fails with every unit reviewed and nothing queued.
+  const save = f.ctx.memory.checkpoints.save.bind(f.ctx.memory.checkpoints);
+  let saves = 0;
+  f.ctx.memory.checkpoints.save = (runId, checkpoint, resumable) => {
+    saves += 1;
+    if (saves === 3) throw new Error("disk full");
+    return save(runId, checkpoint, resumable);
+  };
+  try {
+    await assert.rejects(auditIssues({ ...f.ctx, factory: first }), /disk full/);
+    const failed = f.ctx.memory.findings.latestRun("audit");
+    assert.equal(failed.status, "failed");
+    assert.equal(first.sessions.filter((config) => config.systemRole === "code reviewer").length, 2, "both units had run");
+    assert.equal(f.ctx.memory.checkpoints.load(failed.id).resumable, false, "nothing is left to pick up");
+    assert.equal(f.ctx.memory.checkpoints.latestResumableRunId("audit"), null);
+    const idle = idleFactory();
+    await assert.rejects(auditIssues({ ...f.ctx, factory: idle, options: { resume: { selector: failed.id } } }), refused(/failed with nothing a resume can continue: no work unit is left to schedule and no candidate awaits verification — start a new audit$/));
+    assert.equal(idle.sessions.length, 0);
+  } finally { f.cleanup(); }
+});
+
 test("audit resume: a verdict row an earlier segment wrote stands as the user left it", async () => {
   const f = await fixture();
   let reviewerRuns = 0;

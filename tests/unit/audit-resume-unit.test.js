@@ -84,6 +84,30 @@ test("FindingStore.toCandidate / toVerified: a row rebuilds the candidate and ve
   }
 });
 
+test("FindingStore.listByRun: rows written in one millisecond come back in the order they were written (dogfood F-379)", () => {
+  const f = openStore();
+  try {
+    const run = f.findings.createRun({ base: null, head: "h".repeat(40), mode: "audit" });
+    // One millisecond for every insert, so created_at cannot order them; eleven rows cross the digit boundary where "F-10" sorts before "F-2" as text.
+    const now = Date.now;
+    Date.now = () => 1_700_000_000_000;
+    try {
+      for (let index = 0; index < 11; index += 1) {
+        f.findings.insert({
+          displayId: `F-${index + 1}`, title: `Defect ${index}`, claim: `Snapshot defect ${index}`, trigger: `input ${index}`,
+          category: "correctness", severity: "P1", entityKey: `key${index}`,
+          anchors: [{ path: "src/b/calc.ts", startLine: index + 1, excerpt: "export const add" }],
+          evidence: [{ kind: "code", path: "src/b/calc.ts", startLine: index + 1, excerpt: "export const add" }],
+          round: 1,
+          identity: buildIdentity({ entityKey: `key${index}`, category: "correctness", claim: `Snapshot defect ${index}`, trigger: `input ${index}` }),
+          status: "candidate", memoryMatches: [],
+        }, run.id);
+      }
+    } finally { Date.now = now; }
+    assert.deepEqual(f.findings.listByRun(run.id).map((row) => row.displayId), Array.from({ length: 11 }, (_, index) => `F-${index + 1}`));
+  } finally { f.cleanup(); }
+});
+
 test("CoverageLedger.restore: unit states carry over the resume and the file ledger follows them", async () => {
   const repo = createTempGitRepo("pir-ledger-restore-");
   try {

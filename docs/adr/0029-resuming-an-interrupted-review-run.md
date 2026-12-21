@@ -411,7 +411,13 @@ carried per unit from the unit rows, so the cap spans the resume boundary.
 cap, then the budget — is the loop's own top-of-iteration decision, shared
 with the preflight; a resume that would stop there at once is refused with
 the limit that moves it. A run with no candidate queued and no unit the state
-table would schedule has nothing to continue and is refused too. An
+table would schedule has nothing to continue and is refused too — unless
+its row still says `running`: then its process died after its last unit's
+checkpoint and before it wrote the run down, and the resumed segment runs
+no session and writes the run down, as Part I does for a change review
+(dogfood F-343). A unit interrupted on its last allowed attempt has none
+left: it is not scheduled again, and stands as failed from the resume on
+(dogfood F-376). An
 incomplete audit is written resumable only when `auditHasResumableWork` says a
 resume would have something to do — a queued candidate, or a unit pending,
 in-progress, or failed with attempts left; one whose units are all reviewed,

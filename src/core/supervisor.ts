@@ -1,5 +1,5 @@
 import { buildChangeSet, changedFileSummary, type ChangeSet } from "../changes/change-set.js";
-import { applyChangeFilter } from "../changes/filter.js";
+import { applyChangeFilter, includeScopeKey, scopeSetKey } from "../changes/filter.js";
 import { getHeadCommit } from "../changes/git.js";
 import { buildRepoSnapshot } from "../changes/snapshot.js";
 import type { CodeMapProvider } from "../codemap/types.js";
@@ -998,27 +998,30 @@ function auditLoopStop(state: ReviewState, budget: Budget, maxFindings: number |
  * queued candidate to verify, or a unit the resume would schedule — never
  * touched, interrupted mid-session, or failed with attempts left under the
  * cap. A run whose units are all reviewed, blocked, or failed past the cap
- * has nothing to continue, however incomplete its coverage summary is.
+ * has nothing to continue, however incomplete its coverage summary is. An
+ * attempt spent is spent across segments: a unit interrupted on its last
+ * one has none left, and is no work to pick up (dogfood F-376).
  */
 function auditHasResumableWork(pending: number, units: ReadonlyArray<{ unitId: string; state: string }>, attempts: ReadonlyMap<string, number>, maxAttempts: number): boolean {
   if (pending > 0) return true;
   return units.some((unit) =>
-    unit.state === "pending" || unit.state === "in-progress"
-    || (unit.state === "failed" && (attempts.get(unit.unitId) ?? 0) < maxAttempts));
+    (unit.state === "pending" || unit.state === "in-progress" || unit.state === "failed") && (attempts.get(unit.unitId) ?? 0) < maxAttempts);
 }
 
 /**
  * The work units a resumed audit still has to run (the ADR 0016 Part II state
  * table): `reviewed` and `blocked` units are left as they are; a `failed`
  * unit runs again only while its attempts are under the cap; `pending` and
- * `in-progress` units are scheduled, in plan order. A unit with no row was
- * never touched and is pending.
+ * `in-progress` units are scheduled, in plan order, under the same cap — one
+ * interrupted on its last attempt has none left (dogfood F-376). A unit
+ * with no row was never touched and is pending.
  */
 function resumedAuditQueue(units: readonly ReviewWorkUnit[], persisted: readonly AuditUnitRow[], maxAttempts: number): ReviewWorkUnit[] {
   const byId = new Map(persisted.map((row) => [row.unitId, row]));
   return units.filter((unit) => {
     const row = byId.get(unit.id);
-    if (!row || row.state === "pending" || row.state === "in-progress") return true;
+    if (!row) return true;
+    if (row.state === "pending" || row.state === "in-progress") return row.attempts < maxAttempts;
     if (row.state === "failed") return row.attempts < maxAttempts;
     return false;
   });
@@ -2003,10 +2006,10 @@ export async function auditIssues(deps: AuditDeps): Promise<AuditOutcome> {
   }
   const target = resume ? auditTargetOf(resume.run) : null;
   if (resume && target) {
-    // The scope is the run's own: a resume audits what the run audited. Given, it must match the recorded scope; a scope flag left out is inherited.
+    // The scope is the run's own: a resume audits what the run audited. Given, it must select what the recorded scope selects — paths as the snapshot builder normalizes them (`src/a/`, `./src/a` and `src/a`; `.` and none), either order, and the skip globs as a set (dogfood F-377); a scope flag left out is inherited.
     const given = { includePaths: flags.includePaths ?? [], skipGlobs: flags.skipGlobs ?? [] };
-    if ((given.includePaths.length > 0 && JSON.stringify(given.includePaths) !== JSON.stringify(target.scope.includePaths))
-      || (given.skipGlobs.length > 0 && JSON.stringify(given.skipGlobs) !== JSON.stringify(target.scope.skipGlobs))) {
+    if ((given.includePaths.length > 0 && includeScopeKey(given.includePaths) !== includeScopeKey(target.scope.includePaths))
+      || (given.skipGlobs.length > 0 && scopeSetKey(given.skipGlobs) !== scopeSetKey(target.scope.skipGlobs))) {
       throw new ResumeRefusedError(`the audit's scope differs: run ${resume.run.id} audits ${describeScope(target.scope)}, the request names ${describeScope(given)} — a resume audits the run's own scope`);
     }
   }
@@ -2052,6 +2055,11 @@ export async function auditIssues(deps: AuditDeps): Promise<AuditOutcome> {
   const ledger = resume
     ? CoverageLedger.restore(snapshot, plan.rangesByFile, plan.units, persistedUnits)
     : new CoverageLedger(snapshot, plan.rangesByFile, plan.units);
+  // A unit interrupted on its last allowed attempt has none left: the resumed segment does not run it again, and from here on it is a failed one, as a unit whose last attempt failed is (dogfood F-376). Its row is written once the reopen has taken the run.
+  const spent = resume
+    ? persistedUnits.filter((row) => (row.state === "pending" || row.state === "in-progress") && row.attempts >= maxUnitAttempts)
+    : [];
+  for (const row of spent) ledger.markUnit(row.unitId, "failed", `interrupted on its last attempt (${row.attempts}/${maxUnitAttempts})`);
   const inScopeFiles = snapshot.entries.filter((entry) => entry.selection === "selected").length;
   if (inScopeFiles === 0) {
     throw new AuditScopeError("audit scope is empty: no committed files selected (check --path/--skip)");
@@ -2255,6 +2263,10 @@ export async function auditIssues(deps: AuditDeps): Promise<AuditOutcome> {
     }
     holdsRun = true;
     sink.runStarted({ mode: "audit", base: null, head, model: options.model ?? null });
+    for (const row of spent) {
+      persistUnit(row.unitId);
+      onProgress({ type: "info", message: `unit ${row.unitId}: not run again — its last attempt (${row.attempts}/${maxUnitAttempts}) was interrupted, so it stands as failed` });
+    }
     if (comparison.buildChanged) {
       onProgress({ type: "info", message: `pir was rebuilt since the run started (${comparison.buildChanged.from.slice(0, 12)} → ${comparison.buildChanged.to.slice(0, 12)}): the units that follow run on this build's prompts and code` });
     }
@@ -2413,8 +2425,8 @@ export async function auditIssues(deps: AuditDeps): Promise<AuditOutcome> {
         uncertain: state.verified.filter((f) => f.status === "uncertain").length,
         status: "failed", notes: failureMessage,
       });
-      // A failed audit can be resumed: its ledger and its rows say how far it got.
-      saveCheckpoint(true, failureMessage);
+      // A failed audit is resumable while its ledger and its rows say there is work to pick up — a unit to schedule, a candidate to verify — and is written not resumable when a failure after the last of it left none, so `latest` passes it over (dogfood F-378).
+      saveCheckpoint(auditHasResumableWork(state.pending.length, ledger.unitRecords(), attempts, maxUnitAttempts), failureMessage);
     }, { immediate: true });
     // A failed audit still leaves its authoritative ledger: how far it got is
     // the first question any post-mortem asks (#38).

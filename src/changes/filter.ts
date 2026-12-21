@@ -215,6 +215,17 @@ export function normalizeIncludePath(value: string): string {
   return segments.join("/");
 }
 
+/** What an include scope selects, as one comparable string: the paths normalized as the snapshot builder normalizes them, as a set — `.` and none select every file, and are the same scope. */
+export function includeScopeKey(paths: readonly string[]): string {
+  const normalized = new Set(paths.map(normalizeIncludePath));
+  return normalized.size === 0 || normalized.has(".") ? "*" : [...normalized].sort().join("\n");
+}
+
+/** What a list of globs selects, as one comparable string: as a set — its order selects nothing. */
+export function scopeSetKey(globs: readonly string[]): string {
+  return [...new Set(globs)].sort().join("\n");
+}
+
 /** Literal file or directory-prefix match for an include scope. */
 export function includeMatches(path: string, include: string): boolean {
   return include === "." || path === include || path.startsWith(`${include}/`);

@@ -132,7 +132,9 @@ export async function resolveResume<S extends RunCheckpoint>(memory: Memory, req
     }
     if (run.status === "failed") {
       // A failed run is resumable while it has work to pick up; one that failed with none — the reviewer done, the queue empty, the diff read — is written not resumable.
-      throw new ResumeRefusedError(`run ${runId} failed with nothing a resume can continue: its reviewer had signaled completion, no candidate is queued and the diff is read — start a new run`);
+      throw new ResumeRefusedError(run.mode === "audit"
+        ? `run ${runId} failed with nothing a resume can continue: no work unit is left to schedule and no candidate awaits verification — start a new audit`
+        : `run ${runId} failed with nothing a resume can continue: its reviewer had signaled completion, no candidate is queued and the diff is read — start a new run`);
     }
     throw new ResumeRefusedError(`run ${runId} is complete: there is nothing to continue, and its findings stand as they are`);
   }
