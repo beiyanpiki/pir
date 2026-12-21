@@ -447,6 +447,40 @@ test("a resumed segment continues its sequence past an ended segment the grace h
   }
 });
 
+test("a resumed segment continues past the seq its segment reached once the budget has dropped the event that carried it (ADR 0029, dogfood F-399)", () => {
+  const registry = new LiveRegistry({ maxBufferedChars: 500, endedRunGraceMs: 60_000, pruneIntervalMs: 60_000 });
+  const runId = "resumed-after-budget";
+  try {
+    // A page folded the run up to its last delta, and the run is still held:
+    // no run-end reached this process.
+    const delivered = [];
+    const { unsubscribe } = registry.subscribe(runId, (event) => delivered.push(event));
+    const now = Date.now();
+    emitRunEventForTest(runStart(runId, now));
+    emitRunEventForTest(sessionStart(runId, "s1", "x".repeat(300), now));
+    emitRunEventForTest(delta(runId, "s1", "d".repeat(200), now));
+    const lastSeq = delivered.at(-1).seq;
+
+    // Another run overflows the budget: the delta goes first, then the rest
+    // from the front — the buffer no longer reaches the segment's last seq.
+    emitRunEventForTest(runStart("other", now + 100));
+    emitRunEventForTest(sessionStart("other", "s2", "y".repeat(400), now + 100));
+    assert.deepEqual(registry.snapshot(runId).events, [], "nothing left of what the page folded");
+    assert.equal(registry.has(runId), true, "the run itself is still held");
+
+    // The segment that continues the run starts its own sink: seq begins at 1 again.
+    emitRunEventForTest({ ...runStart(runId), seq: 1 });
+    emitRunEventForTest({ ...sessionStart(runId, "s2", "prompt"), seq: 2 });
+
+    assert.deepEqual(delivered.slice(3).map((event) => event.seq), [lastSeq + 1, lastSeq + 2], "it lands past what the page folded — not at 1 and 2, which the page would drop as seen");
+    assert.deepEqual(registry.snapshot(runId).events.map((event) => event.seq), [lastSeq + 1, lastSeq + 2], "and the replay a later connection gets says the same");
+    assert.equal("lastSeq" in registry.snapshot(runId), false, "the base is the server's own bookkeeping: a client's view does not carry it");
+    unsubscribe();
+  } finally {
+    registry.dispose();
+  }
+});
+
 test("a run the registry does not hold: has() says so, and a subscriber hears the segment that starts it", () => {
   const registry = new LiveRegistry({ endedRunGraceMs: 60_000, pruneIntervalMs: 60_000 });
   const runId = "stopped-run";

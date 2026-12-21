@@ -57,7 +57,16 @@ export interface LiveRunState {
   /** Buffered events in emission order (run-level + session-level). */
   events: RunEvent[];
   end: LiveRunEnd | null;
+  /**
+   * The highest seq this segment's buffer ever held, in the run's sequence
+   * space — kept past the buffer, which the budget and the event cap thin
+   * (dogfood F-399). Not sent to clients: the buffer's last seq is theirs.
+   */
+  lastSeq: number;
 }
+
+/** What a client sees of a held run: its state without the server's own sequence bookkeeping. */
+export type LiveRunSnapshot = Omit<LiveRunState, "lastSeq">;
 
 export interface ActiveRunView {
   runId: string;
@@ -168,6 +177,7 @@ export class LiveRegistry {
       sessions: [],
       events: [],
       end: null,
+      lastSeq: 0,
     };
   }
 
@@ -192,6 +202,7 @@ export class LiveRegistry {
     // sequence space per run id for the replay buffer and live delivery alike.
     const offset = this.seqOffsets.get(event.runId) ?? 0;
     const stored: RunEvent = offset === 0 ? event : { ...event, seq: event.seq + offset };
+    if (stored.seq > state.lastSeq) state.lastSeq = stored.seq;
 
     if (stored.kind === "session-start") {
       state.sessions.push({
@@ -377,9 +388,15 @@ export class LiveRegistry {
     this.runs.delete(state.runId);
   }
 
-  /** The last seq a run's segment reached — what the next segment's events are shifted past. */
+  /**
+   * The last seq a run's segment reached — what the next segment's events
+   * are shifted past. Read off the segment's highest seq, not its buffer:
+   * the budget's passes rewrite that buffer (the first drops deltas, the
+   * last resort trims its front), so a run still held without its end can
+   * have lost the event that carried it (dogfood F-399).
+   */
   private sequenceBase(state: LiveRunState): number {
-    return state.events.at(-1)?.seq ?? this.seqOffsets.get(state.runId) ?? 0;
+    return Math.max(state.lastSeq, this.seqOffsets.get(state.runId) ?? 0);
   }
 
   private rememberSequenceBase(runId: string, seq: number): void {
@@ -419,12 +436,13 @@ export class LiveRegistry {
       }));
   }
 
-  /** Deep-enough copy for JSON serialization to a requesting client. */
-  snapshot(runId: string): LiveRunState | null {
+  /** Deep-enough copy for JSON serialization to a requesting client: the server's own sequence bookkeeping stays behind. */
+  snapshot(runId: string): LiveRunSnapshot | null {
     const state = this.run(runId);
     if (!state) return null;
+    const { lastSeq: _lastSeq, ...rest } = state;
     return {
-      ...state,
+      ...rest,
       sessions: state.sessions.map((session) => ({ ...session })),
       events: state.events.slice(),
       end: state.end ? { ...state.end } : null,
