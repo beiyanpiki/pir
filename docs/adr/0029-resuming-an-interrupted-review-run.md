@@ -4,8 +4,8 @@
 
 Accepted (2026-12-21). Part I — the change review, `pir find --resume` — is
 delivered by #197 (the run checkpoint) and the PR that adds the flag. Part II
-— the audit — follows under the same rules and is recorded here when it
-lands.
+— the audit, `pir audit --resume` — applies the same rules to the audit's
+own durable state.
 
 This supersedes the no-go of [ADR 0016](0016-invocation-inputs-outputs-and-long-runs.md)
 Part II. That part's revisit condition — a user or automation request to
@@ -343,3 +343,102 @@ segments together, as the manifest written beside it does.
   resume inherits and must raise.
 - `src/core/resume.ts`, `src/core/run-checkpoint.ts` and `findIssues` in
   `src/core/supervisor.ts`; `docs/review-loop.md` for the behavior.
+
+
+## Part II — `audit --resume <run-id>`
+
+### Context
+
+An audit is the other half of the request this ADR answers: a long,
+budget-bounded review that stops with work left. Its durable state already
+exists in pieces — the work-unit and file-coverage ledger rows
+(`audit_work_units`, `audit_file_coverage`), the target recorded on the run
+row (`review_runs.target`: snapshot commit, tree, scope version, planner
+version, scope), and finding rows written the moment a candidate is found and
+updated in place with its verdict. What no row kept is the loop's own
+carry-over — the round history, the focus and prior summary, the error
+counters, the per-unit retry summaries, the tokens spent — which #197 put in
+the run checkpoint. Part II applies Part I's rules to those pieces, and
+ADR 0016 Part II's state table decides what each durable state means on
+resume.
+
+### Decision
+
+**1. Rows are the state; the checkpoint is the carry-over.** A resumed audit
+rebuilds its review state from the run's finding rows: every row is a
+candidate for the dedup baseline, the rows still `candidate` are the pending
+queue, and the rows that carry a verdict are the verified list
+(`FindingStore.toCandidate` / `toVerified`; the identity is rebuilt from the
+row's own fields and its fingerprint must reproduce, or the row is refused
+rather than guessed at, because dedup and issue memory key on it). The
+coverage ledger is restored from the persisted unit rows
+(`CoverageLedger.restore`): the file records follow from the unit states, as
+they do during a run. The round history, the focus and prior summary, the
+investigation feedback, the error counters, the per-unit summaries and the
+budget come from the checkpoint; the queue and the attempts come from the
+unit rows.
+
+**2. Identity is the snapshot and its scope.** The snapshot commit is the
+identity's `head`; a `--head` given must resolve to that commit. The recorded
+target supplies the scope (`--path`/`--skip`) the snapshot and plan are
+rebuilt from — a `--path` or `--skip` given must match it, and a scope flag
+left out is inherited. The rebuilt snapshot must carry the recorded tree and
+scope version, and this pir's planner must be the recorded planner version:
+rows and unit ids describe the plan that wrote them, so a plan that now plans
+differently is refused rather than read against the old rows. The model,
+verifier model, thinking level and language packs are Part I's comparison; a
+different pir build is reported only.
+
+**3. The state table is ADR 0016 Part II's.** A `reviewed` unit is reused, not
+scheduled. A `pending` unit — no row yet — is scheduled. An `in-progress` unit
+is scheduled again from the start; its attempt counts. A `failed` unit runs
+again only while its attempts are under the cap
+(`DEFAULT_MAX_UNIT_ATTEMPTS`); past it, it stays failed, as the run's own
+semantics would have left it. A `blocked` unit stays blocked. Pending
+candidate rows are verified against their own rows, never discovered again; a
+row that already carries a verdict is returned as it stands — a decision made
+with `pir feedback` between the two segments is the user's — and a candidate's
+verdict updates that row in place, under the same display id. Attempts are
+carried per unit from the unit rows, so the cap spans the resume boundary.
+
+**4. Nothing starts when nothing can be done.** `auditLoopStop` — the findings
+cap, then the budget — is the loop's own top-of-iteration decision, shared
+with the preflight; a resume that would stop there at once is refused with
+the limit that moves it. A run with no candidate queued and no unit the state
+table would schedule has nothing to continue and is refused too. An
+incomplete audit is written resumable only when `auditHasResumableWork` says a
+resume would have something to do — a queued candidate, or a unit pending,
+in-progress, or failed with attempts left; one whose units are all reviewed,
+blocked or failed past the cap is not a run `latest` names. The liveness
+rules, the conditional reopen and the heartbeat gating are Part I's, as is
+the wall clock that restarts.
+
+**5. One run id, the whole run's accounting.** The resumed segment reopens the
+run's own row and records itself in the checkpoint's `resumes[]` and the
+manifest; rounds, usage and duration are the whole run's. Only the current
+segment's transcript refs are mapped to finding ids at a terminal path — an
+earlier segment's refs already carry their `findingIdMap`, computed with its
+own runtime ids, which a later segment cannot reproduce. The JSON adds
+`run.resumed`, `run.limits` and `resume` — `pir audit --resume <run-id>` with
+the limit that stopped the audit raised — and the text report prints the same
+command as a `resume:` line; exit codes do not change. An audit has no round
+limit, and `--max-rounds` stays refused with `--resume`.
+
+### Consequences
+
+- A long audit's token ceiling can be a first budget: raise it and continue,
+  and the units already reviewed are not paid for again.
+- A failed unit gets its second attempt across a resume when the process died
+  before giving it one; a blocked unit stays blocked, as its verdict — the
+  reviewer declared completion without the owned reads — says.
+- A resumed unit runs on the current build's prompts and the project's
+  current memory pack; the build change is reported, the inputs the report
+  rests on are unchanged (ADR 0016 Part II's caveat on mutable context).
+
+### References
+
+- [ADR 0016](0016-invocation-inputs-outputs-and-long-runs.md), Part II — the
+  identity and state protocol and the state table this part follows.
+- `src/core/supervisor.ts` (`auditIssues`), `src/core/coverage.ts`
+  (`CoverageLedger.restore`), `src/memory/finding-store.ts` (`listByRun`,
+  `toCandidate`, `toVerified`); `docs/review-loop.md` for the behavior.
