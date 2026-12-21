@@ -185,8 +185,10 @@ never discovered again; a row that already carries a verdict is not
 rewritten, so a `pir feedback` decision made between two segments stands.
 The run's fan-out options (`--angles`, `--slices`) are its own: a resume
 neither changes nor accepts the flags, it keeps the options the run started
-with. One from the round-0 checkpoint plans round 1's fan-out as a new run
-does, and runs it; one from a later checkpoint runs no fan-out again.
+with. One from the round-0 checkpoint comes to round 1 as a new run does:
+candidates already queued are drained first, as a new run's would be, and
+the fan-out is planned when discovery runs; one from a later checkpoint runs
+no fan-out again.
 
 ## Audit scheduling and coverage
 
