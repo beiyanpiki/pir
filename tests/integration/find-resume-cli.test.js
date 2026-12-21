@@ -88,6 +88,8 @@ test("find --resume: an incomplete result prints the command that continues it, 
     await usage(["find", "--resume-force"], /needs --resume/);
     await usage(["find", "--preview", "--resume", "latest"], /find --preview previews the file selection only; --resume shapes a real run/);
     await usage(["find", "--uncommitted", "--resume", "latest"], /--resume continues the run's own range, and --uncommitted starts a review of the working tree — remove one/);
+    // A resume's other flag is refused here too, before any snapshot is written (dogfood F-347).
+    await usage(["find", "--uncommitted", "--resume-force"], /--resume continues the run's own range, and --uncommitted starts a review of the working tree — remove one/);
     await usage(["find", "--resume", "latest", "--angles", "security"], /--resume continues past round 1, the only round --angles and --slices shape — remove them/);
     await usage(["find", "--resume", "latest", "--slices", "off"], /the only round --angles and --slices shape/);
     await usage(["audit", "--resume", "latest"], /an audit that stopped cannot be resumed yet/);

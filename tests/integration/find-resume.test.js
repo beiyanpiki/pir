@@ -608,6 +608,58 @@ test("resume: a run that failed inside a round is resumed at that round, which i
   } finally { f.cleanup(); }
 });
 
+test("resume: a process that died after its last round boundary, before it wrote the run down, has the run written down by the resume — no session, no refusal (dogfood F-343)", async () => {
+  const f = await fixture();
+  const completing = factory(async (tools) => { await record(tools, 0); await finish(tools); }, async (tools) => {
+    await submitVerdictWithEvidence(tools, { verdict: "confirmed", rationale: "The arithmetic is wrong at src/counter.ts:1" }, "src/counter.ts");
+  });
+  try {
+    // Round 1 completes the review and its boundary checkpoint is written; the process then dies inside the terminal transaction, before a finding row or the run's final status is.
+    const memory = f.ctx.memory;
+    const finishRun = memory.findings.finishRun.bind(memory.findings);
+    memory.findings.finishRun = () => { throw new Error("process died before writing the run down"); };
+    await assert.rejects(findIssues({ ...f.ctx, factory: completing, options: { maxRounds: 3 } }), /process died before writing the run down/);
+    memory.findings.finishRun = finishRun;
+    const runId = memory.findings.latestRun("change").id;
+    assert.equal(memory.findings.runById(runId).status, "running", "the row never learned the run was over");
+    assert.equal(memory.findings.list().length, 0, "and the verified finding exists nowhere but in the checkpoint");
+    const stored = memory.checkpoints.load(runId);
+    assert.equal(stored.resumable, true, "the round boundary's checkpoint says the run may be continued");
+    assert.equal(stored.checkpoint.stoppedBecause, null);
+    memory.store.run("UPDATE review_runs SET updated_at = ? WHERE id = ?", Date.now() - RESUME_HEARTBEAT_STALE_MS, runId);
+
+    // The resume finds a review its reviewer completed, with nothing queued and the diff read — on a row still running, that is the crash, and the run is written down rather than refused.
+    const after = await findIssues({ ...f.ctx, factory: idleFactory(), options: { maxRounds: 3, resume: { selector: runId } } });
+    assert.equal(after.resumed, true);
+    assert.equal(after.incomplete, false);
+    assert.deepEqual(after.findings.map((finding) => finding.status), ["confirmed"], "the finding verified before the crash is written now");
+    assert.equal(after.runVerdict, "incorrect");
+    assert.equal(memory.findings.runById(runId).status, "completed");
+    assert.equal(memory.checkpoints.load(runId).resumable, false, "written down, the run is a complete one: nothing is left to continue");
+  } finally { f.cleanup(); }
+});
+
+test("resume: a priority the user moved between the segments is the resumed verdict's too (dogfood F-349)", async () => {
+  const f = await fixture();
+  const first = factory(async (tools) => { await record(tools, 0, "P2"); await finish(tools, ["the counter's callers"]); }, async (tools) => {
+    await submitVerdictWithEvidence(tools, { verdict: "confirmed", rationale: "The arithmetic is wrong at src/counter.ts:1" }, "src/counter.ts");
+  });
+  try {
+    // Round 1 confirms a P2 and asks for another round; the round limit stops the run there.
+    const before = await findIssues({ ...f.ctx, factory: first, options: { maxRounds: 1 } });
+    assert.equal(before.stoppedBecause, "max rounds reached (1)");
+    assert.equal(before.runVerdict, "correct-with-findings", "a confirmed P2 is no incorrect review");
+    const row = f.ctx.memory.findings.list()[0];
+    assert.equal(row.severity, "P2");
+    // Between the segments the user raises it: `pir feedback F-N priority P0`.
+    f.ctx.memory.findings.updateSeverity(row.id, "P0");
+
+    const after = await findIssues({ ...f.ctx, factory: factory(async (tools) => { await finish(tools); }, reject), options: { maxRounds: 3, resume: { selector: before.runId } } });
+
+    assert.equal(after.runVerdict, "incorrect", "the verdict reads the priority the row carries now, as the report's findings do");
+  } finally { f.cleanup(); }
+});
+
 test("resume: a run that stopped at its findings cap with nothing a resume picks up is not resumable (dogfood F-269)", async () => {
   const f = await fixture();
   let verifiers = 0;

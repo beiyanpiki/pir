@@ -823,8 +823,8 @@ export async function executePirCommand(argv: string[], opts: ExecOptions = {}):
     if (command !== "find") throw new UsageError("--uncommitted applies to find only");
     if (flags.get("--repo")) throw new UsageError("--uncommitted and --repo are mutually exclusive");
     if (flags.has("--head")) throw new UsageError("--uncommitted and --head are mutually exclusive");
-    // Refused before the snapshot is written: a resumed run reviews the range it started with.
-    if (flags.has("--resume")) throw new UsageError("--resume continues the run's own range, and --uncommitted starts a review of the working tree — remove one");
+    // Refused before the snapshot is written: a resumed run reviews the range it started with — and `--resume-force` is a resume's flag too, or its own refusal would come after the snapshot (dogfood F-347).
+    if (flags.has("--resume") || flags.has("--resume-force")) throw new UsageError("--resume continues the run's own range, and --uncommitted starts a review of the working tree — remove one");
     const { createWorkingTreeSnapshot } = await import("../changes/git.js");
     const snapshot = await createWorkingTreeSnapshot(cwd);
     flags.delete("--uncommitted");

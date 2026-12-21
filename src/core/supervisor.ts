@@ -1010,8 +1010,11 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
   if (loop) {
     for (const finding of state.verified) {
       const row = finding.rowId === undefined ? null : deps.memory.findings.get(finding.rowId);
-      // The row's status is a finding lifecycle's own: a decision or a fix, since the segment verified it.
-      if (row && row.status !== "candidate") finding.status = row.status as VerifiedFinding["status"];
+      if (!row) continue;
+      // The row's status is a finding lifecycle's own: a decision or a fix, since the segment verified it. Its priority is
+      // the user's too, where `pir feedback <id> priority` moved it between the segments: the run's verdict reads it (dogfood F-349).
+      finding.severity = row.severity as VerifiedFinding["severity"];
+      if (row.status !== "candidate") finding.status = row.status as VerifiedFinding["status"];
     }
     // A queued candidate whose row the user decided between two segments is not
     // verified again: the decision stands and the row is left as it is. One the
@@ -1021,7 +1024,7 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
     state.pending = state.pending.filter((candidate) => {
       const row = candidate.rowId === undefined ? null : deps.memory.findings.get(candidate.rowId);
       if (row === null || row.status === "candidate") return true;
-      if (row.status === "confirmed") state.verified.push({ ...candidate, status: "confirmed", memoryMatches: [] });
+      if (row.status === "confirmed") state.verified.push({ ...candidate, status: "confirmed", severity: row.severity as VerifiedFinding["severity"], memoryMatches: [] });
       return false;
     });
   }
@@ -1346,7 +1349,12 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
     }
     // Nothing starts when nothing can be done: the loop's own first decision, made here where refusing costs no session.
     const first = loopTop({ state, budget, needsReview, maxFindings, changeCoverage, coveragePasses, fileStatus });
-    if (first.kind === "stop") {
+    // The one stop that is no refusal: a review its reviewer completed, on a row still `running`. The process died after
+    // its last round boundary and before it wrote the run down — that boundary's checkpoint says resumable, and the
+    // verified findings exist nowhere but in it. Refused, the run could never be written down; the resumed segment runs
+    // no session, its loop stops at once, and the terminal path writes the run down (dogfood F-343).
+    const diedBeforeWritingDown = first.kind === "stop" && first.reason === "reviewer signaled completion" && resume.run.status === "running";
+    if (first.kind === "stop" && !diedBeforeWritingDown) {
       throw new ResumeRefusedError(wouldStopMessage(run.id, first.reason, {
         mode: "change", stoppedBecause: first.reason, roundsUsed: state.round, limits,
         tokensSpent: budget.tokenEstimate, usageComplete: budget.usageComplete, reported: reportedCount(state),
