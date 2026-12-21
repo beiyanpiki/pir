@@ -78,25 +78,26 @@ range and the models first: it needs nothing but the checkpoint, so a resume
 with the wrong `--head` or `--model` is refused before a change set is
 built. `compareResumeIdentity` then checks what has to be resolved to be
 known — the packs at head, the rules, the background — and this is the last
-check before the run row is touched. A resumed run inherits every input its
-flags do not name, and a flag is what asks for another — an environment
-variable is not one. `PIR_VERIFIER_MODEL` is not read on a resume: a shell
-that exports another verifier model continues the run under the run's own,
-and only `--verify-model` is refused as asking for another (dogfood
-F-363); the limits' own variables, `PIR_VERIFY_CONCURRENCY` and
-`PIR_MIN_CONFIDENCE`, are not either (dogfood F-380). The reviewer's model
-is the run's own the same way — with one case a resume cannot inherit: a
-run that has no model of its own started on the provider's default, and a
-shell that now resolves one (`PIR_MODEL`, a pi default) would run its
-next rounds on another. That resume is refused, naming the model and the
-way out, which is the shell's: unset it (dogfood F-381). So a resume
-needs no flags but the ones it raises and the
-two it cannot inherit, the project rules and the background, which the
-command it prints repeats (decision 7). An explicit `--rule` is the one
-input a resume cannot resolve again by itself — the repository's and the
-user's own rule files are found again where they were — so the identity
-records that the run was given one (`ruleFlag`), and only then does a
-resume ask for the same file again.
+check before the run row is touched. A resumed run inherits the inputs its
+flags do not name — its range, its models, its language packs — and a flag
+is what asks for another: an environment variable is not one.
+`PIR_VERIFIER_MODEL` is not read on a resume, so a shell that exports
+another verifier model continues the run under the run's own, and only
+`--verify-model` is refused as asking for another (dogfood F-363); the
+limits' own variables, `PIR_VERIFY_CONCURRENCY` and `PIR_MIN_CONFIDENCE`,
+are not either (dogfood F-380). The reviewer's model is the run's own the
+same way — with one case a resume cannot inherit: a run that has no model
+of its own started on the provider's default, and a shell that now resolves
+one (`PIR_MODEL`, a pi default) would run its next rounds on another. That
+resume is refused, naming the model and the way out, which is the shell's:
+unset it (dogfood F-381). Two inputs are kept only as hashes in the
+checkpoint, never as text or a path — the user background and an explicit
+`--rule` — so a run started with either needs the same flag again with the
+same text or the same rule file, or the resume is refused. Of those, only an
+explicit `--rule` could be mistaken for one that resolves again — the
+repository's and the user's own rule files are found again where they were —
+so the identity records that the run was given one (`ruleFlag`), and only
+then does a resume ask for the same file again.
 
 **3. Limits are cumulative, and what a resume does not raise it inherits.**
 The rounds and tokens a run already spent count against the `--max-rounds` and

@@ -246,10 +246,15 @@ export function compareResumeIdentity(stored: RunIdentity, current: RunIdentity)
         : `${field}: the run started with ${stored[field] ?? "none"}, this invocation resolves ${current[field] ?? "none"}`);
     }
   }
-  if (JSON.stringify(stored.plugins) !== JSON.stringify(current.plugins)) {
+  // Packs are a set: auto activation sorts them, a manual list keeps the order
+  // it was typed in, and the same packs typed in another order are the same
+  // identity (dogfood F-273).
+  const storedPacks = [...stored.plugins].sort();
+  const currentPacks = [...current.plugins].sort();
+  if (JSON.stringify(storedPacks) !== JSON.stringify(currentPacks)) {
     const only = (of: string[], not: string[]) => of.filter((entry) => !not.includes(entry));
-    const lost = only(stored.plugins, current.plugins);
-    const gained = only(current.plugins, stored.plugins);
+    const lost = only(storedPacks, currentPacks);
+    const gained = only(currentPacks, storedPacks);
     mismatches.push(
       `language packs: the run started with [${stored.plugins.join(", ")}], this invocation resolves [${current.plugins.join(", ")}]`
       + `${lost.length > 0 ? ` — no longer active: ${lost.join(", ")}` : ""}${gained.length > 0 ? ` — newly active: ${gained.join(", ")}` : ""}`,

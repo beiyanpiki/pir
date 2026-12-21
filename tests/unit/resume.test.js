@@ -359,3 +359,14 @@ test("resolveResume: an audit's given head must be its own snapshot commit, and 
     /has nothing a resume can continue: no work unit is left to run and no candidate awaits verification — start a new audit$/,
   );
 });
+
+test("compareResumeIdentity: language packs are compared as a set — a manual reorder is the same identity (dogfood F-273)", () => {
+  const typescript = { name: "typescript", version: "1.1.0", activation: "manual", title: "TypeScript", markerFiles: [], reviewerGuidance: "", verifierGuidance: "" };
+  const golang = { name: "golang", version: "1.1.0", activation: "manual", title: "Go", markerFiles: [], reviewerGuidance: "", verifierGuidance: "" };
+  // The same packs named in the other order: nothing differs.
+  assert.deepEqual(compareResumeIdentity(identity({ plugins: [typescript, golang] }), identity({ plugins: [golang, typescript] })), { mismatches: [], buildChanged: null });
+  // A pack actually missing is still refused, with the set difference named.
+  const { mismatches } = compareResumeIdentity(identity({ plugins: [typescript, golang] }), identity({ plugins: [golang] }));
+  assert.equal(mismatches.length, 1);
+  assert.match(mismatches[0], /^language packs: the run started with \[typescript@1\.1\.0:manual, golang@1\.1\.0:manual\], this invocation resolves \[golang@1\.1\.0:manual\] — no longer active: typescript@1\.1\.0:manual$/);
+});
