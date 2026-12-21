@@ -12,7 +12,7 @@ import {
   suggestResumeLimits,
   wouldStopMessage,
 } from "../../dist/core/resume.js";
-import { captureRunIdentity, isFindLoopState, RUN_CHECKPOINT_SCHEMA_VERSION } from "../../dist/core/run-checkpoint.js";
+import { captureRunIdentity, isFindLoopState, isRunCheckpoint, RUN_CHECKPOINT_SCHEMA_VERSION } from "../../dist/core/run-checkpoint.js";
 
 const RUN = "11111111-1111-4111-8111-111111111111";
 const NOW = 1_800_000_000_000;
@@ -183,6 +183,10 @@ test("resumeCommand: the command an incomplete result prints", () => {
 test("resolveResume: a run that cannot be continued is refused with the reason", async () => {
   await assert.rejects(resolveResume(memoryWith({ stored: null }), request()), /has no checkpoint to continue from/);
   await assert.rejects(resolveResume(memoryWith({ stored: { ...checkpoint(), schemaVersion: 7 } }), request()), /cannot read \(schema 7/);
+  // The identity is compared before anything starts, so a payload without one is not a checkpoint this build can read (dogfood F-283).
+  assert.equal(isRunCheckpoint({ ...checkpoint(), identity: undefined }), false);
+  assert.equal(isRunCheckpoint({ ...checkpoint(), identity: { ...identity(), plugins: "typescript" } }), false);
+  await assert.rejects(resolveResume(memoryWith({ stored: { ...checkpoint(), identity: undefined } }), request()), /cannot read \(schema 1/);
   await assert.rejects(resolveResume(memoryWith({ resumable: false, row: runRow({ status: "completed" }) }), request()), /is complete: there is nothing to continue/);
   // Incomplete with nothing a resume can pick up: a run whose reviewer signaled completion with an empty queue, whatever stop reason it carries (the cap is checked before completion).
   await assert.rejects(resolveResume(memoryWith({ resumable: false, stored: checkpoint({ stoppedBecause: "max findings reached (10)" }) }), request()), /has nothing a resume can continue: its reviewer signaled completion/);
@@ -312,10 +316,13 @@ test("isFindLoopState: the parts the resume path reads are checked, and a queue 
   };
   assert.equal(isFindLoopState({ ...loop, known: [candidate], pending: [{ index: 0 }] }), true);
   assert.equal(isFindLoopState({ ...loop, known: [candidate], pending: [{ index: 1 }] }), false, "a place past the end of known");
-  assert.equal(isFindLoopState({ ...loop, pending: [{ index: 0.5 }] }), false);
+  assert.equal(isFindLoopState({ ...loop, known: [candidate], pending: [{ index: 0.5 }] }), false, "a queue place is a whole number: the bound alone would not say so (dogfood F-298)");
+  assert.equal(isFindLoopState({ ...loop, known: [{ ...candidate, identity: { ...candidate.identity, normalizedClaim: undefined } }] }), false, "a candidate dedup cannot read is not one the resume starts with (dogfood F-283)");
+  assert.equal(isFindLoopState({ ...loop, changeCoverage: { paged: [], delivered: [["a\u00000", [0]]], deliveryOnly: [], reads: [] } }), false, "a delivered interval is a pair of bounds (dogfood F-283)");
+  assert.equal(isFindLoopState({ ...loop, changeCoverage: { paged: [], delivered: [], deliveryOnly: [], reads: [["a", [{ start: 1, end: "9" }]]] } }), false, "a read window ends in a number or nothing (dogfood F-283)");
   assert.equal(isFindLoopState({ ...loop, known: [{ displayId: "F-101" }] }), false, "a candidate without an identity is not one dedup can read");
   assert.equal(isFindLoopState({ ...loop, review: { ...loop.review, focus: "x" } }), false);
-  assert.equal(isFindLoopState({ ...loop, changeCoverage: { paged: "x" } }), false);
+  assert.equal(isFindLoopState({ ...loop, changeCoverage: { paged: "x", delivered: [], deliveryOnly: [], reads: [] } }), false, "the paged list is an array: the other three are all present, so this one clause decides (dogfood F-298)");
   assert.equal(isFindLoopState(null), false);
 });
 

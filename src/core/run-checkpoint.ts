@@ -213,7 +213,9 @@ export function isRunCheckpoint(value: unknown): value is RunCheckpoint {
     && checkpoint.budget !== null && typeof checkpoint.budget === "object"
     && Array.isArray(checkpoint.resumes)
     && Array.isArray(checkpoint.sessions)
-    && checkpoint.loop !== null && typeof checkpoint.loop === "object";
+    && checkpoint.loop !== null && typeof checkpoint.loop === "object"
+    // Compared field by field before anything starts (dogfood F-283).
+    && isRecord(checkpoint.identity) && Array.isArray(checkpoint.identity.plugins);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -239,9 +241,23 @@ export function isFindLoopState(value: unknown): value is FindLoopState {
   if (!Array.isArray(review.focus) || !Array.isArray(review.investigationFeedback) || !Array.isArray(review.rounds)) return false;
   if (!isRecord(errors) || typeof errors.verificationErrors !== "number" || !isRecord(errors.uncertaintyReasons)) return false;
   if (!isRecord(changeCoverage) || !Array.isArray(changeCoverage.paged) || !Array.isArray(changeCoverage.deliveryOnly)) return false;
-  if (!Array.isArray(changeCoverage.delivered) || !Array.isArray(changeCoverage.reads)) return false;
-  return known.every((candidate) => isRecord(candidate) && isRecord(candidate.identity) && typeof candidate.identity.fingerprint === "string")
-    && value.verified.every((finding) => isRecord(finding) && isRecord(finding.identity) && typeof finding.identity.fingerprint === "string");
+  // Each entry of the two keyed lists is a `[key, list]` pair the ledger's restore maps over (dogfood F-283).
+  if (!keyedLists(changeCoverage.delivered, (interval) => Array.isArray(interval) && interval.length === 2 && interval.every((bound) => typeof bound === "number"))) return false;
+  if (!keyedLists(changeCoverage.reads, (range) => isRecord(range) && typeof range.start === "number" && (range.end === null || typeof range.end === "number"))) return false;
+  return known.every(isStoredCandidate) && value.verified.every(isStoredCandidate);
+}
+
+/** A candidate the loop goes on to dedup, restore and verify: the fields its identity is read through are present (dogfood F-283). */
+function isStoredCandidate(value: unknown): boolean {
+  if (!isRecord(value) || !isRecord(value.identity)) return false;
+  const { identity } = value as { identity: Record<string, unknown> };
+  return typeof identity.fingerprint === "string" && typeof identity.category === "string"
+    && typeof identity.normalizedClaim === "string" && typeof identity.normalizedTrigger === "string";
+}
+
+/** `[[key, entry, entry…], …]`: a keyed list with a string key, every entry of which `valid` accepts. */
+function keyedLists(value: unknown, valid: (entry: unknown) => boolean): boolean {
+  return Array.isArray(value) && value.every((pair) => Array.isArray(pair) && pair.length === 2 && typeof pair[0] === "string" && Array.isArray(pair[1]) && pair[1].every(valid));
 }
 
 /**
