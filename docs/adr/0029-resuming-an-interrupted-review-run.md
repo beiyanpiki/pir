@@ -290,9 +290,10 @@ segments together, as the manifest written beside it does.
   first budget rather than a guess that has to be right the first time:
   raise it and continue, and the rounds already paid for are kept.
 - A process that dies mid-round loses that round and nothing else — in its
-  first round too, because the checkpoint is written before the first
-  session. The next resume continues from the last round boundary once the
-  heartbeat is ten minutes old, or at once with `--resume-force`.
+  first round too, and inside an audit's first unit, because the checkpoint is
+  written before the first session. The next resume continues from the last
+  round boundary once the heartbeat is ten minutes old, or at once with
+  `--resume-force`.
 - Every run writes one more row per round boundary. It is as large as the
   run's candidate list, which a change review keeps in full; it is local
   state and is not part of memory sync.

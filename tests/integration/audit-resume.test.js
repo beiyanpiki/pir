@@ -286,3 +286,37 @@ test("audit resume: a verdict row an earlier segment wrote stands as the user le
     assert.equal(f.ctx.memory.findings.listByRun(after.runId).length, 1, "no finding was written twice");
   } finally { f.cleanup(); }
 });
+
+test("audit resume: a process that died inside its first unit continues from the checkpoint written before it", async () => {
+  const f = await fixture();
+  let first = true;
+  const dying = factory(async (tools, prompt) => {
+    if (first) {
+      first = false;
+      // The first unit's reviewer: the process dies inside it, before any unit finishes.
+      f.ctx.memory.close();
+      throw new Error("process died");
+    }
+    await coverAndFinish(tools, prompt);
+  }, confirmVerifier);
+  await assert.rejects(auditIssues({ ...f.ctx, factory: dying, options: { maxTokens: 1_000 } }));
+  const again = await createAppContext(f.repo.dir, { noSyncIndex: true, dbPath: f.dbPath });
+  try {
+    const runId = again.memory.findings.latestRun("audit").id;
+    const stored = again.memory.checkpoints.load(runId);
+    assert.ok(stored, "a checkpoint exists although no unit finished");
+    assert.equal(stored.round, 0);
+    assert.equal(stored.resumable, true);
+    assert.equal(stored.checkpoint.stoppedBecause, null);
+    again.memory.store.run("UPDATE review_runs SET updated_at = ? WHERE id = ?", Date.now() - RESUME_HEARTBEAT_STALE_MS, runId);
+    const after = await auditIssues({ ...again, factory: factory(coverAndFinish, confirmVerifier), options: { maxTokens: 1_000, resume: { selector: runId } } });
+    assert.equal(after.runId, runId);
+    assert.equal(after.resumed, true);
+    assert.equal(after.incomplete, false);
+    assert.equal(after.units.length, 2);
+    assert.equal(after.units.filter((unit) => unit.state === "reviewed").length, 2, "every unit ran once, from the start");
+  } finally {
+    try { again.memory.close(); } catch { /* already closed by the test */ }
+    f.cleanup();
+  }
+});

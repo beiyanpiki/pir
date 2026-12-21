@@ -2252,6 +2252,11 @@ export async function auditIssues(deps: AuditDeps): Promise<AuditOutcome> {
       type: "info",
       message: `resuming run ${run.id} (segment ${resume.segment}): ${state.round} round(s) and ${formatTokens(budget.tokenEstimate, !budget.usageComplete)} tokens carried over; ${queue.length} unit(s) left to run, ${state.pending.length} candidate(s) to verify; it stopped because ${resume.checkpoint.stoppedBecause ?? "its process died"}; limits: ${describeLimits(limits)}`,
     });
+  } else {
+    // An audit's first safe point is the same one: a process that dies inside
+    // its first unit leaves a checkpoint a resume continues from (no unit done
+    // yet) instead of a running row nothing can continue (dogfood F-266).
+    saveCheckpoint(true, null);
   }
 
   try {
