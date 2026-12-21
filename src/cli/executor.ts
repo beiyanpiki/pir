@@ -18,7 +18,7 @@ import {
 } from "./config.js";
 import { createAppContext, type AppContextOptions } from "../app/context.js";
 import { changedFileSummary } from "../changes/change-set.js";
-import { runFind, toFindingView } from "../app/find.js";
+import { runFind, resumeHint, toFindingView } from "../app/find.js";
 import {
   ProjectRuleError,
   applyProjectRules,
@@ -33,6 +33,7 @@ import {
 import { UserBackgroundError, resolveUserBackground, type UserBackground } from "../core/user-background.js";
 import { runAudit } from "../app/audit.js";
 import { MAX_VERIFY_CONCURRENCY } from "../core/supervisor.js";
+import { ResumeRefusedError } from "../core/resume.js";
 import { FINDER_ANGLES } from "../agents/prompts.js";
 import {
   feedback,
@@ -113,6 +114,25 @@ Usage:
                       out — nothing is padded to reach it. "unlimited"
                       removes the cap (#57; remote needs a same-version
                       server)
+  --resume <id|latest>
+                      continue a stopped or interrupted change review under
+                      its own run id instead of starting over (ADR 0029).
+                      The run keeps the range, model, language packs, project
+                      rules and user background it started with — a flag that
+                      names another one is a usage error — and the rounds and
+                      tokens already spent count against --max-rounds and
+                      --max-tokens: raise the limit that stopped the run,
+                      every other limit is inherited. \`latest\` is the
+                      project's most recent resumable run. Refused (exit 2):
+                      a completed run, a run without a checkpoint, one whose
+                      heartbeat looks live, or one that would stop at once.
+                      Cannot be combined with --uncommitted, --angles or
+                      --slices — round 1 is over. Remote: forwarded as sent;
+                      the server continues the run from its own memory and
+                      needs the same pir version
+  --resume-force      continue a run whose heartbeat still looks live — only
+                      when the process that started it is known to be gone.
+                      Skips that one check and nothing else; needs --resume
   --verify-concurrency <n>
                       parallel verifier sessions during each verification
                       drain (1-8, default 1; PIR_VERIFY_CONCURRENCY env
@@ -538,6 +558,7 @@ export const VALUE_FLAGS = new Set([
   "--verify-model",
   "--angles",
   "--slices",
+  "--resume",
   "--provider",
   "--cwd",
   "--status",
@@ -795,6 +816,8 @@ export async function executePirCommand(argv: string[], opts: ExecOptions = {}):
     if (command !== "find") throw new UsageError("--uncommitted applies to find only");
     if (flags.get("--repo")) throw new UsageError("--uncommitted and --repo are mutually exclusive");
     if (flags.has("--head")) throw new UsageError("--uncommitted and --head are mutually exclusive");
+    // Refused before the snapshot is written: a resumed run reviews the range it started with.
+    if (flags.has("--resume")) throw new UsageError("--resume continues the run's own range, and --uncommitted starts a review of the working tree — remove one");
     const { createWorkingTreeSnapshot } = await import("../changes/git.js");
     const snapshot = await createWorkingTreeSnapshot(cwd);
     flags.delete("--uncommitted");
@@ -813,6 +836,9 @@ export async function executePirCommand(argv: string[], opts: ExecOptions = {}):
     if (flags.has("--rule")) throw new UsageError("--rule applies to find only (audit has no change-mode prompt)");
     if (flags.has("--background") || flags.has("--background-file")) {
       throw new UsageError("audit has no reviewer background; --background/--background-file are find-only flags (ADR 0016 Part I)");
+    }
+    if (flags.has("--resume") || flags.has("--resume-force")) {
+      throw new UsageError("--resume continues a change review; an audit that stopped cannot be resumed yet — start a new audit (ADR 0029 Part I)");
     }
   }
 
@@ -1125,6 +1151,32 @@ export function maxTokensFlag(flags: Map<string, string | boolean>): number | nu
 }
 
 /**
+ * `--resume <run-id|latest>` with `--resume-force` (ADR 0029 Part I): the
+ * stopped change review `find` continues instead of starting one. Only what
+ * cannot shape a continued run is refused here — `--uncommitted` has its own
+ * range, and `--angles`/`--slices` shape round 1, which is over by the time
+ * a run can be resumed. Whether the run may be continued at all — its
+ * inputs, its heartbeat, whether anything is left to do — is decided by the
+ * supervisor before any session exists, and reported as a usage error too.
+ */
+export function resumeFlag(flags: Map<string, string | boolean>): { selector: string; force: boolean } | undefined {
+  const raw = flags.get("--resume");
+  if (raw === undefined) {
+    if (flags.has("--resume-force")) {
+      throw new UsageError("--resume-force says a run may be continued although its heartbeat looks live; it needs --resume");
+    }
+    return undefined;
+  }
+  if (typeof raw !== "string" || raw.trim() === "") {
+    throw new UsageError("invalid --resume: a run id or `latest` is required");
+  }
+  if (flags.has("--angles") || flags.has("--slices")) {
+    throw new UsageError("--resume continues past round 1, the only round --angles and --slices shape — remove them");
+  }
+  return { selector: raw.trim(), force: flags.get("--resume-force") === true };
+}
+
+/**
  * --verify-concurrency: parallel verifier sessions during a verification
  * drain. Precedence: flag > PIR_VERIFY_CONCURRENCY env > undefined (the
  * supervisor applies the default of 1). Bounded 1–MAX_VERIFY_CONCURRENCY so
@@ -1332,7 +1384,7 @@ async function cmdFind(
   // session, no writes. Run-shaping flags cannot affect a selection, so they
   // are rejected instead of silently ignored (the audit --dry-run precedent).
   if (flags.get("--preview") === true) {
-    for (const shaping of ["--max-rounds", "--max-tokens", "--max-findings", "--verify-concurrency", "--min-confidence", "--fail-on", "--model", "--verify-model", "--angles", "--slices", "--plugins", "--rule", "--background", "--background-file"]) {
+    for (const shaping of ["--max-rounds", "--max-tokens", "--max-findings", "--verify-concurrency", "--min-confidence", "--fail-on", "--model", "--verify-model", "--angles", "--slices", "--plugins", "--rule", "--background", "--background-file", "--resume", "--resume-force"]) {
       if (flags.has(shaping)) {
         throw new UsageError(`find --preview previews the file selection only; ${shaping} shapes a real run`);
       }
@@ -1350,6 +1402,8 @@ async function cmdFind(
   const failOn = (flags.get("--fail-on") as string) ?? "none";
   if (!["P0", "P1", "P2", "P3", "none"].includes(failOn)) throw new UsageError(`invalid --fail-on: ${failOn}`);
   const maxFindings = maxFindingsFlag(flags);
+  // ADR 0029 Part I: what a resumed run cannot take is refused here, before any run row or session exists; whether the run may be continued at all is the supervisor's first act.
+  const resume = resumeFlag(flags);
   const ruleFile = flags.get("--rule");
   if (ruleFile !== undefined && (typeof ruleFile !== "string" || ruleFile.trim() === "")) {
     throw new UsageError("--rule requires a path to a project rule file");
@@ -1375,16 +1429,23 @@ async function cmdFind(
       ...(await parsePluginsFlag(flags)),
       ...(typeof ruleFile === "string" ? { ruleFile } : {}),
       ...(background ? { background } : {}),
+      ...(resume ? { resume } : {}),
       onProgress: (event) => log(`• ${event.message}`),
     });
   } catch (error) {
     // ADR 0010 Part I: a broken rule file is a configuration error (exit 2),
     // not a runtime failure, and it never reaches a model session.
     if (error instanceof ProjectRuleError) throw new UsageError(error.message);
+    // ADR 0029 Part I: a run that cannot be continued — not found, complete,
+    // another input, a live heartbeat, or nothing for it to do — is the
+    // caller's to fix, and nothing was written or started.
+    if (error instanceof ResumeRefusedError) throw new UsageError(error.message);
     throw error;
   }
   const findings = result.findings.map((row) => toFindingView(ctx, row));
   const lowConfidenceFindings = result.lowConfidenceFindings.map((row) => toFindingView(ctx, row));
+  // What continues this run if it stopped with work left (ADR 0029 Part I).
+  const resumeHintLine = resumeHint(result);
 
   if (format === "sarif") {
     emit(
@@ -1410,6 +1471,9 @@ async function cmdFind(
             maxFindings: result.maxFindings,
             maxFindingsMode: result.maxFindings === null ? "unlimited" : "capped",
             transcriptDir: result.transcriptDir ?? null,
+            // ADR 0029 Part I: `resumed` says this output continues an earlier segment, and `limits` is the stop policy every segment of the run ran under — rounds and tokens are cumulative across them.
+            resumed: result.resumed,
+            limits: result.limits,
             // Purely additive (change-mode filter): every pre-filter key keeps its value, plus
             // files[].excluded (always present) and excludedReason (filtered only).
             files: result.changeSet.files.map(changedFileSummary),
@@ -1417,6 +1481,8 @@ async function cmdFind(
           degraded: result.degraded,
           plugins: result.plugins,
           stoppedBecause: result.stoppedBecause,
+          // ADR 0029 Part I: the command that continues this run with the limit that stopped it raised; null when nothing is left to continue.
+          resume: resumeHintLine,
           estimatedTokens: result.estimatedTokens,
           usage: result.usage ?? null,
           usageComplete: result.usageComplete,
@@ -1450,6 +1516,8 @@ async function cmdFind(
         sliceFailures: result.sliceFailures,
         transcriptDir: result.transcriptDir,
         runId: result.runId,
+        resumed: result.resumed,
+        resume: resumeHintLine,
         runVerdict: result.runVerdict,
         minConfidence: result.minConfidence,
         lowConfidenceFindings,
@@ -1476,7 +1544,7 @@ async function cmdSummarize(
   if (flags.has("--format")) {
     throw new UsageError("--format applies to find/audit output; summarize prints text or --json");
   }
-  for (const shaping of ["--max-rounds", "--max-tokens", "--max-findings", "--verify-concurrency", "--min-confidence", "--fail-on", "--verify-model", "--angles", "--slices", "--plugins", "--rule", "--background", "--background-file"]) {
+  for (const shaping of ["--max-rounds", "--max-tokens", "--max-findings", "--verify-concurrency", "--min-confidence", "--fail-on", "--verify-model", "--angles", "--slices", "--plugins", "--rule", "--background", "--background-file", "--resume", "--resume-force"]) {
     if (flags.has(shaping)) {
       throw new UsageError(`${shaping} shapes a find/audit run; summarize runs one session with no such knobs`);
     }

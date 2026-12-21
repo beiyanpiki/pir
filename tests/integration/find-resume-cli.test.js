@@ -1,0 +1,164 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import path from "node:path";
+import { createTempGitRepo, readWholeDiff, submitVerdictWithEvidence } from "../fixtures/helpers.js";
+import { executePirCommand, pinRefsToShas, UsageError } from "../../dist/cli/executor.js";
+import { stripClientFlags } from "../../dist/cli/remote.js";
+import { renderFindResultText } from "../../dist/app/output.js";
+import { resumeHint } from "../../dist/app/find.js";
+
+/**
+ * `pir find --resume <id|latest>` (ADR 0029 Part I) at its real surface: the
+ * CLI flag, what it refuses before a run is touched, the command an
+ * incomplete result prints, and the JSON a consumer reads a resumed run from.
+ */
+
+const USAGE = { inputTokens: 10, outputTokens: 2, totalTokens: 12 };
+
+function seed() {
+  const repo = createTempGitRepo("pir-resume-cli-");
+  repo.write("src/counter.ts", "export const next = (n: number) => n + 1;\n");
+  repo.commit("baseline");
+  repo.write("src/counter.ts", "export const next = (n: number) => n + 2;\n");
+  repo.commit("change");
+  return repo;
+}
+
+/**
+ * A scripted run. `discover` is the segment that starts the run: its reviewer
+ * records three candidates and asks for another round. A resumed segment's
+ * reviewer only finishes — what there was to find was found before.
+ */
+function scripted(discover) {
+  const sessions = [];
+  return {
+    sessions,
+    async createSession(config) {
+      sessions.push(config.systemRole);
+      return {
+        async prompt() {
+          const tool = (name) => {
+            const found = config.tools.find((entry) => entry.name === name);
+            assert.ok(found, `scripted session exposes ${name}`);
+            return found;
+          };
+          if (config.systemRole === "code reviewer") {
+            await readWholeDiff(tool);
+            if (discover) {
+              for (let i = 0; i < 3; i++) {
+                await tool("record_candidate").execute({
+                  title: `Defect ${i}`, claim: `Independent failure ${i}`, trigger: `input path ${i}`,
+                  category: "correctness", severity: "P1",
+                  anchors: [{ path: "src/counter.ts", startLine: 1 }],
+                  evidence: [{ kind: "code", path: "src/counter.ts", startLine: 1, excerpt: "n + 2" }],
+                });
+              }
+              await tool("finish_round").execute({ summary: "Inspected counter changes", nextFocus: ["the counter's callers"], needsMoreRounds: true });
+              return;
+            }
+            await tool("finish_round").execute({ summary: "Inspected counter changes", nextFocus: [], needsMoreRounds: false });
+            return;
+          }
+          await submitVerdictWithEvidence(tool, { verdict: "rejected", rationale: "The caller rules this input out" }, "src/counter.ts");
+        },
+        getLastAssistantText: () => "done",
+        getLastAssistantError: () => undefined,
+        getUsage: () => ({ ...USAGE }),
+        dispose() {},
+      };
+    },
+  };
+}
+
+async function run(repo, argv, factory) {
+  return executePirCommand([...argv, "--cwd", repo.dir, "--no-sync-index"], { dbPath: path.join(repo.dir, "memory.sqlite"), factory });
+}
+
+test("find --resume: an incomplete result prints the command that continues it, and the command continues the same run", async () => {
+  const repo = seed();
+  try {
+    const first = await run(repo, ["find", "--max-rounds", "1"], scripted(true));
+    assert.equal(first.code, 0, "no --fail-on: an incomplete review is reported, not failed");
+    const runId = /run id: ([0-9a-f-]{36})/.exec(first.output)[1];
+    assert.match(first.output, /stopped: max rounds reached \(1\)/);
+    assert.match(first.output, /review incomplete: remaining work or verification errors; this is not a clean review\nresume: pir find --resume [0-9a-f-]{36} --max-rounds 3\n/, "the line that says how to go on sits right under the incomplete verdict");
+
+    // What cannot shape a resumed run is a usage error, and nothing of the run is touched.
+    const usage = (argv, pattern) => assert.rejects(run(repo, argv, scripted(false)), (error) => error instanceof UsageError && pattern.test(error.message));
+    await usage(["find", "--resume-force"], /needs --resume/);
+    await usage(["find", "--preview", "--resume", "latest"], /find --preview previews the file selection only; --resume shapes a real run/);
+    await usage(["find", "--uncommitted", "--resume", "latest"], /--resume continues the run's own range, and --uncommitted starts a review of the working tree — remove one/);
+    await usage(["find", "--resume", "latest", "--angles", "security"], /--resume continues past round 1, the only round --angles and --slices shape — remove them/);
+    await usage(["find", "--resume", "latest", "--slices", "off"], /the only round --angles and --slices shape/);
+    await usage(["audit", "--resume", "latest"], /an audit that stopped cannot be resumed yet/);
+    await usage(["summarize", "--resume", "latest"], /--resume shapes a find\/audit run; summarize runs one session with no such knobs/);
+    await usage(["find", "--resume", "nope"], /unknown run: nope is not a run of this project/);
+    await usage(["find", "--resume", "latest", "--max-rounds", "1"], /has already run 1 round\(s\), and rounds are cumulative across a resume: --max-rounds must be above 1 \(try --max-rounds 3\)/);
+    await assert.rejects(executePirCommand(["find", "--cwd", repo.dir, "--resume"], { dbPath: path.join(repo.dir, "memory.sqlite") }), /missing value for --resume/);
+
+    // Raised: `latest` names the run, and the same run goes on to completion.
+    const second = await run(repo, ["find", "--resume", "latest", "--max-rounds", "3"], scripted(false));
+    assert.equal(second.code, 0);
+    // Round 2 is the discovery the first reviewer asked for; it asks for nothing more, so the run completes there.
+    assert.match(second.output, /round 1: 3 new candidates, 0 confirmed, 3 rejected, 0 uncertain\nround 2: 0 new candidates, 0 confirmed, 0 rejected, 0 uncertain\nstopped: reviewer signaled completion\n/);
+    assert.doesNotMatch(second.output, /resume: |review incomplete/, "nothing is left to continue, so nothing suggests it");
+    assert.match(second.output, new RegExp(`run id: ${runId} \\(continued with --resume; the rounds and usage above are the whole run\\)`));
+
+    // A completed run cannot be continued, with or without force.
+    await usage(["find", "--resume", runId], /is complete: there is nothing to continue, and its findings stand as they are/);
+    await usage(["find", "--resume", runId, "--resume-force", "--max-rounds", "9"], /is complete: there is nothing to continue/);
+    await usage(["find", "--resume", "latest"], /no change review can be resumed in this project/);
+  } finally { repo.cleanup(); }
+});
+
+test("find --resume --json: the envelope says the run was continued and carries the whole run", async () => {
+  const repo = seed();
+  try {
+    const first = JSON.parse((await run(repo, ["find", "--json", "--fail-on", "P2", "--max-rounds", "1"], scripted(true))).output);
+    assert.equal(first.data.incomplete, true);
+    assert.equal(first.data.stoppedBecause, "max rounds reached (1)");
+    assert.equal(first.data.run.resumed, false);
+    assert.equal(first.data.run.rounds.length, 1);
+    assert.deepEqual(first.data.run.limits, { maxRounds: 1, maxTokens: null, maxWallClockMs: null, maxFindings: 10, maxVerificationsPerRound: 8, verifyConcurrency: 1, minConfidence: 0 });
+    assert.equal(first.data.resume, `pir find --resume ${first.data.run.id} --max-rounds 3`);
+    assert.equal(first.data.usage.totalTokens, 4 * USAGE.totalTokens, "one reviewer and three verifiers");
+
+    const second = JSON.parse((await run(repo, ["find", "--json", "--resume", first.data.run.id, "--max-rounds", "3", "--max-findings", "unlimited"], scripted(false))).output);
+    assert.equal(second.data.run.id, first.data.run.id, "one run, one id");
+    assert.equal(second.data.run.resumed, true);
+    assert.equal(second.data.incomplete, false);
+    assert.deepEqual(second.data.run.rounds.map((round) => round.round), [1, 2], "the first segment's round and the resumed segment's, as one run");
+    assert.equal(second.data.run.limits.maxRounds, 3, "raised");
+    assert.equal(second.data.run.limits.maxFindings, null, "raised to unlimited: what the resumed segment ran under is reported");
+    assert.equal(second.data.resume, null);
+    assert.equal(second.data.usage.totalTokens, 5 * USAGE.totalTokens, "every segment's sessions, together");
+    assert.equal(second.data.findings.length, 3, "every finding of the run, each written once");
+  } finally { repo.cleanup(); }
+});
+
+test("find --resume: remotely, the flags travel as sent and name no range of their own", () => {
+  assert.deepEqual(stripClientFlags(["find", "--resume", "abc", "--resume-force", "--max-rounds", "18", "--server", "https://pir.example", "--local"]), ["find", "--resume", "abc", "--resume-force", "--max-rounds", "18"]);
+  // The client pins only the range flags it was given: a resume that names none arrives naming none, and the server's run supplies its own.
+  assert.deepEqual(pinRefsToShas(["find", "--resume", "abc"], { base: "b1", head: "h1" }), ["find", "--resume", "abc"]);
+  assert.deepEqual(pinRefsToShas(["find", "--resume", "abc", "--head", "main"], { base: "b1", head: "h1" }), ["find", "--resume", "abc", "--head", "h1"]);
+});
+
+test("the text report and the resume hint name only the limit that stopped the run", () => {
+  const base = { degraded: false, rounds: [{ round: 12, fresh: 0, confirmed: 0, rejected: 0, uncertain: 0 }], findings: [], stoppedBecause: "max rounds reached (12)", incomplete: true, pendingCandidates: 4 };
+  const text = renderFindResultText({ ...base, runId: "run-1", resume: "pir find --resume run-1 --max-rounds 18" });
+  assert.match(text, /review incomplete: remaining work or verification errors; this is not a clean review\nresume: pir find --resume run-1 --max-rounds 18\n/);
+  assert.match(text, /\nrun id: run-1\n/);
+  const resumed = renderFindResultText({ ...base, stoppedBecause: "reviewer signaled completion", incomplete: false, pendingCandidates: 0, runId: "run-1", resumed: true });
+  assert.match(resumed, /\nrun id: run-1 \(continued with --resume; the rounds and usage above are the whole run\)\n/);
+  assert.doesNotMatch(resumed, /resume: /);
+
+  const outcome = (over = {}) => ({ runId: "run-1", incomplete: true, stoppedBecause: "max rounds reached (12)", rounds: new Array(12).fill({}), limits: { maxRounds: 12, maxTokens: null, maxWallClockMs: null, maxFindings: 10, maxVerificationsPerRound: 8, verifyConcurrency: 1, minConfidence: 0 }, estimatedTokens: 85_000_000, usageComplete: true, findings: [], ...over });
+  assert.equal(resumeHint(outcome()), "pir find --resume run-1 --max-rounds 18");
+  assert.equal(resumeHint(outcome({ stoppedBecause: "token budget exhausted (100000000 tokens)", limits: { ...outcome().limits, maxTokens: 100_000_000 } })), "pir find --resume run-1 --max-tokens 150000000");
+  assert.equal(resumeHint(outcome({ stoppedBecause: "max findings reached (10)" })), "pir find --resume run-1 --max-findings 20");
+  assert.equal(resumeHint(outcome({ stoppedBecause: "converged: no new information in the last rounds", rounds: new Array(5).fill({}) })), "pir find --resume run-1", "nothing to raise, so nothing is raised");
+  // At its round cap, a run needs the rounds whatever else stopped it: the loop would refuse it there first.
+  assert.equal(resumeHint(outcome({ stoppedBecause: "converged: no new information in the last rounds" })), "pir find --resume run-1 --max-rounds 18");
+  assert.equal(resumeHint(outcome({ incomplete: false, stoppedBecause: "reviewer signaled completion" })), null);
+  assert.equal(resumeHint(outcome({ stoppedBecause: "reviewer signaled completion" })), null, "a run whose reviewer finished is not continued by raising anything");
+});

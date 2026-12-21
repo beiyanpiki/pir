@@ -1,4 +1,5 @@
 import { findIssues, type FindEvent, type FindOutcome, type FindOptions } from "../core/supervisor.js";
+import { resumeCommand, suggestResumeLimits } from "../core/resume.js";
 import type { FindingRow } from "../memory/finding-store.js";
 import type { MemoryMatch } from "../findings/types.js";
 import type { AppContext } from "./context.js";
@@ -6,6 +7,28 @@ import type { AppContext } from "./context.js";
 export interface FindServiceResult extends FindOutcome {
   projectId: string;
   degraded: boolean;
+}
+
+/**
+ * The command that continues an incomplete run (ADR 0029 Part I), for the
+ * text report and the JSON envelope: the run's id, and only the limit that
+ * stopped it, raised. Null when nothing is left to continue — a complete run,
+ * or one whose reviewer signaled completion, since what such a run left
+ * unfinished is not work a resume can pick up.
+ */
+export function resumeHint(
+  result: Pick<FindServiceResult, "runId" | "incomplete" | "stoppedBecause" | "rounds" | "limits" | "estimatedTokens" | "usageComplete" | "findings">,
+): string | null {
+  if (!result.incomplete || result.stoppedBecause === "reviewer signaled completion") return null;
+  return resumeCommand(result.runId, suggestResumeLimits({
+    mode: "change",
+    stoppedBecause: result.stoppedBecause === "completed" ? null : result.stoppedBecause,
+    roundsUsed: result.rounds.length,
+    limits: result.limits,
+    tokensSpent: result.estimatedTokens,
+    usageComplete: result.usageComplete,
+    reported: result.findings.filter((row) => row.status === "confirmed" || row.status === "uncertain").length,
+  }), "change");
 }
 
 /**
