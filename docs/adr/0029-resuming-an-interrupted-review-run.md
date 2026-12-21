@@ -99,9 +99,14 @@ that would stop at once is refused with the loop's own reason and the limit
 that moves it: *has already run 12 round(s) … `--max-rounds` must be above
 12 (try `--max-rounds` 18)*, or *has already spent ~85.0M tokens …
 `--max-tokens` must be above that or unlimited*. A run that stopped by its
-reviewer's completion is refused the same way: what it left unfinished — a
-verifier error, a failed slice — is not work a resume picks up, and its
-checkpoint is written not resumable, so `latest` does not name it either. The
+reviewer's completion is refused the same way when nothing is left: what it
+left unfinished — a verifier error, a failed slice — is not work a resume
+picks up, and with an empty queue and a read diff its checkpoint is written
+not resumable, so `latest` does not name it either. Diff no session has read
+is work: the loop's next step for an empty queue is a coverage pass (ADR
+0025), and a run whose ceiling refused it is written resumable and prints
+the command that raises the ceiling — the reviewer's completion outranks the
+ceiling as the stop reason, so the reason alone would not say so. The
 convergence counter starts over at every resume, not only for a run that
 stopped as converged: the operator asked to go on, and a run stopped at its
 round cap after two dry rounds would otherwise be refused on the first
@@ -133,7 +138,9 @@ candidate that already has its row keeps it: the verdict updates that row
 in place, under the same display id, so no finding of a resumed run is
 written twice. A row that already carries a verdict is returned untouched —
 what the user decided about it between two segments, with `pir feedback`, is
-the user's, and this segment's verdict would be the same one. The resumed
+the user's, and this segment's verdict would be the same one. The restored
+verdict takes the row's status, so the run's verdict, its counts and the
+cap read what the report shows. The resumed
 discovery round receives the carry-over the stopped round produced: its
 summary, its focus and the verifier's code-only feedback.
 
@@ -144,8 +151,10 @@ the manifest carries the same list. Rounds, usage and duration in the
 report, the JSON envelope and `run.json` are the whole run's, every segment
 together. The JSON envelope adds `run.resumed`, `run.limits` and `resume` —
 the command that continues an incomplete run with the limit that stopped it
-raised — and the text report prints the same command as a `resume:` line
-under the incomplete verdict. Exit codes do not change: an incomplete run is
+raised and, where the run started with one, the same `--rule` or
+`--background` (decision 2: they are kept as hashes and cannot be inherited)
+— and the text report prints the same command as a `resume:` line under the
+incomplete verdict. Exit codes do not change: an incomplete run is
 still incomplete, and still exits 3 under `--fail-on`.
 
 **8. The non-resume path is unchanged.** Stdout, exit codes and the order

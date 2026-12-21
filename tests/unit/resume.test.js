@@ -8,6 +8,7 @@ import {
   resolveResume,
   ResumeRefusedError,
   resumeCommand,
+  shellQuote,
   suggestResumeLimits,
   wouldStopMessage,
 } from "../../dist/core/resume.js";
@@ -125,6 +126,26 @@ test("suggestResumeLimits: the ceiling that stopped the run is raised halfway ag
   assert.deepEqual(suggestResumeLimits({ ...base, roundsUsed: 3, stoppedBecause: "wall-clock budget exhausted (600s)" }), {});
   assert.deepEqual(suggestResumeLimits({ ...base, stoppedBecause: "wall-clock budget exhausted (600s)" }), { maxRounds: 18 });
   assert.deepEqual(suggestResumeLimits({ ...base, mode: "audit", limits: limits({ maxRounds: null }), stoppedBecause: "wall-clock budget exhausted (600s)" }), {});
+});
+
+test("suggestResumeLimits: a spent token ceiling is raised whatever the stop reason says; a reviewer's completion needs no rounds", () => {
+  const base = { mode: "change", roundsUsed: 2, tokensSpent: 24, usageComplete: true, reported: 0, limits: limits({ maxRounds: 2, maxTokens: 20 }) };
+  // Completion outranks the ceiling as the loop's reason, and the ceiling is what refused the coverage pass the run still owes (dogfood F-276).
+  assert.deepEqual(suggestResumeLimits({ ...base, stoppedBecause: "reviewer signaled completion" }), { maxTokens: 36 }, "no rounds: a coverage pass bypasses the round limit");
+  assert.deepEqual(suggestResumeLimits({ ...base, stoppedBecause: "max findings reached (10)", limits: limits({ maxRounds: 2, maxTokens: 20, maxFindings: 10 }), reported: 10 }), { maxFindings: 20, maxTokens: 36 }, "the cap that stopped it, and the ceiling that refuses what follows");
+  assert.deepEqual(suggestResumeLimits({ ...base, tokensSpent: 19, stoppedBecause: "reviewer signaled completion" }), {}, "a ceiling not spent raises nothing");
+  assert.match(
+    wouldStopMessage(RUN, "reviewer signaled completion", { ...base, stoppedBecause: "reviewer signaled completion" }),
+    /^run 11111111-1111-4111-8111-111111111111 stopped because reviewer signaled completion with its token ceiling spent and diff still unread: the coverage pass a resume would run needs --max-tokens above 24 tokens or unlimited \(try --max-tokens 36\)$/,
+  );
+});
+
+test("resumeCommand: what a resume cannot inherit is repeated, quoted for a shell (dogfood F-274)", () => {
+  assert.equal(resumeCommand(RUN, { maxRounds: 18 }, "change", { rule: "docs/review-rules.md", background: "Focus on the payment flow's error paths" }),
+    `pir find --resume ${RUN} --max-rounds 18 --rule 'docs/review-rules.md' --background 'Focus on the payment flow'\\''s error paths'`);
+  assert.equal(resumeCommand(RUN, {}, "change", { backgroundFile: "context/billing.md" }), `pir find --resume ${RUN} --background-file 'context/billing.md'`);
+  assert.equal(shellQuote("plain path.md"), "'plain path.md'");
+  assert.equal(shellQuote("it's"), "'it'\\''s'", "an embedded quote is closed, escaped and reopened");
 });
 
 test("resumeCommand: the command an incomplete result prints", () => {

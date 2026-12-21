@@ -290,8 +290,16 @@ export function suggestResumeLimits(standing: ResumeStanding): ResumeOverrides {
     suggested.maxTokens = standing.limits.maxTokens === null ? null : Math.ceil(Math.max(standing.tokensSpent, standing.limits.maxTokens) * 1.5);
   } else if (reason.startsWith("max findings reached")) {
     suggested.maxFindings = (standing.limits.maxFindings ?? 10) + 10;
-  } else if (standing.mode === "change" && standing.limits.maxRounds !== null && standing.roundsUsed >= standing.limits.maxRounds) {
+  } else if (reason !== "reviewer signaled completion" && standing.mode === "change" && standing.limits.maxRounds !== null && standing.roundsUsed >= standing.limits.maxRounds) {
+    // A reviewer's completion leaves no round to run — what may follow is a coverage pass, which bypasses the round limit.
     suggested.maxRounds = raiseRounds(standing.limits.maxRounds);
+  }
+  // A run that stopped by its reviewer's completion with its token ceiling spent
+  // still owes a coverage pass the ceiling refused (ADR 0025): what lets the
+  // resume deliver it is a higher ceiling, whatever the stop reason says
+  // (dogfood F-276).
+  if (suggested.maxTokens === undefined && standing.limits.maxTokens !== null && standing.tokensSpent >= standing.limits.maxTokens) {
+    suggested.maxTokens = Math.ceil(Math.max(standing.tokensSpent, standing.limits.maxTokens) * 1.5);
   }
   return suggested;
 }
@@ -300,13 +308,35 @@ function raiseRounds(limit: number): number {
   return limit + Math.max(2, Math.ceil(limit / 2));
 }
 
-/** The command that continues a run with the given limits raised — what an incomplete result prints and a refused preflight suggests. */
-export function resumeCommand(runId: string, suggested: ResumeOverrides, mode: "change" | "audit"): string {
+/**
+ * Inputs a resume cannot inherit, so the command has to repeat (ADR 0029
+ * decision 2): the checkpoint keeps a project rule file and a user background
+ * as hashes only, so a run started with either needs the same flag again.
+ */
+export interface ResumeAgain {
+  /** The `--rule` path the run started with. */
+  rule?: string;
+  /** The `--background-file` path the run started with. */
+  backgroundFile?: string;
+  /** The `--background` text the run started with. */
+  background?: string;
+}
+
+/** The command that continues a run with the given limits raised — what an incomplete result prints and a refused preflight suggests — repeating what the run cannot inherit. */
+export function resumeCommand(runId: string, suggested: ResumeOverrides, mode: "change" | "audit", again: ResumeAgain = {}): string {
   const parts = [`pir ${commandOf(mode)}`, "--resume", runId];
   if (suggested.maxRounds !== undefined) parts.push("--max-rounds", String(suggested.maxRounds));
   if (suggested.maxTokens !== undefined) parts.push("--max-tokens", suggested.maxTokens === null ? "unlimited" : String(suggested.maxTokens));
   if (suggested.maxFindings !== undefined) parts.push("--max-findings", suggested.maxFindings === null ? "unlimited" : String(suggested.maxFindings));
+  if (again.rule !== undefined) parts.push("--rule", shellQuote(again.rule));
+  if (again.backgroundFile !== undefined) parts.push("--background-file", shellQuote(again.backgroundFile));
+  else if (again.background !== undefined) parts.push("--background", shellQuote(again.background));
   return parts.join(" ");
+}
+
+/** A value the way a POSIX shell reads it literally: in single quotes, an embedded quote closed, escaped and reopened. */
+export function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
 /** A token count the way an operator reads one — `85.0M`, `430.0K`, `912` — with `~` in front while any session's usage is an estimate. */
@@ -338,6 +368,10 @@ export function wouldStopMessage(runId: string, reason: string, standing: Resume
   }
   if (reason.startsWith("converged")) {
     return `run ${runId} converged — its last rounds brought nothing new — and no limit lifts that; start a new run to review the change again`;
+  }
+  // Completion with the queue empty and the ceiling spent: the resume would run the coverage pass the ceiling refused, so the ceiling is what moves it.
+  if (suggested.maxTokens !== undefined && standing.limits.maxTokens !== null && standing.tokensSpent >= standing.limits.maxTokens) {
+    return `run ${runId} stopped because ${reason} with its token ceiling spent and diff still unread: the coverage pass a resume would run needs --max-tokens above ${tokens} or unlimited (try --max-tokens ${suggested.maxTokens === null ? "unlimited" : suggested.maxTokens})`;
   }
   return `run ${runId} has nothing a resume can continue: it stopped because ${reason}, and no limit lifts that`;
 }

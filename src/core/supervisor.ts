@@ -1003,6 +1003,17 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
   const state = loop
     ? restoreReviewState(base, head, maxRounds, loop.review, loop.known, loop.pending, loop.verified)
     : createReviewState(base, head, maxRounds);
+  // A row an earlier segment wrote may have been decided by the user since
+  // (`pir feedback` between two segments). The restored verdict takes the
+  // row's status, so the counts, the verdict and the cap read what the report
+  // shows (dogfood F-275); the row itself is never rewritten.
+  if (loop) {
+    for (const finding of state.verified) {
+      const row = finding.rowId === undefined ? null : deps.memory.findings.get(finding.rowId);
+      // The row's status is a finding lifecycle's own: a decision or a fix, since the segment verified it.
+      if (row && row.status !== "candidate") finding.status = row.status as VerifiedFinding["status"];
+    }
+  }
   const transcriptDir = transcriptsEnabled() ? runTranscriptDir(deps.memory.store.dbPath, run.id) : undefined;
   // A resumed run reports the whole run: its first segment's start, and the time every segment was active.
   const startedAtMs = resume ? resume.checkpoint.startedAt : Date.now();
@@ -1589,14 +1600,16 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
   accountSliceFailures();
   const incomplete = state.pending.length > 0 || errors.verificationErrors > 0 ||
     (needsReview && state.stoppedBecause !== "reviewer signaled completion") || sliceFailures.length > 0;
-  // A resume continues a run only when there is work it can pick up: discovery
-  // still open, or candidates queued (ADR 0029). A run whose reviewer signaled
-  // completion with an empty queue has nothing — what may still make it
-  // incomplete (a verifier error, a failed slice) is not work a resume picks
-  // up — however it stopped: the findings cap is checked before completion, so
-  // such a run can stop as "max findings reached" — and the preflight would
-  // stop it at once.
-  const resumable = incomplete && (needsReview || state.pending.length > 0);
+  // A resume continues a run only when there is work it can pick up (ADR
+  // 0029): discovery still open, candidates queued, or diff no session has
+  // read — a coverage pass is the loop's next step for an empty queue once
+  // the ceiling that refused it is raised, and the cap, completion and budget
+  // are all checked ahead of it (dogfood F-276). What may still make such a
+  // run incomplete — a verifier error, a failed slice — is not work a resume
+  // picks up: with the queue empty, the reviewer done and the diff read,
+  // there is nothing, and the preflight would stop it at once.
+  const resumable = incomplete && (needsReview || state.pending.length > 0 ||
+    (state.pending.length === 0 && changeCoverage.nextCoveragePass({ maxChars: COVERAGE_PASS_MAX_CHARS, maxHunks: COVERAGE_PASS_MAX_HUNKS }) !== null));
   // The finding rows, the run row and the checkpoint land in one commit: a
   // resume that found the rows without the checkpoint that names them would
   // write the findings twice.

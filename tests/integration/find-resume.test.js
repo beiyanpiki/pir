@@ -5,6 +5,7 @@ import { createTempGitRepo, readWholeDiff, submitVerdictWithEvidence } from "../
 import { createAppContext } from "../../dist/app/context.js";
 import { findIssues } from "../../dist/core/supervisor.js";
 import { ResumeRefusedError, RESUME_HEARTBEAT_STALE_MS } from "../../dist/core/resume.js";
+import { resumeHint } from "../../dist/app/find.js";
 import { resolveUserBackground } from "../../dist/core/user-background.js";
 
 /**
@@ -33,9 +34,10 @@ async function fixture(prefix = "pir-resume-") {
 /**
  * A session factory over two scripts. `sessions` is every session the run
  * started, `prompts` every prompt by role — what tells a resumed segment
- * from the one it continued.
+ * from the one it continued. A reviewer reads the diff before its script,
+ * so no test here is about coverage — unless `readDiff` says otherwise.
  */
-function factory(reviewer, verifier) {
+function factory(reviewer, verifier, readDiff = true) {
   const sessions = [];
   const prompts = [];
   return {
@@ -50,7 +52,7 @@ function factory(reviewer, verifier) {
             assert.ok(found, `missing tool ${name}`);
             return found;
           };
-          if (config.systemRole === "code reviewer") await readWholeDiff(tools);
+          if (config.systemRole === "code reviewer" && readDiff) await readWholeDiff(tools);
           prompts.push({ role: config.systemRole, text });
           await (config.systemRole === "code reviewer" ? reviewer : verifier)(tools, text, config);
         },
@@ -195,6 +197,13 @@ test("resume: a verified row stands as the user left it between two segments", a
     assert.equal(row.updatedAt, decided.updatedAt, "the resumed run did not so much as touch the row");
     assert.equal(after.findings.find((finding) => finding.id === confirmed.id).status, "expected", "and reports it as it stands");
     assert.equal(f.ctx.memory.findings.list().length, 2, "and wrote nothing beside it");
+    // The report reads what its rows say (dogfood F-275): the verdict, the run's counts and the cap follow the user's decision, as a fresh run's would had its verifier matched it.
+    assert.equal(before.runVerdict, "incorrect");
+    assert.equal(after.runVerdict, "correct", "nothing confirmed stands");
+    const runRow = f.ctx.memory.findings.runById(after.runId);
+    assert.equal(runRow.confirmed, 0);
+    assert.equal(runRow.rejected, 1);
+    assert.equal(resumeHint(after), null);
   } finally { f.cleanup(); }
 });
 
@@ -255,6 +264,45 @@ test("resume: a run that would stop where it stands is refused before any sessio
     assert.equal(byLatest.runId, stoppedAgain.runId);
     await assert.rejects(findIssues({ ...g.ctx, factory: idleToo, options: { resume: { selector: "not-a-run" } } }), refused(/unknown run: not-a-run is not a run of this project/));
   } finally { g.cleanup(); }
+});
+
+test("resume: a run stopped by its reviewer's completion with diff still unread is resumable — its resume delivers the coverage pass the ceiling refused (dogfood F-276)", async () => {
+  const f = await fixture();
+  // The first segment's reviewer reads none of the diff and asks for no more rounds; its verifier errors; the token ceiling then refuses the coverage pass.
+  const first = factory(async (tools) => { await record(tools, 0); await finish(tools); }, async (tools) => {
+    await submitVerdictWithEvidence(tools, { verdict: "uncertain", rationale: "The provider cut the response short", uncertaintyReason: "provider-error" }, "src/counter.ts");
+  }, false);
+  const idle = idleFactory();
+  try {
+    const before = await findIssues({ ...f.ctx, factory: first, options: { maxTokens: 20 } });
+    assert.equal(before.stoppedBecause, "reviewer signaled completion", "completion outranks the ceiling as the loop's reason");
+    assert.equal(before.incomplete, true, "the verifier error");
+    assert.equal(before.resumable, true, "diff no session has read is work a resume picks up");
+    assert.equal(f.ctx.memory.checkpoints.load(before.runId).resumable, true);
+    assert.equal(f.ctx.memory.checkpoints.latestResumableRunId("change"), before.runId);
+    // The command the result prints names the ceiling, though the stop reason does not.
+    assert.equal(resumeHint(before), `pir find --resume ${before.runId} --max-tokens 36`);
+    // Under the spent ceiling the preflight refuses, and says what moves it.
+    await assert.rejects(
+      findIssues({ ...f.ctx, factory: idle, options: { resume: { selector: before.runId } } }),
+      refused(/stopped because reviewer signaled completion with its token ceiling spent and diff still unread: the coverage pass a resume would run needs --max-tokens above 24 tokens or unlimited \(try --max-tokens 36\)$/),
+    );
+    assert.equal(idle.sessions.length, 0);
+    // Raised: the resumed segment's one round is the coverage pass — its reviewer reads the delivered region at head, finds nothing; with the diff read, nothing is left to continue.
+    const second = factory(async (tools) => {
+      await tools("read_code").execute({ path: "src/counter.ts", revision: "head" });
+      await finish(tools);
+    }, reject);
+    const after = await findIssues({ ...f.ctx, factory: second, options: { maxTokens: 100, resume: { selector: before.runId } } });
+    assert.equal(after.runId, before.runId);
+    assert.equal(after.resumed, true);
+    assert.equal(second.sessions.length, 1, "one reviewer session: the coverage pass");
+    assert.equal(after.rounds.filter((round) => round.coveragePass).length, 1);
+    assert.equal(after.incomplete, true, "the verifier error is still the run's");
+    assert.equal(after.resumable, false, "nothing is left: the queue is empty, the reviewer is done and the diff is read");
+    assert.equal(resumeHint(after), null);
+    await assert.rejects(findIssues({ ...f.ctx, factory: idle, options: { maxTokens: 500, resume: { selector: before.runId } } }), refused(/has nothing a resume can continue: its reviewer signaled completion, and what it left unfinished/));
+  } finally { f.cleanup(); }
 });
 
 test("resume: the run's inputs are the run's own — another range, model, pack set or background is refused before any session", async () => {

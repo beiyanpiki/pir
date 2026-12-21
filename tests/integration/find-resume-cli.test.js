@@ -164,3 +164,48 @@ test("the text report and the resume hint name only the limit that stopped the r
   // The findings cap is checked before completion: a capped run whose queue drained and whose reviewer had signaled completion has nothing a resume picks up, however it is incomplete.
   assert.equal(resumeHint(outcome({ resumable: false, stoppedBecause: "max findings reached (10)" })), null, "no command is printed for a run the preflight would refuse (dogfood F-269)");
 });
+
+/** Split a command line the way a POSIX shell reads it: whitespace outside single quotes separates words, and `'\''` is an embedded quote. */
+function shellWords(line) {
+  const words = [];
+  let current = "";
+  let quoted = false;
+  for (let i = 0; i < line.length; i++) {
+    const char = line[i];
+    if (quoted) {
+      if (char === "'") quoted = false;
+      else if (char === "\\" && line[i + 1] === "'") current += line[++i];
+      else current += char;
+    } else if (char === "'") quoted = true;
+    else if (char === "\\") current += line[++i];
+    else if (/\s/.test(char)) {
+      if (current !== "") words.push(current);
+      current = "";
+    } else current += char;
+  }
+  if (current !== "") words.push(current);
+  return words;
+}
+
+test("find --resume: the printed command repeats a --background the run started with, and continues the run as printed (dogfood F-274)", async () => {
+  const repo = seed();
+  const background = "The checkout is 'being' migrated";
+  try {
+    const first = await run(repo, ["find", "--max-rounds", "1", "--background", background], scripted(true));
+    assert.equal(first.code, 0);
+    const printed = /^resume: (.+)$/m.exec(first.output)[1];
+    const runId = /run id: ([0-9a-f-]{36})/.exec(first.output)[1];
+    assert.equal(printed, `pir find --resume ${runId} --max-rounds 3 --background 'The checkout is '\\''being'\\'' migrated'`, "the checkpoint keeps the background as a hash, so the command carries the text again, quoted for a shell");
+
+    // Without it the resume is refused — the run cannot inherit what was never kept.
+    await assert.rejects(run(repo, ["find", "--resume", "latest", "--max-rounds", "3"], scripted(false)), (error) => error instanceof UsageError && /user background: the run started with one/.test(error.message));
+
+    // As printed, it continues the same run.
+    const [program, ...argv] = shellWords(printed);
+    assert.equal(program, "pir");
+    const second = await run(repo, argv, scripted(false));
+    assert.equal(second.code, 0);
+    assert.match(second.output, /stopped: reviewer signaled completion/);
+    assert.match(second.output, new RegExp(`run id: ${runId} \\(continued with --resume`));
+  } finally { repo.cleanup(); }
+});

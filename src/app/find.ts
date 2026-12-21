@@ -1,5 +1,5 @@
 import { findIssues, type FindEvent, type FindOutcome, type FindOptions } from "../core/supervisor.js";
-import { resumeCommand, suggestResumeLimits } from "../core/resume.js";
+import { resumeCommand, suggestResumeLimits, type ResumeAgain } from "../core/resume.js";
 import type { FindingRow } from "../memory/finding-store.js";
 import type { MemoryMatch } from "../findings/types.js";
 import type { AppContext } from "./context.js";
@@ -11,15 +11,19 @@ export interface FindServiceResult extends FindOutcome {
 
 /**
  * The command that continues an incomplete run (ADR 0029 Part I), for the
- * text report and the JSON envelope: the run's id, and only the limit that
- * stopped it, raised. Null when nothing is left to continue — a complete run,
- * or one a resume would refuse: the supervisor's `resumable` is the
- * preflight's own rule (discovery open or candidates queued), so a run whose
- * reviewer signaled completion with an empty queue prints no command,
+ * text report and the JSON envelope: the run's id, only the limit that
+ * stopped it raised, and — from `again` — the inputs a resume cannot
+ * inherit: the `--rule` path and the user background the run started with,
+ * which the checkpoint keeps as hashes. Null when nothing is left to
+ * continue — a complete run, or one a resume would refuse: the supervisor's
+ * `resumable` is the preflight's own rule (discovery open, candidates
+ * queued, or diff still unread), so a run whose reviewer signaled
+ * completion with an empty queue and a read diff prints no command,
  * whatever stopped it.
  */
 export function resumeHint(
   result: Pick<FindServiceResult, "runId" | "incomplete" | "resumable" | "stoppedBecause" | "rounds" | "limits" | "estimatedTokens" | "usageComplete" | "findings">,
+  again: ResumeAgain = {},
 ): string | null {
   if (!result.incomplete || !result.resumable) return null;
   return resumeCommand(result.runId, suggestResumeLimits({
@@ -30,7 +34,7 @@ export function resumeHint(
     tokensSpent: result.estimatedTokens,
     usageComplete: result.usageComplete,
     reported: result.findings.filter((row) => row.status === "confirmed" || row.status === "uncertain").length,
-  }), "change");
+  }), "change", again);
 }
 
 /**

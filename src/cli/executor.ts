@@ -117,18 +117,21 @@ Usage:
   --resume <id|latest>
                       continue a stopped or interrupted change review under
                       its own run id instead of starting over (ADR 0029).
-                      The run keeps the range, model, language packs, project
-                      rules and user background it started with — a flag that
-                      names another one is a usage error — and the rounds and
-                      tokens already spent count against --max-rounds and
-                      --max-tokens: raise the limit that stopped the run,
-                      every other limit is inherited. \`latest\` is the
-                      project's most recent run that can be continued now
-                      (a live-looking run is skipped, and one whose reviewer
-                      signaled completion). Refused (exit 2):
-                      a completed run, a run whose reviewer signaled
-                      completion, a run without a checkpoint, one whose
-                      heartbeat looks live, or one that would stop at once.
+                      The run keeps the range, model and language packs it
+                      started with — a flag that names another one is a usage
+                      error — and the rounds and tokens already spent count
+                      against --max-rounds and --max-tokens: raise the limit
+                      that stopped the run, every other limit is inherited. A
+                      --rule or --background the run started with is kept only
+                      as a hash, so pass the same one again — the resume:
+                      line an incomplete result prints repeats it. \`latest\`
+                      is the project's most recent run that can be continued
+                      now (a live-looking run is skipped, and one with nothing
+                      left: its reviewer signaled completion, no candidate is
+                      queued and the diff is read). Refused (exit 2):
+                      a completed run, a run with nothing left to continue, a
+                      run without a checkpoint, one whose heartbeat looks
+                      live, or one that would stop at once.
                       Cannot be combined with --uncommitted, --angles or
                       --slices — round 1 is over. Remote: forwarded as sent;
                       the server continues the run from its own memory and
@@ -1447,8 +1450,12 @@ async function cmdFind(
   }
   const findings = result.findings.map((row) => toFindingView(ctx, row));
   const lowConfidenceFindings = result.lowConfidenceFindings.map((row) => toFindingView(ctx, row));
-  // What continues this run if it stopped with work left (ADR 0029 Part I).
-  const resumeHintLine = resumeHint(result);
+  // What continues this run if it stopped with work left (ADR 0029 Part I): the limit raised, and a --rule or --background the run started with repeated — the checkpoint keeps them as hashes, so a resume needs the flag again.
+  const resumeHintLine = resumeHint(result, {
+    ...(typeof ruleFile === "string" ? { rule: ruleFile } : {}),
+    ...(typeof flags.get("--background-file") === "string" ? { backgroundFile: flags.get("--background-file") as string } : {}),
+    ...(typeof flags.get("--background") === "string" && typeof flags.get("--background-file") !== "string" ? { background: flags.get("--background") as string } : {}),
+  });
 
   if (format === "sarif") {
     emit(
