@@ -513,11 +513,43 @@ test("resume: a queued candidate the user decided between two segments is not ve
     assert.equal(f.ctx.memory.findings.list().length, 1, "and wrote nothing beside it");
     assert.equal(after.runVerdict, "correct", "the run's verdict reads what its rows show: nothing confirmed, nothing queued");
     assert.equal(after.incomplete, false);
-    // The session that recorded it still names it: the first segment's transcript keeps the id map of a candidate the user decided against (dogfood F-322).
-    const recorded = f.ctx.memory.checkpoints.load(after.runId).checkpoint.sessions.filter((session) => session.sessionKind === "reviewer");
-    assert.ok(recorded.length >= 1, "the first segment's reviewer session is among the run's");
-    assert.ok(recorded.some((session) => (session.findingIdMap ?? []).some((entry) => entry.to === queued.displayId)), `a session that recorded ${queued.displayId} maps an id to it`);
   } finally { f.cleanup(); }
+});
+
+test("resume: a queued candidate the user decided against keeps its id in the transcript of the segment that recorded it — the resumed segment's remap over the same round does not drop it (dogfood F-322)", async () => {
+  const f = await fixture();
+  // Round 1 records two candidates and asks for another round: one verification a round confirms the first, and the round limit stops the run with the second queued.
+  const first = factory(async (tools) => { await record(tools, 0); await record(tools, 1); await finish(tools, ["the counter's callers"]); }, async (tools) => {
+    await submitVerdictWithEvidence(tools, { verdict: "confirmed", rationale: "The arithmetic is wrong at src/counter.ts:1" }, "src/counter.ts");
+  });
+  const second = factory(async (tools) => { await finish(tools); }, reject);
+  // A transcript's id map is kept only when transcripts are — whatever the shell that runs the tests says.
+  const savedTranscripts = process.env.PIR_TRANSCRIPTS;
+  process.env.PIR_TRANSCRIPTS = "1";
+  try {
+    const before = await findIssues({ ...f.ctx, factory: first, options: { maxRounds: 1, maxVerificationsPerRound: 1 } });
+    assert.equal(before.stoppedBecause, "max rounds reached (1)");
+    assert.equal(before.findings.length, 1, "one candidate verified");
+    const confirmedId = before.findings[0].displayId;
+    assert.equal(before.pendingCandidates, 1);
+    const queued = f.ctx.memory.findings.list({ status: "candidate" })[0];
+    assert.ok(queued, "the other is queued, its row written as a candidate");
+    const roundOneRef = (runId) => f.ctx.memory.checkpoints.load(runId).checkpoint.sessions.find((session) => session.sessionKind === "reviewer" && session.round === 1);
+    const mappedTo = (runId) => (roundOneRef(runId)?.findingIdMap ?? []).map((entry) => entry.to);
+    assert.ok(roundOneRef(before.runId), "the round's reviewer session is among the run's");
+    assert.deepEqual(new Set(mappedTo(before.runId)), new Set([confirmedId, queued.displayId]), "and its transcript maps an id to each candidate it recorded");
+    // Between the segments the user decides the queued candidate is expected (`pir feedback F-N expected`); its row is the record of that.
+    f.ctx.memory.findings.updateStatus(queued.id, "expected");
+
+    const after = await findIssues({ ...f.ctx, factory: second, options: { maxRounds: 2, resume: { selector: before.runId } } });
+    assert.equal(after.resumed, true);
+    assert.equal(after.findings.some((finding) => finding.id === queued.id), false, "the report leaves the decided candidate out");
+    // The resumed segment writes the run down again, and remaps the round's transcript over the findings it still reports — the confirmed one. The session's map keeps the decided candidate's id.
+    assert.deepEqual(new Set(mappedTo(after.runId)), new Set([confirmedId, queued.displayId]), `the first segment's transcript still maps an id to ${queued.displayId}`);
+  } finally {
+    if (savedTranscripts === undefined) delete process.env.PIR_TRANSCRIPTS; else process.env.PIR_TRANSCRIPTS = savedTranscripts;
+    f.cleanup();
+  }
 });
 
 test("resume: a queued candidate the user confirmed between two segments is the report's as confirmed, and is not verified again (dogfood F-314)", async () => {
