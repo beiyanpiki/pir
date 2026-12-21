@@ -29,7 +29,7 @@ and [`docs/for-llm.md`](../for-llm.md).
 | [0028](0028-session-retries-for-transient-provider-errors.md) | Session retries for transient provider errors | accepted |
 | [0029](0029-resuming-an-interrupted-review-run.md) | Resuming an interrupted review run — the checkpoint, identity and cumulative limits of `--resume` | accepted; Part I (find) and Part II (audit) delivered |
 
-New records take the next unused number — currently **0029**. Numbers are
+New records take the next unused number — currently **0030**. Numbers are
 never reused: a superseded decision is marked as such in its own file and
 linked from the replacement, and a rejected one stays with its revisit
 conditions.
