@@ -149,7 +149,9 @@ export function RunDetailPage() {
       ? (coverage.data.summary.hunksTotal > 0 ? Math.round((coverage.data.summary.hunksCovered / coverage.data.summary.hunksTotal) * 100) : null)
       : (coverage.data.summary.filesInScope > 0 ? Math.round((coverage.data.summary.filesReviewed / coverage.data.summary.filesInScope) * 100) : null)
     : null;
-  const connectionNote = running && live.connection !== "open" && live.connection !== "connecting";
+  // A connected stream on a run that is not executing is a watch for its resume, not a live review: the server replays the ended segment and says ready.
+  const connection = live.connection === "open" && !running ? "watching" : live.connection;
+  const connectionNote = running && connection !== "open" && connection !== "connecting";
   const phaseLabel = projection.end
     ? projection.end.status === "completed" ? "Review finished" : `Review ${projection.end.status}`
     : projection.phase === "done" ? "Review finished"
@@ -180,7 +182,7 @@ export function RunDetailPage() {
         }
         actions={
           <Space>
-            {liveEnabled && <ConnectionIndicator status={live.connection} />}
+            {liveEnabled && <ConnectionIndicator status={connection} />}
             <Tooltip title="Refresh run, coverage and project state"><Button icon={<ReloadOutlined />} loading={detail.loading} onClick={refreshAll} aria-label="Refresh run" /></Tooltip>
             <CopyButton text={window.location.href} label="Copy link" icon={<LinkOutlined />} />
           </Space>
@@ -250,7 +252,7 @@ export function RunDetailPage() {
                     <Button size="small" type="primary" onClick={() => setResumeOpen(true)}>Resume…</Button>
                     <span>Continue this run from its checkpoint under its own id — the dialog builds the command to run in a terminal.</span>
                   </Space>
-                  {live.connection === "watching" && (
+                  {connection === "watching" && (
                     <span className="pir-muted">This page is watching for it: it follows the run as soon as its command continues it on this server.</span>
                   )}
                 </>
@@ -279,7 +281,7 @@ export function RunDetailPage() {
                 coverage={coverage.data}
                 events={live.events}
                 execution={execution}
-                connection={live.connection}
+                connection={connection}
                 pendingCount={pending}
                 onOpenTab={openTab}
                 onOpenFinding={openFinding}

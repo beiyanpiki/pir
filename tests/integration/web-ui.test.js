@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { startServer } from "../../dist/server/server.js";
 import { SqliteStore } from "../../dist/memory/sqlite-store.js";
-import { emitRunEventForTest } from "../../dist/observability/run-events.js";
+import { createRunEventSink, emitRunEventForTest } from "../../dist/observability/run-events.js";
 
 const WEB_TOKEN = "web-token-456";
 const PROJECT_ID = "a".repeat(64);
@@ -392,4 +392,33 @@ test("web ui: a stream asked to wait for a run the server does not hold stays op
   const ended = await readUntil(/"kind":"run-end"/);
   assert.match(ended, /"status":"completed"/);
   await reader.cancel();
+
+  // The run ended inside the registry's grace and a page is opened on it again: the stream replays the ended segment and says ready, not waiting.
+  const reopened = await fetch(`${base}/api/events?runId=${runId}&waitForResume=1`, { headers: auth, signal: AbortSignal.timeout(10_000) });
+  const reopenedReader = reopened.body.getReader();
+  const readReopenedUntil = async (pattern) => {
+    let text = "";
+    while (!pattern.test(text)) {
+      const { done, value } = await reopenedReader.read();
+      assert.equal(done, false, `the reopened stream ended before ${pattern}: ${text}`);
+      text += decoder.decode(value, { stream: true });
+    }
+    return text;
+  };
+  const replayed = await readReopenedUntil(/"kind":"ready"/);
+  assert.match(replayed, /"kind":"run-start","runId":"stopped-run-1","projectId":"[^"]+","seq":1,/);
+  assert.match(replayed, /"kind":"run-end"/);
+  assert.doesNotMatch(replayed, /"kind":"waiting"/);
+
+  // The segment that continues it has a sink of its own, and narrates before it starts the run (the supervisor's order for a resume):
+  // its events land past the replayed sequence all the same, its start first — a page that folded the replay drops none of them.
+  const resumed = createRunEventSink(runId, PROJECT_ID);
+  resumed.progress({ phase: "info", message: "transcripts: /state/transcripts/stopped-run-1" });
+  resumed.runStarted({ mode: "change", base: null, head: "h", model: "prov/m" });
+  resumed.progress({ phase: "round-start", round: 2, message: "review round 2 (pending verification)" });
+  const continued = await readReopenedUntil(/"phase":"round-start"/);
+  assert.match(continued, /"kind":"run-start","runId":"stopped-run-1","projectId":"[^"]+","seq":4,/);
+  const order = [...continued.matchAll(/"kind":"([a-z-]+)","runId":"stopped-run-1","projectId":"[^"]+","seq":(\d+)/g)].map((match) => `${match[1]}#${match[2]}`).slice(-3);
+  assert.deepEqual(order, ["run-start#4", "progress#5", "progress#6"], "the start, then the line narrated before it, then the round — past the replay's last seq 3");
+  await reopenedReader.cancel();
 });

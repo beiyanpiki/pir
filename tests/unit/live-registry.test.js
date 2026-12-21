@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { LiveRegistry } from "../../dist/server/live-registry.js";
-import { emitRunEventForTest } from "../../dist/observability/run-events.js";
+import { createRunEventSink, emitRunEventForTest } from "../../dist/observability/run-events.js";
 
 // Budget and grace behavior of the live buffer (F-18 regression): the caps
 // are constructor-configurable so these tests run in kilobytes and
@@ -435,6 +435,36 @@ test("a run the registry does not hold: has() says so, and a subscriber hears th
     unsubscribe();
     emitRunEventForTest(runEnd(runId));
     assert.equal(registry.has(runId), true, "an ended run stays held — replayable — through its grace");
+  } finally {
+    registry.dispose();
+  }
+});
+
+test("a resumed segment reaches a subscriber past the ended segment's sequence, whatever its sink narrates before the start (ADR 0029)", () => {
+  const registry = new LiveRegistry({ endedRunGraceMs: 60_000, pruneIntervalMs: 60_000 });
+  const runId = "resumed-with-narration";
+  const counts = { rounds: 1, candidates: 1, confirmed: 0, rejected: 0, uncertain: 0, pending: 1 };
+  try {
+    const first = createRunEventSink(runId, "p");
+    first.runStarted({ mode: "change", base: null, head: "h", model: null });
+    first.progress({ phase: "round-end", round: 1, message: "round 1" });
+    first.runEnded({ status: "incomplete", stoppedBecause: "max rounds reached (1)", durationMs: 5, counts, findings: [] });
+    const lastSeq = registry.snapshot(runId).events.at(-1).seq;
+
+    const delivered = [];
+    const { replay, unsubscribe } = registry.subscribe(runId, (event) => delivered.push(event));
+    assert.deepEqual(replay.map((event) => event.seq), [1, 2, 3], "the ended segment is replayed as it happened");
+
+    // The resumed segment's sink, used the way the supervisor uses it: narration first, the start once the run is reopened.
+    const second = createRunEventSink(runId, "p");
+    second.progress({ phase: "info", message: "transcripts: /state/transcripts/" + runId });
+    second.runStarted({ mode: "change", base: null, head: "h", model: null });
+    second.progress({ phase: "round-start", round: 2, message: "review round 2 (pending verification)" });
+
+    assert.deepEqual(delivered.map((event) => `${event.kind}#${event.seq}`), [`run-start#${lastSeq + 1}`, `progress#${lastSeq + 2}`, `progress#${lastSeq + 3}`], "every event of the resumed segment lands past what the subscriber already folded — none is dropped as seen");
+    assert.equal(delivered[1].message, "transcripts: /state/transcripts/" + runId, "the line narrated before the start follows the start");
+    assert.equal(registry.snapshot(runId).end, null, "the run is running again");
+    unsubscribe();
   } finally {
     registry.dispose();
   }

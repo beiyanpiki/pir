@@ -11,6 +11,13 @@ import {
   writeRunManifest,
 } from "../../dist/observability/run-events.js";
 
+/** A sink the way the supervisor uses one: started. What precedes the start is held for it (ADR 0029). */
+function startedSink(runId, projectId, hooks) {
+  const sink = createRunEventSink(runId, projectId, hooks);
+  sink.runStarted({ mode: "change", base: null, head: "h", model: null });
+  return sink;
+}
+
 test("bus: listeners receive events, unsubscribe stops delivery, observer errors are swallowed", () => {
   assert.equal(hasRunEventListeners(), false);
   const received = [];
@@ -44,9 +51,9 @@ test("bus: listeners receive events, unsubscribe stops delivery, observer errors
 
 test("session emitter reduces SDK events to deltas, blocks and tool results", () => {
   const received = [];
-  const unsubscribe = onRunEvent((event) => received.push(event));
+  const unsubscribe = onRunEvent((event) => { if (event.kind !== "run-start") received.push(event); });
   try {
-    const sink = createRunEventSink("run-2", "project-1");
+    const sink = startedSink("run-2", "project-1");
     const session = sink.session({ sessionKind: "reviewer", role: "code reviewer", model: "prov/m", round: 1 });
     session.sessionStarted("the rendered prompt");
 
@@ -96,9 +103,9 @@ test("session emitter reduces SDK events to deltas, blocks and tool results", ()
 
 test("tool results unwrap the MCP execution envelope so live matches the transcript", () => {
   const received = [];
-  const unsubscribe = onRunEvent((event) => received.push(event));
+  const unsubscribe = onRunEvent((event) => { if (event.kind !== "run-start") received.push(event); });
   try {
-    const sink = createRunEventSink("run-env", "project-1");
+    const sink = startedSink("run-env", "project-1");
     const session = sink.session({ sessionKind: "reviewer", role: "code reviewer", model: "prov/m" });
 
     // adaptTool's execution result shape: {content, details, terminate}.
@@ -135,9 +142,9 @@ test("tool results unwrap the MCP execution envelope so live matches the transcr
 
 test("session emitter caps oversized tool results and tombstones never-started sessions", () => {
   const received = [];
-  const unsubscribe = onRunEvent((event) => received.push(event));
+  const unsubscribe = onRunEvent((event) => { if (event.kind !== "run-start") received.push(event); });
   try {
-    const sink = createRunEventSink("run-3", "project-1");
+    const sink = startedSink("run-3", "project-1");
     const session = sink.session({ sessionKind: "verifier", role: "finding verifier", displayId: "F-1" });
     session.sdkEvent({ type: "tool_execution_end", toolCallId: "tc-big", toolName: "read_code", result: "x".repeat(200 * 1024), isError: true });
     const big = received.find((event) => event.kind === "session-tool-result");
@@ -183,7 +190,7 @@ test("writeRunManifest writes run.json next to transcripts and is a no-op withou
 
 test("session events carry the finder angle (angle fan-out, dogfood F-129)", () => {
   const received = [];
-  const sink = createRunEventSink("run-a", "proj-1");
+  const sink = startedSink("run-a", "proj-1");
   const unsubscribe = onRunEvent((event) => received.push(event));
   try {
     const emitter = sink.session({ sessionKind: "reviewer", role: "code reviewer", round: 1, angle: "security" });
@@ -198,7 +205,7 @@ test("session events carry the finder angle (angle fan-out, dogfood F-129)", () 
 
 test("session starts expose only the transcript basename, including factory failures", () => {
   const received = [];
-  const sink = createRunEventSink("run-file", "proj-1");
+  const sink = startedSink("run-file", "proj-1");
   const unsubscribe = onRunEvent((event) => received.push(event));
   try {
     sink.session({ sessionKind: "reviewer", role: "code reviewer", transcriptFile: "reviewer-r1.json" }).sessionStarted("prompt");
@@ -213,7 +220,7 @@ test("session starts expose only the transcript basename, including factory fail
 
 test("line-corrected events carry both ranges on the emitting session (snippet anchoring)", () => {
   const received = [];
-  const sink = createRunEventSink("run-b2", "project-1");
+  const sink = startedSink("run-b2", "project-1");
   const unsubscribe = onRunEvent((event) => received.push(event));
   try {
     const session = sink.session({ sessionKind: "reviewer", role: "code reviewer", round: 1 });
@@ -239,7 +246,7 @@ test("line-corrected events carry both ranges on the emitting session (snippet a
 
 test("session events carry a slice session's position, the slice count and the retry marker (ADR 0027)", () => {
   const received = [];
-  const sink = createRunEventSink("run-slice", "proj-1");
+  const sink = startedSink("run-slice", "proj-1");
   const unsubscribe = onRunEvent((event) => received.push(event));
   try {
     sink.session({ sessionKind: "reviewer", role: "code reviewer", round: 1, slice: 2, sliceTotal: 3, sliceRetry: true }).sessionStarted("prompt");
@@ -256,7 +263,7 @@ test("session events carry a slice session's position, the slice count and the r
 
 test("session events carry the coverage pass mark (ADR 0025)", () => {
   const received = [];
-  const sink = createRunEventSink("run-pass", "proj-1");
+  const sink = startedSink("run-pass", "proj-1");
   const unsubscribe = onRunEvent((event) => received.push(event));
   try {
     sink.session({ sessionKind: "reviewer", role: "code reviewer", round: 2, coveragePass: true }).sessionStarted("prompt");
@@ -312,4 +319,40 @@ test("sink heartbeat: onHeartbeat beats at most once per interval while events f
   const throwing = createRunEventSink("run-heartbeat-2", "proj-1", { onHeartbeat: () => { throw new Error("observer broke"); } });
   assert.doesNotThrow(() => throwing.progress({ phase: "info", message: "still observed" }));
   assert.doesNotThrow(() => createRunEventSink("run-heartbeat-3", "proj-1").progress({ phase: "info", message: "no hook, no heartbeat" }));
+});
+
+test("a sink holds what precedes its run-start: the start is its first event and the rest follow it in order (ADR 0029)", () => {
+  const received = [];
+  const unsubscribe = onRunEvent((event) => received.push(event));
+  try {
+    const sink = createRunEventSink("run-held", "project-1");
+    // What the supervisor narrates while a resumed run is resolved — lines a refused resume emits too.
+    sink.progress({ phase: "info", message: "transcripts: /state/transcripts/run-held" });
+    sink.progress({ phase: "info", message: "resuming run run-held (segment 1)" });
+    assert.deepEqual(received, [], "nothing reaches the bus before the run starts");
+
+    sink.runStarted({ mode: "change", base: "b", head: "h", model: null });
+    sink.progress({ phase: "round-start", round: 2, message: "review round 2 (pending verification)" });
+    assert.deepEqual(received.map((event) => `${event.kind}:${event.seq}`), ["run-start:1", "progress:2", "progress:3", "progress:4"], "one sequence, the start first, the held lines after it in their order");
+    assert.equal(received[1].message, "transcripts: /state/transcripts/run-held");
+    assert.equal(received[2].message, "resuming run run-held (segment 1)");
+    assert.equal(received[3].phase, "round-start");
+  } finally {
+    unsubscribe();
+  }
+});
+
+test("a sink that ends without ever starting emits what it held, then its end", () => {
+  const received = [];
+  const unsubscribe = onRunEvent((event) => received.push(event));
+  try {
+    const sink = createRunEventSink("run-unstarted", "project-1");
+    sink.progress({ phase: "info", message: "a line before anything" });
+    sink.runEnded({ status: "failed", stoppedBecause: "error", durationMs: 1, counts: {
+      rounds: 0, candidates: 0, confirmed: 0, rejected: 0, uncertain: 0, pending: 0,
+    }, findings: [] });
+    assert.deepEqual(received.map((event) => event.kind), ["progress", "run-end"]);
+  } finally {
+    unsubscribe();
+  }
 });

@@ -118,7 +118,9 @@ async function tappedSession(sessions, runId, observe) {
   const lines = [];
   const events = [];
   const unsubscribe = onRunEvent((event) => events.push(event));
-  const emitter = createRunEventSink(runId, "project-1", { onInfo: (line) => lines.push(line) })
+  const emitterSink = createRunEventSink(runId, "project-1", { onInfo: (line) => lines.push(line) });
+  emitterSink.runStarted({ mode: "change", base: null, head: "h", model: null });
+  const emitter = emitterSink
     .session({ sessionKind: "reviewer", role: "code reviewer", model: modelSpec });
   const handle = await sessions.createSession({
     cwd: process.cwd(), systemRole: "code reviewer", builtinTools: ["read", "grep", "find", "ls"], tools: [], model: modelSpec,
@@ -314,19 +316,21 @@ test("the sink hands a retry line to the caller even with nobody watching live, 
   const events = [];
   const unsubscribe = onRunEvent((event) => events.push(event));
   try {
-    const reviewer = createRunEventSink("run-plain", "project-1").session({ sessionKind: "reviewer", role: "code reviewer", round: 2 });
+    const reviewerSink = createRunEventSink("run-plain", "project-1");
+    reviewerSink.runStarted({ mode: "change", base: null, head: "h", model: null });
+    const reviewer = reviewerSink.session({ sessionKind: "reviewer", role: "code reviewer", round: 2 });
     reviewer.sdkEvent(scheduled({ attempt: 3, delayMs: 60_000 }));
     // Other session events still reach the bus exactly as before.
     reviewer.sdkEvent({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "hi" } });
     reviewer.sdkEvent({ type: "compaction_start", reason: "threshold" });
     reviewer.sdkEvent({ type: "auto_retry_end", success: true, attempt: 3 });
-    assert.deepEqual(events.map((event) => [event.kind, event.phase ?? event.deltaType, event.message ?? event.text]), [
+    assert.deepEqual(events.filter((event) => event.kind !== "run-start").map((event) => [event.kind, event.phase ?? event.deltaType, event.message ?? event.text]), [
       ["progress", "info", `model request in reviewer session failed; retry 3 of 5 in 60s: ${RATE_LIMIT}`],
       ["session-delta", "text", "hi"],
       ["progress", "info", "context compaction (threshold) in reviewer session"],
     ]);
-    assert.deepEqual(events.map((event) => event.seq), [1, 2, 3], "one sequence number per emitted event");
-    assert.equal(events[0].round, undefined, "a session-derived line carries no round of its own");
+    assert.deepEqual(events.map((event) => [event.kind, event.seq]), [["run-start", 1], ["progress", 2], ["session-delta", 3], ["progress", 4]], "one sequence number per emitted event, the start first");
+    assert.equal(events[1].round, undefined, "a session-derived line carries no round of its own");
   } finally {
     unsubscribe();
   }
@@ -336,10 +340,12 @@ test("a caller's progress channel that throws cannot fail the review, and the li
   const events = [];
   const unsubscribe = onRunEvent((event) => events.push(event));
   try {
-    const session = createRunEventSink("run-throwing", "project-1", { onInfo: () => { throw new Error("progress channel is gone"); } })
+    const throwingSink = createRunEventSink("run-throwing", "project-1", { onInfo: () => { throw new Error("progress channel is gone"); } });
+    throwingSink.runStarted({ mode: "change", base: null, head: "h", model: null });
+    const session = throwingSink
       .session({ sessionKind: "reviewer", role: "code reviewer" });
     assert.doesNotThrow(() => session.sdkEvent(scheduled()));
-    assert.deepEqual(events.map((event) => [event.kind, event.message]), [["progress", `model request in reviewer session failed; retry 1 of 5 in 10s: ${RATE_LIMIT}`]]);
+    assert.deepEqual(events.map((event) => [event.kind, event.message]), [["run-start", undefined], ["progress", `model request in reviewer session failed; retry 1 of 5 in 10s: ${RATE_LIMIT}`]]);
   } finally {
     unsubscribe();
   }

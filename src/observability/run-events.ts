@@ -414,18 +414,48 @@ export function createRunEventSink(
       // An observer must never fail the review it observes.
     }
   };
+  // A segment's first event is its run-start: the live registry resets a run's
+  // sequence when a resumed segment's run-start reaches it (ADR 0029), so an
+  // event ahead of it would be filed under the segment that ended. What the
+  // supervisor narrates before the start — a resumed run is resolved, and may
+  // be refused, after its first lines — is held, and follows the run-start in
+  // order, numbered after it.
+  let started = false;
+  const held: RunEvent[] = [];
+  const emit = (event: RunEvent): void => {
+    if (started) {
+      emitRunEvent(event);
+      return;
+    }
+    if (event.kind === "run-start") {
+      started = true;
+      emitRunEvent({ ...event, seq: 1 });
+      for (const [index, waiting] of held.entries()) emitRunEvent({ ...waiting, seq: index + 2 });
+      held.length = 0;
+      return;
+    }
+    if (event.kind === "run-end") {
+      // A sink that never started has no start to wait for.
+      started = true;
+      for (const waiting of held) emitRunEvent(waiting);
+      held.length = 0;
+      emitRunEvent(event);
+      return;
+    }
+    held.push(event);
+  };
 
   return {
     runId,
     runStarted(meta) {
-      emitRunEvent({
+      emit({
         kind: "run-start", runId, projectId, seq: next(), ts: Date.now(),
         mode: meta.mode, base: meta.base, head: meta.head, model: meta.model,
       });
     },
     progress(meta) {
       beat();
-      emitRunEvent({
+      emit({
         kind: "progress", runId, projectId, seq: next(), ts: Date.now(),
         phase: meta.phase, message: meta.message,
         ...(meta.round !== undefined ? { round: meta.round } : {}),
@@ -440,7 +470,7 @@ export function createRunEventSink(
         sessionStarted(prompt) {
           started = true;
           beat();
-          emitRunEvent({
+          emit({
             kind: "session-start", runId, projectId, seq: next(), ts: Date.now(),
             sessionId, sessionKind: meta.sessionKind, role: meta.role, model: meta.model ?? null,
             ...(meta.round !== undefined ? { round: meta.round } : {}),
@@ -470,7 +500,7 @@ export function createRunEventSink(
               }
             }
             if (hasRunEventListeners()) {
-              emitRunEvent({
+              emit({
                 kind: "progress", runId, projectId, seq: next(), ts: Date.now(),
                 phase: "info", message: retryLine,
               });
@@ -493,7 +523,7 @@ export function createRunEventSink(
           if (typed.type === "message_update") {
             const delta = typed.assistantMessageEvent;
             if (delta?.type === "thinking_delta" || delta?.type === "text_delta") {
-              emitRunEvent({
+              emit({
                 kind: "session-delta", runId, projectId, seq: next(), ts: Date.now(),
                 sessionId, deltaType: delta.type === "thinking_delta" ? "thinking" : "text", text: delta.delta ?? "",
               });
@@ -506,17 +536,17 @@ export function createRunEventSink(
             for (const raw of message.content) {
               const block = raw as { type?: string; text?: string; thinking?: string; redacted?: boolean; id?: string; name?: string; arguments?: unknown };
               if (block.type === "thinking") {
-                emitRunEvent({
+                emit({
                   kind: "session-block", runId, projectId, seq: next(), ts: Date.now(), sessionId,
                   block: { type: "thinking", text: block.thinking ?? "", ...(block.redacted ? { redacted: true } : {}) },
                 });
               } else if (block.type === "text") {
-                emitRunEvent({
+                emit({
                   kind: "session-block", runId, projectId, seq: next(), ts: Date.now(), sessionId,
                   block: { type: "text", text: block.text ?? "" },
                 });
               } else if (block.type === "toolCall" && typeof block.id === "string" && typeof block.name === "string") {
-                emitRunEvent({
+                emit({
                   kind: "session-block", runId, projectId, seq: next(), ts: Date.now(), sessionId,
                   block: { type: "toolCall", id: block.id, name: block.name, arguments: block.arguments },
                 });
@@ -526,7 +556,7 @@ export function createRunEventSink(
           }
           if (typed.type === "tool_execution_end" && typeof typed.toolCallId === "string") {
             const serialized = serializeToolResult(typed.result);
-            emitRunEvent({
+            emit({
               kind: "session-tool-result", runId, projectId, seq: next(), ts: Date.now(),
               sessionId, toolCallId: typed.toolCallId, name: typed.toolName ?? "(unknown)",
               isError: Boolean(typed.isError), ...serialized,
@@ -534,14 +564,14 @@ export function createRunEventSink(
             return;
           }
           if (typed.type === "compaction_start") {
-            emitRunEvent({
+            emit({
               kind: "progress", runId, projectId, seq: next(), ts: Date.now(),
               phase: "info", message: `context compaction (${typed.reason ?? "unknown"}) in ${meta.sessionKind} session`,
             });
           }
         },
         lineCorrected(correction) {
-          emitRunEvent({
+          emit({
             kind: "line-corrected", runId, projectId, seq: next(), ts: Date.now(), sessionId,
             displayId: correction.displayId, path: correction.path,
             originalStartLine: correction.originalStartLine,
@@ -555,7 +585,7 @@ export function createRunEventSink(
           // A session that never started (factory failure) still deserves a
           // tombstone so live viewers are not left with an open node.
           if (!started) {
-            emitRunEvent({
+            emit({
               kind: "session-start", runId, projectId, seq: next(), ts: Date.now(),
               sessionId, sessionKind: meta.sessionKind, role: meta.role, model: meta.model ?? null,
               ...(meta.round !== undefined ? { round: meta.round } : {}),
@@ -571,7 +601,7 @@ export function createRunEventSink(
               prompt: "",
             });
           }
-          emitRunEvent({
+          emit({
             kind: "session-end", runId, projectId, seq: next(), ts: Date.now(), sessionId,
             ...(error ? { error } : {}), ...(usage ? { usage } : {}),
           });
@@ -579,7 +609,7 @@ export function createRunEventSink(
       };
     },
     runEnded(info) {
-      emitRunEvent({
+      emit({
         kind: "run-end", runId, projectId, seq: next(), ts: Date.now(),
         status: info.status, stoppedBecause: info.stoppedBecause, durationMs: info.durationMs,
         ...(info.usage ? { usage: info.usage } : {}), counts: info.counts, findings: info.findings,
