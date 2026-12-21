@@ -237,7 +237,9 @@ learn nothing from a stream that closes at once: its request asks the events
 stream to wait (`waitForResume=1`), the server answers `waiting` instead of
 `unavailable` and holds the stream for the segment that continues the run in
 its process, and the page goes live from that segment's first event. A
-`run-start` that is a connection's replay is history and reopens nothing.
+`run-start` that is a connection's replay is history and reopens nothing. The
+segment's `run-end` carries the run's duration and spend, segments together,
+as the manifest written beside it does.
 
 ### Consequences
 

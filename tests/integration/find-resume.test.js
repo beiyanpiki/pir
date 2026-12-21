@@ -6,6 +6,7 @@ import { createAppContext } from "../../dist/app/context.js";
 import { findIssues } from "../../dist/core/supervisor.js";
 import { ResumeRefusedError, RESUME_HEARTBEAT_STALE_MS } from "../../dist/core/resume.js";
 import { resumeHint } from "../../dist/app/find.js";
+import { onRunEvent } from "../../dist/observability/run-events.js";
 import { resolveUserBackground } from "../../dist/core/user-background.js";
 
 /**
@@ -986,5 +987,32 @@ test("resume: a round-0 checkpoint that carries a queued candidate is resumed at
   } finally {
     try { ctx.memory.close(); } catch { /* closed by the test */ }
     repo.cleanup();
+  }
+});
+
+test("resume: the run-end event of a resumed segment carries the run's duration, as its report does (dogfood F-296)", async () => {
+  const f = await fixture();
+  // The first segment takes a measurable time, so a duration that leaves it out is told apart.
+  const pause = () => new Promise((resolve) => setTimeout(resolve, 40));
+  const first = factory(async (tools) => {
+    for (let i = 0; i < 2; i++) await record(tools, i);
+    await pause();
+    await finish(tools);
+  }, reject);
+  const second = factory(async (tools) => { await finish(tools); }, reject);
+  const ends = [];
+  const off = onRunEvent((event) => { if (event.kind === "run-end") ends.push(event); });
+  try {
+    const before = await findIssues({ ...f.ctx, factory: first, options: { maxRounds: 1, maxVerificationsPerRound: 1 } });
+    const after = await findIssues({ ...f.ctx, factory: second, options: { maxRounds: 3, maxVerificationsPerRound: 8, resume: { selector: before.runId } } });
+    assert.equal(after.resumed, true);
+    assert.deepEqual(ends.map((event) => event.runId), [before.runId, before.runId], "one run-end per segment, under the run's own id");
+    assert.ok(ends[0].durationMs >= 30, `the first segment's duration is measurable: ${ends[0].durationMs}`);
+    assert.ok(ends[1].durationMs >= ends[0].durationMs, `the resumed segment's event counts the segment before it: ${ends[1].durationMs} vs ${ends[0].durationMs}`);
+    assert.ok(Math.abs(ends[1].durationMs - after.durationMs) <= 10, `the event says what the report says: ${ends[1].durationMs} vs ${after.durationMs}`);
+    assert.equal(ends[1].usage.totalTokens, after.usage.totalTokens, "as it already did for usage");
+  } finally {
+    off();
+    f.cleanup();
   }
 });
