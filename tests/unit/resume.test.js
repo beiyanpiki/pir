@@ -167,13 +167,28 @@ test("resumeCommand: what a resume cannot inherit is repeated, quoted for a shel
     `pir find --resume ${RUN} --max-rounds 18 --rule 'docs/review-rules.md' --background 'Focus on the payment flow'\\''s error paths'`);
   assert.equal(resumeCommand(RUN, {}, "change", { backgroundFile: "context/billing.md" }), `pir find --resume ${RUN} --background-file 'context/billing.md'`);
   assert.equal(shellQuote("plain path.md"), "'plain path.md'");
-  // A background with line breaks keeps the printed command on one line: `$'…'`, which bash and zsh read back as the text it was (dogfood F-388).
+  // A background with line breaks keeps the printed command on one line: `$'…'` (dogfood F-388). That bash reads it back as the text it was is the next test's.
   const text = "first line\nit's a second \\ line\nthird";
   const twoLines = resumeCommand(RUN, {}, "change", { background: text });
   assert.ok(!twoLines.includes("\n"), "the command is one line");
   assert.equal(twoLines, `pir find --resume ${RUN} --background $'first line\\nit\\'s a second \\\\ line\\nthird'`);
-  assert.equal(execFileSync("bash", ["-c", `printf '%s' ${twoLines.slice(twoLines.indexOf("--background ") + "--background ".length)}`], { encoding: "utf8" }), text, "bash reads the text back as it was");
   assert.equal(shellQuote("it's"), "'it'\\''s'", "an embedded quote is closed, escaped and reopened");
+});
+
+// Bash is not on every host this suite runs on: Windows has none on PATH, nor does a minimal container (dogfood F-501).
+const bashOnPath = (() => {
+  try {
+    execFileSync("bash", ["-c", "true"], { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+})();
+
+test("resumeCommand: bash reads a background with line breaks back as the text it was (dogfood F-388)", { skip: bashOnPath ? false : "bash is not on PATH" }, () => {
+  const text = "first line\nit's a second \\ line\nthird";
+  const command = resumeCommand(RUN, {}, "change", { background: text });
+  assert.equal(execFileSync("bash", ["-c", `printf '%s' ${command.slice(command.indexOf("--background ") + "--background ".length)}`], { encoding: "utf8" }), text, "bash reads the text back as it was");
 });
 
 test("resumeCommand: the command an incomplete result prints", () => {
