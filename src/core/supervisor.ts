@@ -2415,8 +2415,9 @@ export async function auditIssues(deps: AuditDeps): Promise<AuditOutcome> {
       })),
       files: ledger.fileRecords(),
     });
+    // The run's duration, segments together, as the manifest beside it says (dogfood F-296).
     sink.runEnded({
-      status: "failed", stoppedBecause: failureMessage, durationMs: budget.elapsedMs,
+      status: "failed", stoppedBecause: failureMessage, durationMs: budget.totalDurationMs,
       ...(budget.usage ? { usage: budget.usage } : {}),
       counts: runCounts(state), findings: summarizeFindings([...state.verified, ...state.pending]),
     });
@@ -2493,7 +2494,7 @@ export async function auditIssues(deps: AuditDeps): Promise<AuditOutcome> {
   sink.runEnded({
     status: incomplete ? "incomplete" : "completed",
     stoppedBecause,
-    durationMs: budget.elapsedMs,
+    durationMs: budget.totalDurationMs,
     ...(budget.usage ? { usage: budget.usage } : {}),
     counts: runCounts(state),
     findings: summarizeFindings([...persisted, ...pendingFindings]),

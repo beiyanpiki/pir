@@ -4,6 +4,7 @@ import path from "node:path";
 import { createTempGitRepo, submitVerdictWithEvidence } from "../fixtures/helpers.js";
 import { createAppContext } from "../../dist/app/context.js";
 import { auditIssues } from "../../dist/core/supervisor.js";
+import { onRunEvent } from "../../dist/observability/run-events.js";
 import { ResumeRefusedError, RESUME_HEARTBEAT_STALE_MS } from "../../dist/core/resume.js";
 
 /**
@@ -317,6 +318,37 @@ test("audit resume: a process that died inside its first unit continues from the
     assert.equal(after.units.filter((unit) => unit.state === "reviewed").length, 2, "every unit ran once, from the start");
   } finally {
     try { again.memory.close(); } catch { /* already closed by the test */ }
+    f.cleanup();
+  }
+});
+
+test("audit resume: the run-end event of a resumed segment carries the run's duration, as its report does (dogfood F-296)", async () => {
+  const f = await fixture();
+  // The first segment takes a measurable time, so a duration that leaves it out is told apart.
+  const pause = () => new Promise((resolve) => setTimeout(resolve, 40));
+  let firstReviewer = true;
+  const first = factory(async (tools, prompt) => {
+    if (firstReviewer) {
+      firstReviewer = false;
+      await pause();
+    }
+    await coverAndFinish(tools, prompt);
+  }, confirmVerifier);
+  const second = factory(coverAndFinish, confirmVerifier);
+  const ends = [];
+  const off = onRunEvent((event) => { if (event.kind === "run-end") ends.push(event); });
+  try {
+    const before = await auditIssues({ ...f.ctx, factory: first, options: { maxTokens: 1 } });
+    assert.equal(before.incomplete, true);
+    const after = await auditIssues({ ...f.ctx, factory: second, options: { maxTokens: 1_000, resume: { selector: before.runId } } });
+    assert.equal(after.resumed, true);
+    assert.equal(after.incomplete, false);
+    assert.deepEqual(ends.map((event) => event.runId), [before.runId, before.runId], "one run-end per segment, under the run's own id");
+    assert.ok(ends[0].durationMs >= 30, `the first segment's duration is measurable: ${ends[0].durationMs}`);
+    assert.ok(ends[1].durationMs >= ends[0].durationMs, `the resumed segment's event counts the segment before it: ${ends[1].durationMs} vs ${ends[0].durationMs}`);
+    assert.ok(Math.abs(ends[1].durationMs - after.durationMs) <= 10, `the event says what the report says: ${ends[1].durationMs} vs ${after.durationMs}`);
+  } finally {
+    off();
     f.cleanup();
   }
 });
