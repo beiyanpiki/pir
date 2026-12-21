@@ -228,7 +228,8 @@ the run, and needs the same pir version to read the checkpoint.
 standing and offer the command that continues it: the run detail's `resume`
 field reads the checkpoint (`resumable`, why not, what the run carries
 over, the limits it ran under and the limits suggested), and the Run detail
-page's Resume… dialog builds `pir find --resume` from it — asking for an
+page's Resume… dialog builds `pir find --resume` from it — `pir audit
+--resume` for an audit, which has no rounds to raise — asking for an
 explicit `--rule` or `--background` the run started with, which decision 2
 keeps as a hash — for this checkout or for this server, without changing an
 endpoint's method or starting anything. Not for this server where the draft

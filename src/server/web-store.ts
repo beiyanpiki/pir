@@ -132,11 +132,13 @@ export interface RunDetail {
  * What the run's checkpoint says about continuing it (ADR 0029) — the
  * read-only standing the Run detail page builds a resume command from. The
  * web tier never starts a run; this only says whether one can be continued
- * and what to type. An audit's checkpoint reports why it cannot be.
+ * and what to type — `pir find --resume` or, for an audit, `pir audit --resume`.
  */
 export interface RunResumeView {
   /** The run stopped with work a resume can pick up; false otherwise, with `reason` saying why. */
   resumable: boolean;
+  /** Which command continues the run: a change review's or an audit's. */
+  mode: "change" | "audit";
   /** Why the run cannot be continued; null when it can. */
   reason: string | null;
   /**
@@ -632,7 +634,7 @@ function resumeFor(db: DatabaseSync, row: RawRunRow, runId: string, now: number)
   try { parsed = JSON.parse(stored.checkpoint); } catch { parsed = null; }
   if (!isRunCheckpoint(parsed)) {
     return {
-      resumable: false, reason: "the run's checkpoint cannot be read by this pir", stoppedBecause: null, complete: false,
+      resumable: false, mode: row.mode === "audit" ? "audit" : "change", reason: "the run's checkpoint cannot be read by this pir", stoppedBecause: null, complete: false,
       roundsUsed: 0, tokensSpent: 0, usageComplete: false, pendingCandidates: 0, limits: null, suggested: {}, looksLive,
       needsRule: false, needsBackground: false,
     };
@@ -656,14 +658,15 @@ function resumeFor(db: DatabaseSync, row: RawRunRow, runId: string, now: number)
     // be the findings cap, which the loop checks before completion.
     reason = row.status === "completed"
       ? "the run is complete — there is nothing to continue"
-      : row.status === "incomplete"
-        ? "its reviewer signaled completion; what it left unfinished is not work a resume picks up"
-        : "the run has nothing a resume can continue";
-  } else if (checkpoint.mode === "audit") {
-    reason = "audit resume is not built yet — start a new audit";
+      : checkpoint.mode === "audit"
+        ? "no work unit is left to run and no candidate awaits verification"
+        : row.status === "incomplete"
+          ? "its reviewer signaled completion; what it left unfinished is not work a resume picks up"
+          : "the run has nothing a resume can continue";
   }
   return {
     resumable: reason === null,
+    mode: checkpoint.mode,
     reason,
     complete: row.status === "completed" && reason === null,
     stoppedBecause: checkpoint.stoppedBecause,

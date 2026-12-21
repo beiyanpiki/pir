@@ -272,6 +272,8 @@ export interface RunResumeSuggested {
 /** Mirrors src/server/web-store.ts's RunResumeView: read-only standing the Resume dialog builds a command from. */
 export interface RunResumeView {
   resumable: boolean;
+  /** Which command continues the run: `pir find --resume` or `pir audit --resume`. */
+  mode: "change" | "audit";
   reason: string | null;
   /** The run stands complete and is resumable all the same — a ceiling refused its coverage pass for diff no session read; the resume reads the rest. */
   complete: boolean;

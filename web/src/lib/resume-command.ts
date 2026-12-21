@@ -1,11 +1,13 @@
 import type { RunResumeView } from "./types";
 
 /**
- * The resume command generator (ADR 0029 Part I). The web tier is GET-only —
- * it never starts a review — so its whole part in a resume is to say whether
+ * The resume command generator (ADR 0029). The web tier is GET-only — it
+ * never starts a review — so its whole part in a resume is to say whether
  * the run can be continued and build the command that does it, for the
- * operator to run in a terminal. Everything here is pure so the command the
- * dialog copies is tested without a browser.
+ * operator to run in a terminal: `pir find --resume` for a change review,
+ * `pir audit --resume` for an audit (Part II), which has no rounds to raise.
+ * Everything here is pure so the command the dialog copies is tested without
+ * a browser.
  */
 
 /**
@@ -62,9 +64,11 @@ function parseLimit(raw: string): number | null | undefined {
  * stop policy, in a stable order, and `--resume-force` when the switch is on.
  * A limit left at the run's own value adds no flag — a resume inherits it.
  * A rule file or a background the run started with is never inherited: the
- * draft has to give it again, as the same path or the same text.
- * `errors` is non-empty when a field is not a value the flag accepts; the
- * dialog shows them and offers no command until they are fixed.
+ * draft has to give it again, as the same path or the same text. An audit
+ * has no `--max-rounds` (the CLI refuses it), so its draft's rounds field
+ * is never read. `errors` is non-empty when a field is not a value the
+ * flag accepts; the dialog shows them and offers no command until they
+ * are fixed.
  */
 export function resumeFlags(resume: RunResumeView, draft: ResumeDraft): { flags: string[]; errors: string[] } {
   const flags: string[] = [];
@@ -75,7 +79,7 @@ export function resumeFlags(resume: RunResumeView, draft: ResumeDraft): { flags:
   const rule = draft.rule.trim();
   const backgroundFile = draft.backgroundFile.trim();
   const background = draft.background;
-  if (draft.maxRounds.trim() !== "") {
+  if (resume.mode !== "audit" && draft.maxRounds.trim() !== "") {
     const rounds = parseLimit(draft.maxRounds);
     if (rounds === undefined || rounds === null) errors.push("max rounds must be a positive whole number");
     // The preflight's own rule: a run stopped by its reviewer's completion runs a coverage pass next, which bypasses the round limit, so its rounds need no raise (ADR 0029 decision 4; dogfood F-299).
@@ -113,9 +117,9 @@ export function shellQuote(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
-/** The local command the dialog shows: `pir find --resume <run id> <flags>`. */
-export function resumeCommandFor(runId: string, flags: readonly string[]): string {
-  return ["pir", "find", "--resume", runId, ...flags].join(" ");
+/** The local command the dialog shows: `pir find --resume <run id> <flags>`, or `pir audit --resume` for an audit. */
+export function resumeCommandFor(mode: "change" | "audit", runId: string, flags: readonly string[]): string {
+  return ["pir", mode === "audit" ? "audit" : "find", "--resume", runId, ...flags].join(" ");
 }
 
 /**

@@ -29,19 +29,19 @@ function LimitField({ label, hint, value, onChange, width = 176, multiline = fal
 }
 
 /**
- * The resume command generator (ADR 0029 Part I). The web tier is read-only
- * — it never starts a review — so its whole part in a resume is this: say
- * what the run's checkpoint says about continuing it, build the
- * `pir find --resume` command prefilled with the limits that get the run
- * past what stopped it — and with a rule file or a user background the run
- * started with, which a resume cannot inherit — and copy it for a terminal —
- * for this checkout or for this server.
+ * The resume command generator (ADR 0029). The web tier is read-only — it
+ * never starts a review — so its whole part in a resume is this: say what
+ * the run's checkpoint says about continuing it, build the `pir find
+ * --resume` command — `pir audit --resume` for an audit — prefilled with the
+ * limits that get the run past what stopped it, and with a rule file or a
+ * user background the run started with, which a resume cannot inherit, and
+ * copy it for a terminal — for this checkout or for this server.
  */
 /** `complete`: the run stands complete with diff left unread — a ceiling refused its coverage pass — and the resume reads the rest. */
 export function ResumeDialog({ open, onClose, runId, resume, complete = false }: { open: boolean; onClose: () => void; runId: string; resume: RunResumeView; complete?: boolean }) {
   const [draft, setDraft] = useState<ResumeDraft>(() => initialResumeDraft(resume));
   const { flags, errors } = resumeFlags(resume, draft);
-  const local = resumeCommandFor(runId, flags);
+  const local = resumeCommandFor(resume.mode, runId, flags);
   const remote = remoteResumeCommand(local, window.location.origin, flags);
   const update = (patch: Partial<ResumeDraft>): void => setDraft((previous) => ({ ...previous, ...patch }));
 
@@ -65,11 +65,13 @@ export function ResumeDialog({ open, onClose, runId, resume, complete = false }:
         <div>
           <Typography.Text strong>Raise a limit</Typography.Text>
           <Typography.Paragraph type="secondary" style={{ marginBottom: 8 }}>
-            Rounds and tokens already spent count against the limit, so the resume needs the limit that stopped the run raised above what it used. Every
-            other limit is inherited; a field left at the run's own value adds no flag.
+            {resume.mode === "audit" ? "Tokens" : "Rounds and tokens"} already spent count against the limit, so the resume needs the limit that stopped the run raised
+            above what it used. Every other limit is inherited; a field left at the run's own value adds no flag.
           </Typography.Paragraph>
           <Space wrap size={16} align="start">
-            <LimitField label="Max rounds" hint="whole number above the rounds already run" value={draft.maxRounds} onChange={(value) => update({ maxRounds: value })} />
+            {resume.mode !== "audit" && (
+              <LimitField label="Max rounds" hint="whole number above the rounds already run" value={draft.maxRounds} onChange={(value) => update({ maxRounds: value })} />
+            )}
             <LimitField label="Max tokens" hint="whole number above the tokens spent, or unlimited" value={draft.maxTokens} onChange={(value) => update({ maxTokens: value })} />
             <LimitField label="Max findings" hint="whole number, or unlimited" value={draft.maxFindings} onChange={(value) => update({ maxFindings: value })} />
           </Space>
