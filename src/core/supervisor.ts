@@ -1139,8 +1139,8 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
     ? { verificationErrors: loop.errors.verificationErrors, uncertaintyReasons: { ...loop.errors.uncertaintyReasons } }
     : { verificationErrors: 0, uncertaintyReasons: {} as Partial<Record<UncertaintyReason, number>> };
 
-  // ADR 0027: a large change fans round 1 out over the slices of its diff. The plan and every slice's delivery are fixed here, before any session exists, so no session's prompt depends on another's timing. Round 1 is also the only round that fans out, and a checkpoint exists only once round 1 is over, so a resumed run plans none: its ledger already carries the marks the plan made, and the slices that failed come back as they were recorded.
-  const sliceFanout = resume ? null : prepareSliceFanout(changeSet, structure?.context ?? null, options.slices);
+  // ADR 0027: a large change fans round 1 out over the slices of its diff. The plan and every slice's delivery are fixed here, before any session exists, so no session's prompt depends on another's timing. Round 1 is also the only round that fans out, and a checkpoint taken once round 1 is over leaves nothing to plan: a resumed run past round 1 plans none — its ledger already carries the marks the plan made, and the slices that failed come back as they were recorded. One resumed from the round-0 checkpoint, written before round 1 (dogfood F-266), runs round 1 as a new run does, the plan included — its ledger carries the plan's delivery marks, so without the sessions they would pass for a review nobody gave (dogfood F-302).
+  const sliceFanout = resume && state.round > 0 ? null : prepareSliceFanout(changeSet, structure?.context ?? null, options.slices);
   // Every hunk of a diff delivered in parts is covered by delivery alone (ADR 0004 Part I as amended, dogfood F-258, F-259): a part's session reads its own part, and that must not pass for a review of a failed part's lines — its own sessions' read no more than a sibling's — nor of a remainder no slice was spare for.
   for (const { path, hunkIndex } of sliceFanout?.deliveryOnlyHunks ?? []) changeCoverage.markDeliveryOnly(path, hunkIndex);
   const sliceFailures: SliceFailure[] = loop?.sliceFailures ?? [];
@@ -1621,8 +1621,16 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
   accountSliceFailures();
   const incomplete = state.pending.length > 0 || errors.verificationErrors > 0 ||
     (needsReview && state.stoppedBecause !== "reviewer signaled completion") || sliceFailures.length > 0;
+  // A coverage pass still due with the queue empty was refused by a ceiling —
+  // a budget, or the findings cap. The run stands complete as it is (its
+  // reviewer signaled completion, nothing is queued, and exit codes do not
+  // move), but part of the diff reached no session, and reading it is work a
+  // resume picks up (ADR 0029 decision 4): the checkpoint says resumable and
+  // the result prints the command that raises the ceiling (dogfood F-299, F-303).
+  const coverageRefused = state.pending.length === 0
+    && changeCoverage.nextCoveragePass({ maxChars: COVERAGE_PASS_MAX_CHARS, maxHunks: COVERAGE_PASS_MAX_HUNKS }) !== null;
   // A resume continues a run only when there is work it can pick up (`resumableNow`, ADR 0029).
-  const resumable = incomplete && resumableNow();
+  const resumable = (incomplete && resumableNow()) || coverageRefused;
   // The finding rows, the run row and the checkpoint land in one commit: a
   // resume that found the rows without the checkpoint that names them would
   // write the findings twice.

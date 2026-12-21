@@ -132,6 +132,8 @@ export function renderFindResultText(input: {
   lines.push(`stopped: ${input.stoppedBecause}`);
   if (input.runVerdict) lines.push(`run verdict: ${input.runVerdict}`);
   if (input.incomplete) lines.push("review incomplete: remaining work or verification errors; this is not a clean review");
+  // A complete run with diff no session read: the line alone would read as a contradiction (dogfood F-299).
+  if (input.resume && !input.incomplete) lines.push("diff left unread: a ceiling refused the coverage pass — the command below continues the run to read it");
   if (input.resume) lines.push(`resume: ${input.resume}`);
   for (const failure of input.sliceFailures ?? []) {
     // True in both of a failed slice's outcomes: a pass (or another session's read) delivered its diff, or a budget or the cap ended the run first and part of it reached nobody.

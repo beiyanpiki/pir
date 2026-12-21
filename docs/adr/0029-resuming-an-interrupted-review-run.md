@@ -106,7 +106,11 @@ not resumable, so `latest` does not name it either. Diff no session has read
 is work: the loop's next step for an empty queue is a coverage pass (ADR
 0025), and a run whose ceiling refused it is written resumable and prints
 the command that raises the ceiling — the reviewer's completion outranks the
-ceiling as the stop reason, so the reason alone would not say so. The
+ceiling as the stop reason, so the reason alone would not say so. Such a run
+stands complete — its reviewer is done, nothing is queued, no exit code
+moves — and `--resume` continues it all the same, `latest` names it, and the
+result's `resume:` line says what is left: diff no session read (dogfood
+F-299, F-303). The
 convergence counter starts over at every resume, not only for a run that
 stopped as converged: the operator asked to go on, and a run stopped at its
 round cap after two dry rounds would otherwise be refused on the first
@@ -158,8 +162,12 @@ raised and, where the run started with one, the same `--rule` or
 incomplete verdict. Exit codes do not change: an incomplete run is
 still incomplete, and still exits 3 under `--fail-on`.
 
-**8. The non-resume path is unchanged.** Stdout, exit codes and the order
-in which rows are written are what they were. The loop's top-of-round
+**8. The non-resume path changes only where a stopped run can be
+continued.** Exit codes and the order in which rows are written are what
+they were. Stdout adds, and moves nothing: `find --json` carries
+`run.resumed`, `run.limits` and `resume` in its envelope, and a text report
+prints a `resume:` line for a result with something to continue — an
+incomplete one, or a complete one with diff left unread. The loop's top-of-round
 decision moved into the function the preflight shares; what it decides for
 a run that started here did not move. `--resume` is refused with
 `--uncommitted` (a resumed run reviews the range it started with),

@@ -124,11 +124,14 @@ test("suggestResumeLimits: the ceiling that stopped the run is raised halfway ag
     "the refusal's suggestion clears the rounds already run",
   );
   // The cap too: findings reported above the cap — a limit lowered on resume, or rows re-decided between segments — are cleared by the raise.
-  assert.deepEqual(suggestResumeLimits({ ...base, reported: 25, stoppedBecause: "max findings reached (10)" }), { maxFindings: 35 });
-  assert.deepEqual(suggestResumeLimits({ ...base, limits: limits({ maxTokens: 100_000_000 }), stoppedBecause: "token budget exhausted (100000000 tokens)" }), { maxTokens: 150_000_000 });
-  assert.deepEqual(suggestResumeLimits({ ...base, limits: limits({ maxTokens: 170_000_000 }), stoppedBecause: "token budget exhausted (170000000 tokens)", tokensSpent: 85_000_000 }), { maxTokens: 255_000_000 }, "never below the ceiling that already failed");
-  assert.deepEqual(suggestResumeLimits({ ...base, stoppedBecause: "max findings reached (10)" }), { maxFindings: 20 });
-  assert.deepEqual(suggestResumeLimits({ ...base, stoppedBecause: "max findings reached (40)", limits: limits({ maxFindings: 40 }) }), { maxFindings: 50 });
+  // A capped run at its round cap gets rounds too (dogfood F-301): the loop checks the cap before the round limit.
+  assert.deepEqual(suggestResumeLimits({ ...base, reported: 25, stoppedBecause: "max findings reached (10)" }), { maxFindings: 35, maxRounds: 18 });
+  // At its round cap too: the resume would be refused for its rounds the moment the ceiling is raised (dogfood F-301).
+  assert.deepEqual(suggestResumeLimits({ ...base, limits: limits({ maxTokens: 100_000_000 }), stoppedBecause: "token budget exhausted (100000000 tokens)" }), { maxTokens: 150_000_000, maxRounds: 18 });
+  assert.deepEqual(suggestResumeLimits({ ...base, limits: limits({ maxTokens: 170_000_000 }), stoppedBecause: "token budget exhausted (170000000 tokens)", tokensSpent: 85_000_000 }), { maxTokens: 255_000_000, maxRounds: 18 }, "never below the ceiling that already failed");
+  assert.deepEqual(suggestResumeLimits({ ...base, stoppedBecause: "max findings reached (10)" }), { maxFindings: 20, maxRounds: 18 });
+  assert.deepEqual(suggestResumeLimits({ ...base, stoppedBecause: "max findings reached (40)", limits: limits({ maxFindings: 40 }) }), { maxFindings: 50, maxRounds: 18 });
+  assert.deepEqual(suggestResumeLimits({ ...base, roundsUsed: 3, stoppedBecause: "max findings reached (10)" }), { maxFindings: 20 }, "a round left: only the cap");
   // Queued work with no round left to do it in needs rounds, whatever the wording.
   assert.deepEqual(suggestResumeLimits({ ...base, stoppedBecause: "converged: no new information in the last rounds" }), { maxRounds: 18 });
   // Rounds left, or a clock that starts over: nothing to raise. A run stopped by its wall clock at its round cap still needs the rounds: the loop would refuse it there first.
@@ -142,7 +145,9 @@ test("suggestResumeLimits: a spent token ceiling is raised whatever the stop rea
   const base = { mode: "change", roundsUsed: 2, tokensSpent: 24, usageComplete: true, reported: 0, limits: limits({ maxRounds: 2, maxTokens: 20 }) };
   // Completion outranks the ceiling as the loop's reason, and the ceiling is what refused the coverage pass the run still owes (dogfood F-276).
   assert.deepEqual(suggestResumeLimits({ ...base, stoppedBecause: "reviewer signaled completion" }), { maxTokens: 36 }, "no rounds: a coverage pass bypasses the round limit");
-  assert.deepEqual(suggestResumeLimits({ ...base, stoppedBecause: "max findings reached (10)", limits: limits({ maxRounds: 2, maxTokens: 20, maxFindings: 10 }), reported: 10 }), { maxFindings: 20, maxTokens: 36 }, "the cap that stopped it, and the ceiling that refuses what follows");
+  // The cap that stopped it, the rounds its queued work has none of — the loop checks the cap before the round limit, so the cap alone would be refused for the rounds (dogfood F-301) — and the ceiling that refuses what follows.
+  assert.deepEqual(suggestResumeLimits({ ...base, stoppedBecause: "max findings reached (10)", limits: limits({ maxRounds: 2, maxTokens: 20, maxFindings: 10 }), reported: 10 }), { maxFindings: 20, maxRounds: 4, maxTokens: 36 });
+  assert.deepEqual(suggestResumeLimits({ ...base, roundsUsed: 1, tokensSpent: 0, stoppedBecause: "max findings reached (10)", limits: limits({ maxRounds: 2, maxTokens: null, maxFindings: 10 }), reported: 10 }), { maxFindings: 20 }, "a round left and no ceiling spent: only the cap");
   assert.deepEqual(suggestResumeLimits({ ...base, tokensSpent: 19, stoppedBecause: "reviewer signaled completion" }), {}, "a ceiling not spent raises nothing");
   assert.match(
     wouldStopMessage(RUN, "reviewer signaled completion", { ...base, stoppedBecause: "reviewer signaled completion" }),

@@ -15,17 +15,18 @@ export interface FindServiceResult extends FindOutcome {
  * stopped it raised, and — from `again` — the inputs a resume cannot
  * inherit: the `--rule` path and the user background the run started with,
  * which the checkpoint keeps as hashes. Null when nothing is left to
- * continue — a complete run, or one a resume would refuse: the supervisor's
- * `resumable` is the preflight's own rule (discovery open, candidates
- * queued, or diff still unread), so a run whose reviewer signaled
- * completion with an empty queue and a read diff prints no command,
- * whatever stopped it.
+ * continue. The supervisor's `resumable` is the preflight's own rule —
+ * discovery open, candidates queued, or diff still unread — so an
+ * incomplete run with none of these prints no command, whatever stopped it;
+ * and a complete run whose ceiling refused the coverage pass for diff no
+ * session read prints one (dogfood F-299): its review stands, and the
+ * command continues it to read the rest.
  */
 export function resumeHint(
   result: Pick<FindServiceResult, "runId" | "incomplete" | "resumable" | "stoppedBecause" | "rounds" | "limits" | "estimatedTokens" | "usageComplete" | "findings">,
   again: ResumeAgain = {},
 ): string | null {
-  if (!result.incomplete || !result.resumable) return null;
+  if (!result.resumable) return null;
   return resumeCommand(result.runId, suggestResumeLimits({
     mode: "change",
     stoppedBecause: result.stoppedBecause === "completed" ? null : result.stoppedBecause,

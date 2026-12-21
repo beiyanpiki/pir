@@ -154,12 +154,18 @@ test("the text report and the resume hint name only the limit that stopped the r
 
   const outcome = (over = {}) => ({ runId: "run-1", incomplete: true, resumable: true, stoppedBecause: "max rounds reached (12)", rounds: new Array(12).fill({}), limits: { maxRounds: 12, maxTokens: null, maxWallClockMs: null, maxFindings: 10, maxVerificationsPerRound: 8, verifyConcurrency: 1, minConfidence: 0 }, estimatedTokens: 85_000_000, usageComplete: true, findings: [], ...over });
   assert.equal(resumeHint(outcome()), "pir find --resume run-1 --max-rounds 18");
-  assert.equal(resumeHint(outcome({ stoppedBecause: "token budget exhausted (100000000 tokens)", limits: { ...outcome().limits, maxTokens: 100_000_000 } })), "pir find --resume run-1 --max-tokens 150000000");
-  assert.equal(resumeHint(outcome({ stoppedBecause: "max findings reached (10)" })), "pir find --resume run-1 --max-findings 20");
+  // At its round cap, a run needs the rounds whatever stopped it: the loop would refuse it there the moment the other ceiling is raised (dogfood F-301).
+  assert.equal(resumeHint(outcome({ stoppedBecause: "token budget exhausted (100000000 tokens)", limits: { ...outcome().limits, maxTokens: 100_000_000 } })), "pir find --resume run-1 --max-rounds 18 --max-tokens 150000000");
+  assert.equal(resumeHint(outcome({ stoppedBecause: "max findings reached (10)" })), "pir find --resume run-1 --max-rounds 18 --max-findings 20");
+  // Rounds left: only the ceiling that stopped it.
+  assert.equal(resumeHint(outcome({ stoppedBecause: "token budget exhausted (100000000 tokens)", rounds: new Array(3).fill({}), limits: { ...outcome().limits, maxTokens: 100_000_000 } })), "pir find --resume run-1 --max-tokens 150000000");
+  assert.equal(resumeHint(outcome({ stoppedBecause: "max findings reached (10)", rounds: new Array(3).fill({}) })), "pir find --resume run-1 --max-findings 20");
   assert.equal(resumeHint(outcome({ stoppedBecause: "converged: no new information in the last rounds", rounds: new Array(5).fill({}) })), "pir find --resume run-1", "nothing to raise, so nothing is raised");
   // At its round cap, a run needs the rounds whatever else stopped it: the loop would refuse it there first.
   assert.equal(resumeHint(outcome({ stoppedBecause: "converged: no new information in the last rounds" })), "pir find --resume run-1 --max-rounds 18");
-  assert.equal(resumeHint(outcome({ incomplete: false, stoppedBecause: "reviewer signaled completion" })), null);
+  assert.equal(resumeHint(outcome({ incomplete: false, resumable: false, stoppedBecause: "reviewer signaled completion" })), null);
+  // Complete, with diff no session read: the command is printed all the same — it continues the run to read it (dogfood F-299).
+  assert.equal(resumeHint(outcome({ incomplete: false, stoppedBecause: "reviewer signaled completion", rounds: new Array(12).fill({}), limits: { ...outcome().limits, maxTokens: 85_000_000 } })), "pir find --resume run-1 --max-tokens 127500000");
   assert.equal(resumeHint(outcome({ resumable: false, stoppedBecause: "reviewer signaled completion" })), null, "a run whose reviewer finished with an empty queue is not continued by raising anything");
   // The findings cap is checked before completion: a capped run whose queue drained and whose reviewer had signaled completion has nothing a resume picks up, however it is incomplete.
   assert.equal(resumeHint(outcome({ resumable: false, stoppedBecause: "max findings reached (10)" })), null, "no command is printed for a run the preflight would refuse (dogfood F-269)");

@@ -297,8 +297,14 @@ export function suggestResumeLimits(standing: ResumeStanding): ResumeOverrides {
     suggested.maxTokens = standing.limits.maxTokens === null ? null : Math.ceil(Math.max(standing.tokensSpent, standing.limits.maxTokens) * 1.5);
   } else if (reason.startsWith("max findings reached")) {
     suggested.maxFindings = Math.max(standing.limits.maxFindings ?? 10, standing.reported) + 10;
-  } else if (reason !== "reviewer signaled completion" && standing.mode === "change" && standing.limits.maxRounds !== null && standing.roundsUsed >= standing.limits.maxRounds) {
-    // A reviewer's completion leaves no round to run — what may follow is a coverage pass, which bypasses the round limit.
+  }
+  // A run that stopped with work queued and no round left to do it in gets
+  // rounds too, whatever stopped it: the loop checks the findings cap before
+  // the round limit, so a capped run at its round limit is refused for its
+  // rounds the moment the cap is raised (dogfood F-301). A reviewer's
+  // completion leaves no round to run — what may follow is a coverage pass,
+  // which bypasses the round limit.
+  if (suggested.maxRounds === undefined && reason !== "reviewer signaled completion" && standing.mode === "change" && standing.limits.maxRounds !== null && standing.roundsUsed >= standing.limits.maxRounds) {
     suggested.maxRounds = raiseRounds(Math.max(standing.limits.maxRounds, standing.roundsUsed));
   }
   // A run that stopped by its reviewer's completion with its token ceiling spent

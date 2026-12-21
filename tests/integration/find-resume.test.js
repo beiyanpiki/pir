@@ -382,7 +382,10 @@ test("resume: a process that died mid-round is told from a live one by the heart
     assert.equal(after.findings[0].status, "rejected");
     assert.equal(after.estimatedTokens, 3 * USAGE.totalTokens, "the two sessions the boundary recorded, and the one session after it");
     assert.equal(again.memory.findings.runById(runId).status, "completed");
-  } finally { f.cleanup(); }
+  } finally {
+    try { again.memory.close(); } catch { /* already closed by the test */ }
+    f.cleanup();
+  }
 
   // A heartbeat still fresh although its process is known to be gone: --resume-force continues the run, and nothing else about the resume changes.
   const g = await fixture();
@@ -438,10 +441,7 @@ test("resume latest: a run still being executed, and one whose reviewer signaled
     await assert.rejects(findIssues({ ...f.ctx, factory: idle, options: { maxRounds: 3, resume: { selector: "latest" } } }), refused(/no change review can be resumed in this project/));
     await assert.rejects(findIssues({ ...f.ctx, factory: idle, options: { maxRounds: 3, resume: { selector: broken.runId } } }), refused(/its reviewer signaled completion, and what it left unfinished/));
     assert.equal(idle.sessions.length, 0);
-  } finally {
-    try { again.memory.close(); } catch { /* already closed by the test */ }
-    f.cleanup();
-  }
+  } finally { f.cleanup(); }
 });
 
 test("resume: a process that died during round 1 continues from the checkpoint written before it (dogfood F-266)", async () => {
@@ -573,4 +573,111 @@ test("resume: a run that stopped at its findings cap with nothing a resume picks
     assert.equal(idle.sessions.length, 0);
     assert.equal(f.ctx.memory.checkpoints.latestResumableRunId("change"), null);
   } finally { f.cleanup(); }
+});
+
+test("resume: a run that stands complete with diff no session read is resumable — the ceiling refused its coverage pass (dogfood F-299, F-303)", async () => {
+  const f = await fixture();
+  // The reviewer reads none of the diff, records nothing and asks for no more rounds; the token ceiling then refuses the coverage pass. Nothing is incomplete.
+  const first = factory(async (tools) => { await finish(tools); }, reject, false);
+  const idle = idleFactory();
+  try {
+    const before = await findIssues({ ...f.ctx, factory: first, options: { maxTokens: USAGE.totalTokens } });
+    assert.equal(before.stoppedBecause, "reviewer signaled completion", "completion outranks the ceiling as the loop's reason");
+    assert.equal(before.incomplete, false, "complete as it stands: nothing is queued and no verification errored, so no exit code moves");
+    assert.equal(f.ctx.memory.findings.runById(before.runId).status, "completed");
+    assert.equal(before.resumable, true, "diff no session has read is work a resume picks up");
+    assert.equal(f.ctx.memory.checkpoints.load(before.runId).resumable, true, "the checkpoint says so beside a complete row");
+    assert.equal(f.ctx.memory.checkpoints.latestResumableRunId("change"), before.runId, "and latest names it");
+    assert.equal(resumeHint(before), `pir find --resume ${before.runId} --max-tokens 18`, "a complete result prints the command that reads the rest");
+    // Under the spent ceiling the preflight refuses, and says what moves it.
+    await assert.rejects(
+      findIssues({ ...f.ctx, factory: idle, options: { resume: { selector: before.runId } } }),
+      refused(/stopped because reviewer signaled completion with its token ceiling spent and diff still unread: the coverage pass a resume would run needs --max-tokens above 12 tokens or unlimited \(try --max-tokens 18\)$/),
+    );
+    assert.equal(idle.sessions.length, 0);
+    // Raised, and by id or by latest: the resumed segment's one round is the coverage pass, and with the diff read nothing is left to continue.
+    const second = factory(async (tools) => {
+      await tools("read_code").execute({ path: "src/counter.ts", revision: "head" });
+      await finish(tools);
+    }, reject, false);
+    const after = await findIssues({ ...f.ctx, factory: second, options: { maxTokens: 100, resume: { selector: "latest" } } });
+    assert.equal(after.runId, before.runId);
+    assert.equal(after.resumed, true);
+    assert.equal(second.sessions.length, 1, "one reviewer session: the coverage pass");
+    assert.equal(after.rounds.filter((round) => round.coveragePass).length, 1);
+    assert.equal(after.incomplete, false);
+    assert.equal(after.resumable, false, "nothing is left: the queue is empty, the reviewer is done and the diff is read");
+    assert.equal(resumeHint(after), null);
+    assert.equal(f.ctx.memory.findings.runById(after.runId).status, "completed");
+    assert.equal(f.ctx.memory.checkpoints.latestResumableRunId("change"), null);
+    await assert.rejects(findIssues({ ...f.ctx, factory: idle, options: { maxTokens: 500, resume: { selector: before.runId } } }), refused(/is complete: there is nothing to continue/));
+  } finally { f.cleanup(); }
+});
+
+/** A change large enough that round 1 fans out over slices (ADR 0027): five added files of about 11,300 diff characters each — two fit a slice, three do not. */
+function sliceRepo() {
+  const repo = createTempGitRepo("pir-resume-slices-");
+  const base = "// base line 1\n// base line 2\n// base line 3\n";
+  const names = ["a", "b", "c", "d", "e"];
+  const added = (name) => Array.from({ length: 194 }, (_, index) => `export const value${name}_${String(index).padStart(4, "0")} = "${"v".repeat(24)}";\n`).join("");
+  for (const name of names) repo.write(`src/${name}.ts`, base);
+  repo.commit("baseline");
+  for (const name of names) repo.write(`src/${name}.ts`, `${base}${added(name)}`);
+  repo.commit("large change");
+  return repo;
+}
+
+test("resume: a run continued from its round-0 checkpoint fans round 1 out over slices as a new run does (dogfood F-302)", async () => {
+  const repo = sliceRepo();
+  const dbPath = path.join(repo.dir, "memory.sqlite");
+  const ctx = await createAppContext(repo.dir, { noSyncIndex: true, dbPath });
+  // A slice session reads at head the new-side region of every hunk its delivered block carries — what its finish_round requires — then finishes.
+  const sliceReviewer = async (tools, prompt) => {
+    const block = prompt.slice(prompt.indexOf("=== SLICE DIFF"), prompt.indexOf("=== END SLICE DIFF ==="));
+    assert.ok(block, "the prompt carries the slice's diff");
+    const files = [...block.matchAll(/^## "([^"]+)" \[/gm)];
+    for (const [index, file] of files.entries()) {
+      const section = block.slice(file.index, files[index + 1]?.index ?? block.length);
+      for (const match of section.matchAll(/@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/g)) {
+        const start = Number(match[1]);
+        const count = match[2] === undefined ? 1 : Number(match[2]);
+        await tools("read_code").execute({ path: file[1], revision: "head", startLine: start, endLine: start + Math.max(count, 1) - 1 });
+      }
+    }
+    await finish(tools);
+  };
+  let died = false;
+  const dying = factory(async (tools, prompt) => {
+    if (!died) {
+      // The first slice's session: the process dies inside round 1, before any slice is done.
+      died = true;
+      ctx.memory.close();
+      throw new Error("process died");
+    }
+    await sliceReviewer(tools, prompt);
+  }, reject, false);
+  try {
+    await assert.rejects(findIssues({ ...ctx, factory: dying, options: { slices: "auto" } }));
+    const again = await createAppContext(repo.dir, { noSyncIndex: true, dbPath });
+    try {
+      const runId = again.memory.findings.latestRun("change").id;
+      assert.equal(again.memory.checkpoints.load(runId).round, 0);
+      again.memory.store.run("UPDATE review_runs SET updated_at = ? WHERE id = ?", Date.now() - RESUME_HEARTBEAT_STALE_MS, runId);
+      const second = factory(sliceReviewer, reject, false);
+      const after = await findIssues({ ...again, factory: second, options: { slices: "auto", resume: { selector: runId } } });
+      assert.equal(after.runId, runId);
+      assert.equal(after.resumed, true);
+      const prompts = second.prompts.filter((prompt) => prompt.role === "code reviewer").map((prompt) => prompt.text);
+      assert.ok(prompts.length >= 2, `round 1 ran one session per slice: ${prompts.length}`);
+      assert.ok(prompts.every((prompt) => /^SLICE \d+ OF \d+:/m.test(prompt)), "every reviewer session of the resumed round 1 is a slice session");
+      assert.equal(after.rounds[0].slices?.total, prompts.length, "the round is recorded as a fan-out");
+      assert.deepEqual(after.rounds[0].slices?.failed, []);
+      assert.equal(after.incomplete, false, "every slice was reviewed as its own: none passed for a review nobody gave");
+    } finally {
+      try { again.memory.close(); } catch { /* already closed by the test */ }
+    }
+  } finally {
+    try { ctx.memory.close(); } catch { /* closed by the test */ }
+    repo.cleanup();
+  }
 });
