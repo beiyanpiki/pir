@@ -185,12 +185,17 @@ export function useLiveRun(input: {
   // A waiting stream is quiet by design: a resume started elsewhere — the
   // dialog's "In this checkout" command — never reaches it, and the page would
   // go on saying it watches a run that has already finished (dogfood F-361).
-  // While it waits, the record is read again from time to time.
+  // While it waits, the record is read again from time to time. Waiting is
+  // the page's to say — a run it does not see executing, on an open stream —
+  // whichever way the server answered it: `waiting` when it holds nothing of
+  // the run, the ended segment's replay and `ready` when it still does, within
+  // its grace (dogfood F-432).
+  const waiting = (connection === "open" || connection === "watching") && projection.executionState !== "running";
   useEffect(() => {
-    if (connection !== "watching") return;
+    if (!waiting) return;
     const timer = setInterval(() => calibrate(), WATCHING_POLL_MS);
     return () => clearInterval(timer);
-  }, [connection, calibrate]);
+  }, [waiting, calibrate]);
 
   return { events, projection, connection, calibrating };
 }

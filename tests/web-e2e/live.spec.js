@@ -574,3 +574,21 @@ test("a page waiting for a resume reads the run's record again while it waits, s
   await expect(page.getByText("Watching for a resume")).toHaveCount(0);
   await expect(page.getByText("This page is watching for it")).toHaveCount(0);
 });
+
+test("a page that watches a stopped run through the replay of its ended segment — the server still holds it, within its grace — reads the record again too (dogfood F-432)", async ({ page }) => {
+  await page.clock.install();
+  // Inside the registry's grace the server answers the waiting request with the ended segment and `ready`, not `waiting`: the stream is open, and the page is watching all the same.
+  opening = [
+    liveRunStart(1),
+    { kind: "progress", seq: 2, ts: 1, runId: liveRun, projectId: projectA, phase: "round-end", round: 1, message: "round 1", roundInfo: roundOne },
+    { kind: "run-end", seq: 3, ts: 2, runId: liveRun, projectId: projectA, status: "incomplete", stoppedBecause: "max rounds reached (1)", durationMs: 9000, counts: { rounds: 1, candidates: 1, confirmed: 0, rejected: 0, uncertain: 0, pending: 1 }, findings: [] },
+    { kind: "ready", runId: liveRun },
+  ];
+  const phaseRef = { phase: "stopped" };
+  await stoppedRunPage(page, phaseRef);
+  await expect(page.getByText("Live", { exact: true })).toHaveCount(0);
+  phaseRef.phase = "completed";
+  await page.clock.runFor(31_000);
+  await expect(page.getByRole("heading", { name: "Review finished" })).toBeVisible();
+  await expect(page.getByText("Watching for a resume")).toHaveCount(0);
+});

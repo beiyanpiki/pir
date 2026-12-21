@@ -247,6 +247,45 @@ test("a detail fetched before the resume, carrying the ended segment's end, does
   assert.equal(state.executionState, "completed");
 });
 
+test("a detail fetched before the resume with no registry copy at all — this server holds nothing of the run — does not end a run the stream saw start again either (dogfood F-433)", () => {
+  let state = createLiveRunProjection("r1");
+  state = reduceLiveRunProjection(state, { type: "detail", detail: stoppedDetail(true) });
+  state = reduceLiveRunProjection(state, { type: "event", event: { ...base, seq: 1, ts: 500, kind: "run-start", mode: "change", base: "b", head: "h", model: null } });
+  assert.equal(state.executionState, "running");
+  // A REST snapshot taken at ts 100 — the row as it stopped — lands now with no `live` at all: the registry of the page's server does not hold a run that was resumed elsewhere.
+  const { live: _live, ...noRegistry } = stoppedDetail(true);
+  state = reduceLiveRunProjection(state, { type: "detail", detail: noRegistry });
+  assert.equal(state.executionState, "running", "a finish older than the start the stream saw is the segment that ended, not this run's state");
+  assert.equal(state.end, null);
+  // The segment goes on and the page follows it: a progress event is not pinned behind an ended state.
+  state = reduceLiveRunProjection(state, { type: "event", event: { ...base, seq: 2, ts: 600, kind: "progress", phase: "verify", round: 2, message: "Verifying" } });
+  assert.equal(state.phase, "verify");
+  assert.equal(state.executionState, "running");
+  // A row that finished after that start is the run's, registry copy or not: the run was written down again.
+  const { live: _again, ...finished } = stoppedDetail(false);
+  state = reduceLiveRunProjection(state, { type: "detail", detail: { ...finished, run: { ...finished.run, status: "completed", incomplete: false, finishedAt: 900 } } });
+  assert.equal(state.executionState, "completed");
+});
+
+test("a run continued elsewhere and finished there replaces the end of the segment a page folded from its replay — the row's finish is the newer fact (dogfood F-432)", () => {
+  let state = createLiveRunProjection("r1");
+  // A page opened on the stopped run inside the registry's grace folds the ended segment's replay: its end, at ts 200.
+  state = reduceLiveRunProjection(state, { type: "event", event: { ...base, seq: 1, ts: 100, kind: "run-start", mode: "change", base: "b", head: "h", model: null }, replay: true });
+  state = reduceLiveRunProjection(state, { type: "event", event: { ...base, seq: 2, ts: 200, kind: "run-end", status: "incomplete", stoppedBecause: "max rounds reached (1)", durationMs: 9, counts: { rounds: 1, candidates: 1, confirmed: 0, rejected: 0, uncertain: 0, pending: 1 }, findings: [] }, replay: true });
+  assert.equal(state.executionState, "incomplete");
+  assert.ok(state.end);
+  // The record read again says what it said: the row of the segment that ended — finished before that end was emitted — leaves the folded end in place.
+  state = reduceLiveRunProjection(state, { type: "detail", detail: { ...stoppedDetail(true), live: null } });
+  assert.equal(state.executionState, "incomplete");
+  assert.ok(state.end, "the same segment's row does not unseat its folded end");
+  // Continued elsewhere and finished there: the row says so with a later finish, and nothing reached the stream.
+  state = reduceLiveRunProjection(state, { type: "detail", detail: { ...stoppedDetail(false), run: { ...stoppedDetail(false).run, status: "completed", incomplete: false, finishedAt: 300, rounds: 2, confirmed: 1 }, live: null } });
+  assert.equal(state.executionState, "completed");
+  assert.equal(state.end, null, "the folded end was the segment's that ended before");
+  assert.equal(state.phase, null, "and so was its phase");
+  assert.deepEqual(state.counts, { rounds: 2, candidates: 1, confirmed: 1, rejected: 0, uncertain: 0, pending: 0 }, "and the counts are the row's");
+});
+
 test("control frames change nothing in the projection", () => {
   const state = createLiveRunProjection("r1");
   assert.equal(reduceLiveRunProjection(state, { type: "event", event: { kind: "waiting", runId: "r1" } }), state);
