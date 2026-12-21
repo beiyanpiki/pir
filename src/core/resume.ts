@@ -373,9 +373,17 @@ export function resumeCommand(runId: string, suggested: ResumeOverrides, mode: "
   return parts.join(" ");
 }
 
-/** A value the way a POSIX shell reads it literally: in single quotes, an embedded quote closed, escaped and reopened. */
+/**
+ * A value the way a POSIX shell reads it literally: in single quotes, an embedded
+ * quote closed, escaped and reopened. One with line breaks cannot stay on one
+ * line that way, and a printed command is one line: it is quoted `$'…'`, its
+ * breaks written `\n`, which bash and zsh read back as the text it was
+ * (dogfood F-388); a shell without that quoting takes the text from
+ * `--background-file`.
+ */
 export function shellQuote(value: string): string {
-  return `'${value.replace(/'/g, "'\\''")}'`;
+  if (!/[\r\n]/.test(value)) return `'${value.replace(/'/g, "'\\''")}'`;
+  return `$'${value.replace(/\\/g, "\\\\").replace(/'/g, "\\'").replace(/\r/g, "\\r").replace(/\n/g, "\\n")}'`;
 }
 
 /** A token count the way an operator reads one — `85.0M`, `430.0K`, `912` — with `~` in front while any session's usage is an estimate. */
