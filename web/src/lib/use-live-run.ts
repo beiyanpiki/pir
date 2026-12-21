@@ -45,6 +45,10 @@ export function useLiveRun(input: {
   const pendingRef = useRef<Array<{ event: RunEvent; replay: boolean }>>([]);
   const flushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const maxSeqRef = useRef(0);
+  // True once this page has watched the run for the segment that continues
+  // it, until that segment arrives on its stream or nothing is left to
+  // continue (dogfood F-490).
+  const watchingRef = useRef(false);
   // The ts of the last `run-end` this page folded, when it folded one.
   const foldedEndTsRef = useRef<number | null>(null);
   const readyRef = useRef(false);
@@ -72,6 +76,12 @@ export function useLiveRun(input: {
     const pending = pendingRef.current;
     if (pending.length === 0) return;
     pendingRef.current = [];
+    // A start that is not a connection's replay is the segment that continues
+    // the run, on this stream: the page is live from this fold on, and its
+    // events calibrate it. Said here, with the projection that says so — a
+    // render between the start's arrival and this fold still reads the run as
+    // stopped, and would arm the watch again.
+    if (pending.some(({ event, replay }) => event.kind === "run-start" && !replay)) watchingRef.current = false;
     setEvents((previous) => mergeEvents(previous ?? [], pending.map((entry) => entry.event)));
     setProjection((previous) => pending.reduce((state, { event, replay }) => reduceLiveRunProjection(state, { type: "event", event, replay }), previous));
   }, []);
@@ -105,6 +115,7 @@ export function useLiveRun(input: {
     verifierIdsRef.current = new Set();
     maxSeqRef.current = 0;
     foldedEndTsRef.current = null;
+    watchingRef.current = false;
     readyRef.current = false;
     lastCalibrationRef.current = 0;
     setEvents(null);
@@ -177,7 +188,11 @@ export function useLiveRun(input: {
     }
   }, [calibrate, flush, projectId, runId, startSequenceOver]);
 
-  const connection = useRunEvents(enabled ? runId : null, true, onEvent, { waitForResume });
+  // A page that watches asks a reconnecting stream to wait as well: the run
+  // it watches may be continued elsewhere by then — its record says running,
+  // which is no reason to wait, for a resume on this server — and a stream
+  // that reconnected without the wait would be refused, and the watch with it.
+  const connection = useRunEvents(enabled ? runId : null, true, onEvent, { waitForResume: waitForResume || watchingRef.current });
 
   useEffect(() => {
     setProjection((previous) => reduceLiveRunProjection(previous, { type: "connection", state: connection }));
@@ -194,8 +209,21 @@ export function useLiveRun(input: {
   // watches too, although its row says running and the projection with it:
   // the page reads it as stopped, and a resume started elsewhere is not
   // something its stream would tell (dogfood F-459).
-  const waiting = (connection === "open" || connection === "watching")
-    && (projection.executionState !== "running" || isDeadProcess(detailRef.current));
+  //
+  // The watch outlives what started it (dogfood F-490). Continued from a
+  // terminal, that run is read as executing again — its heartbeat is fresh —
+  // but nothing of the segment reaches this page's stream, and a watch that
+  // ended when the row looked alive again left the page on "in progress" for
+  // good. So a page that has watched keeps reading the record until the
+  // segment that continues the run arrives on its stream, or until the run has
+  // nothing left to continue.
+  const streamUp = connection === "open" || connection === "watching";
+  const current = detailRef.current;
+  const executing = current !== null && current.run.status === "running" && current.run.finishedAt === null && !isDeadProcess(current);
+  const stoppedOrDead = projection.executionState !== "running" || isDeadProcess(current);
+  if (streamUp && stoppedOrDead) watchingRef.current = true;
+  if (!executing && current?.resume?.resumable !== true) watchingRef.current = false;
+  const waiting = streamUp && (stoppedOrDead || watchingRef.current);
   useEffect(() => {
     if (!waiting) return;
     const timer = setInterval(() => calibrate(), WATCHING_POLL_MS);

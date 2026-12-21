@@ -100,8 +100,13 @@ export function reduceLiveRunProjection(state: LiveRunProjection, action: Projec
     const end = refinished ? null : state.end ?? (staleEnd || supersededEnd ? null : liveEnd);
     // A run the stream has already seen restart is running while the registry
     // holds it without an end, whatever a row fetched a moment earlier says —
-    // an end older than that start is the same row's.
-    const restarted = seenSince && ((live !== null && live !== undefined && (live.end === null || staleEnd)) || staleRow);
+    // an end older than that start is the same row's. A row finished after
+    // that start is not from a moment earlier: the segment the page saw start
+    // died without an end reaching the registry, which keeps it without one
+    // for good, and the run was continued elsewhere and written down there
+    // (dogfood F-489).
+    const finishedSinceStart = state.runStartedAt !== null && terminal(rowStatus) && run.finishedAt !== null && run.finishedAt > state.runStartedAt;
+    const restarted = seenSince && ((live !== null && live !== undefined && (live.end === null || staleEnd) && !finishedSinceStart) || staleRow);
     // A stopped run's row that says it stopped again is the newest fact about it — continued elsewhere and finished there, which no
     // stream of this server told (dogfood F-361); a row that says it runs is not, for a snapshot fetched before a restart says so too.
     const executionState: ExecutionState = end?.status as ExecutionState

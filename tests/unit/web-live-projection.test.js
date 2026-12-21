@@ -189,20 +189,20 @@ test("a page opened on a stopped, resumable run knows only its record until the 
   assert.equal(state.end, null, "no end was ever folded: the run ended before this page watched");
   assert.equal(state.rounds.length, 1, "the rounds the manifest recorded are the run's so far");
 
-  // The resumed segment's run-start, live on the waiting stream.
-  state = reduceLiveRunProjection(state, { type: "event", event: { ...base, seq: 1, kind: "run-start", mode: "change", base: "b", head: "h", model: null } });
+  // The resumed segment's run-start, live on the waiting stream — at ts 500, after the finish the stopped row carries.
+  state = reduceLiveRunProjection(state, { type: "event", event: { ...base, seq: 1, ts: 500, kind: "run-start", mode: "change", base: "b", head: "h", model: null } });
   assert.equal(state.executionState, "running", "the run is running again");
   assert.equal(state.phase, null);
   assert.equal(state.counts, null);
   assert.equal(state.rounds.length, 1, "its rounds continue, they do not restart");
 
-  // A REST snapshot fetched a moment before the row was reopened says incomplete; the registry holds the run without an end.
-  state = reduceLiveRunProjection(state, { type: "detail", detail: { ...stoppedDetail(true), live: { end: null, lastEventAt: 11, sessions: [] } } });
+  // A REST snapshot fetched a moment before the row was reopened says incomplete — its finish, at 100, is the stopped segment's, from before the start the stream saw; the registry holds the run without an end.
+  state = reduceLiveRunProjection(state, { type: "detail", detail: { ...stoppedDetail(true), live: { end: null, lastEventAt: 501, sessions: [] } } });
   assert.equal(state.executionState, "running", "a stale row does not end a run the stream saw restart");
 
-  state = reduceLiveRunProjection(state, { type: "event", event: { ...base, seq: 2, kind: "progress", phase: "round-end", round: 2, message: "round 2", roundInfo: { round: 2, candidates: 0, fresh: 0, confirmed: 1, rejected: 0, uncertain: 0, pending: 0, summary: "v", reviewerRan: false } } });
+  state = reduceLiveRunProjection(state, { type: "event", event: { ...base, seq: 2, ts: 600, kind: "progress", phase: "round-end", round: 2, message: "round 2", roundInfo: { round: 2, candidates: 0, fresh: 0, confirmed: 1, rejected: 0, uncertain: 0, pending: 0, summary: "v", reviewerRan: false } } });
   assert.equal(state.executionState, "running");
-  state = reduceLiveRunProjection(state, { type: "event", event: { ...base, seq: 3, kind: "run-end", status: "completed", stoppedBecause: "reviewer signaled completion", durationMs: 77, counts: { rounds: 2, candidates: 1, confirmed: 1, rejected: 0, uncertain: 0, pending: 0 }, findings: [] } });
+  state = reduceLiveRunProjection(state, { type: "event", event: { ...base, seq: 3, ts: 700, kind: "run-end", status: "completed", stoppedBecause: "reviewer signaled completion", durationMs: 77, counts: { rounds: 2, candidates: 1, confirmed: 1, rejected: 0, uncertain: 0, pending: 0 }, findings: [] } });
   assert.equal(state.executionState, "completed");
   assert.equal(state.end.durationMs, 77);
   assert.equal(state.counts.rounds, 2);
@@ -265,6 +265,25 @@ test("a detail fetched before the resume with no registry copy at all — this s
   const { live: _again, ...finished } = stoppedDetail(false);
   state = reduceLiveRunProjection(state, { type: "detail", detail: { ...finished, run: { ...finished.run, status: "completed", incomplete: false, finishedAt: 900 } } });
   assert.equal(state.executionState, "completed");
+});
+
+test("a run whose segment the stream saw start died with the registry still holding it, and was continued elsewhere and finished there — the row's later finish is the run's state (dogfood F-489)", () => {
+  let state = createLiveRunProjection("r1");
+  // The page replays the segment whose process died: nothing ended it, so its run-start is the replay's last frame and reads as live — at ts 500. The registry keeps the segment without an end.
+  const dead = () => ({ ...stoppedDetail(true), run: { ...stoppedDetail(true).run, status: "running", incomplete: false, stoppedBecause: null, finishedAt: null, durationMs: null }, resume: { resumable: true, looksLive: false }, live: { end: null, lastEventAt: 600, sessions: [] } });
+  state = reduceLiveRunProjection(state, { type: "detail", detail: dead() });
+  state = reduceLiveRunProjection(state, { type: "event", event: { ...base, seq: 1, ts: 500, kind: "run-start", mode: "change", base: "b", head: "h", model: null } });
+  assert.equal(state.executionState, "running");
+  // Continued from a terminal and finished there, at 900: the registry's copy says nothing of the run since the segment died.
+  const { live: _live, ...row } = stoppedDetail(false);
+  const finished = () => ({ ...row, run: { ...row.run, status: "completed", incomplete: false, stoppedBecause: "reviewer signaled completion", finishedAt: 900, durationMs: 400, rounds: 2, confirmed: 1 }, live: { end: null, lastEventAt: 600, sessions: [] } });
+  state = reduceLiveRunProjection(state, { type: "detail", detail: finished() });
+  assert.equal(state.executionState, "completed", "a row finished after the start the stream saw is not a snapshot from before it");
+  assert.equal(state.end, null, "no end reached this page: the counts are the row's");
+  assert.deepEqual(state.counts, { rounds: 2, candidates: 1, confirmed: 1, rejected: 0, uncertain: 0, pending: 0 });
+  // The record read again half a minute later, as a watching page does, says the same.
+  state = reduceLiveRunProjection(state, { type: "detail", detail: finished() });
+  assert.equal(state.executionState, "completed", "not running again behind the registry's copy");
 });
 
 test("a run continued elsewhere and finished there replaces the end of the segment a page folded from its replay — the row's finish is the newer fact (dogfood F-432)", () => {
