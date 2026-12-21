@@ -123,8 +123,11 @@ Usage:
                       tokens already spent count against --max-rounds and
                       --max-tokens: raise the limit that stopped the run,
                       every other limit is inherited. \`latest\` is the
-                      project's most recent resumable run. Refused (exit 2):
-                      a completed run, a run without a checkpoint, one whose
+                      project's most recent run that can be continued now
+                      (a live-looking run is skipped, and one whose reviewer
+                      signaled completion). Refused (exit 2):
+                      a completed run, a run whose reviewer signaled
+                      completion, a run without a checkpoint, one whose
                       heartbeat looks live, or one that would stop at once.
                       Cannot be combined with --uncommitted, --angles or
                       --slices — round 1 is over. Remote: forwarded as sent;

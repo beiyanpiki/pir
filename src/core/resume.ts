@@ -93,7 +93,12 @@ function nounOf(mode: "change" | "audit"): string {
  * commits; it starts nothing and writes nothing.
  */
 export async function resolveResume<S extends RunCheckpoint>(memory: Memory, request: ResumeRequest<S>): Promise<ResumePlan<S>> {
-  const runId = request.selector === "latest" ? memory.checkpoints.latestResumableRunId(request.mode) : request.selector;
+  // `latest` names the most recent run that can be continued now: a run still
+  // live (heartbeat fresh) has not stopped, so it is passed over — unless
+  // `--resume-force` is given, which takes the run even while it looks live.
+  const runId = request.selector === "latest"
+    ? memory.checkpoints.latestResumableRunId(request.mode, request.force ? {} : { liveSince: (request.now ?? Date.now()) - RESUME_HEARTBEAT_STALE_MS })
+    : request.selector;
   if (runId === null) {
     throw new ResumeRefusedError(`no ${nounOf(request.mode)} can be resumed in this project: no run of that kind stopped with work left to continue`);
   }
@@ -112,6 +117,9 @@ export async function resolveResume<S extends RunCheckpoint>(memory: Memory, req
   }
   const checkpoint = row.checkpoint as S;
   if (!row.resumable) {
+    if (run.status === "incomplete" && checkpoint.stoppedBecause === "reviewer signaled completion") {
+      throw new ResumeRefusedError(`run ${runId} has nothing a resume can continue: its reviewer signaled completion, and what it left unfinished — verification errors or a failed slice — is not work a resume picks up; start a new run`);
+    }
     throw new ResumeRefusedError(`run ${runId} is complete: there is nothing to continue, and its findings stand as they are`);
   }
 

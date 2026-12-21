@@ -100,7 +100,8 @@ that moves it: *has already run 12 round(s) … `--max-rounds` must be above
 12 (try `--max-rounds` 18)*, or *has already spent ~85.0M tokens …
 `--max-tokens` must be above that or unlimited*. A run that stopped by its
 reviewer's completion is refused the same way: what it left unfinished — a
-verifier error, a failed slice — is not work a resume picks up. The
+verifier error, a failed slice — is not work a resume picks up, and its
+checkpoint is written not resumable, so `latest` does not name it either. The
 convergence counter starts over at every resume, not only for a run that
 stopped as converged: the operator asked to go on, and a run stopped at its
 round cap after two dry rounds would otherwise be refused on the first
@@ -114,7 +115,10 @@ once a minute from session events, so one long session keeps it alive. A
 `running` row whose heartbeat is less than ten minutes old looks live, and
 the resume is refused; `--resume-force` says the caller knows that process
 is gone, and skips that check and nothing else — a complete run, another
-input or an empty next round are refused with it as without. The test is
+input or an empty next round are refused with it as without. `--resume
+latest` names the project's most recent run that can be continued now: a
+`running` row whose heartbeat is still fresh has not stopped and is passed
+over, and `--resume-force` is what lets `latest` take it. The test is
 made in the reopen's own `UPDATE` — `status != 'running' OR updated_at` no
 newer than the cutoff — so two resumes that pass the earlier read together
 still cannot both take the run. The resumed segment sends no heartbeat of

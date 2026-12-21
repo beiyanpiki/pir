@@ -261,3 +261,27 @@ test("isFindLoopState: the parts the resume path reads are checked, and a queue 
   assert.equal(isFindLoopState({ ...loop, changeCoverage: { paged: "x" } }), false);
   assert.equal(isFindLoopState(null), false);
 });
+
+test("resolveResume: latest names a run that can be continued now — a live-looking one only with --resume-force", async () => {
+  const seen = [];
+  const memory = memoryWith();
+  memory.checkpoints.latestResumableRunId = (...args) => { seen.push(args); return RUN; };
+  await resolveResume(memory, request({ selector: "latest" }));
+  const forced = await resolveResume(memory, request({ selector: "latest", force: true }));
+  assert.deepEqual(seen[0], ["change", { liveSince: NOW - RESUME_HEARTBEAT_STALE_MS }], "a live-looking run is passed over");
+  assert.deepEqual(seen[1], ["change", {}], "forced, it is taken");
+  assert.equal(forced.run.id, RUN);
+});
+
+test("resolveResume: a run whose reviewer signaled completion has nothing to continue, and says so", async () => {
+  const stored = checkpoint({ stoppedBecause: "reviewer signaled completion" });
+  await assert.rejects(
+    resolveResume(memoryWith({ stored, row: runRow({ status: "incomplete" }), resumable: false }), request()),
+    /has nothing a resume can continue: its reviewer signaled completion, and what it left unfinished — verification errors or a failed slice — is not work a resume picks up; start a new run$/,
+  );
+  // A completed run still reads as complete, even though its reviewer was the one that signaled it.
+  await assert.rejects(
+    resolveResume(memoryWith({ stored, row: runRow({ status: "completed" }), resumable: false }), request()),
+    /is complete: there is nothing to continue, and its findings stand as they are$/,
+  );
+});

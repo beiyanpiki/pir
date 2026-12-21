@@ -85,16 +85,34 @@ export class RunCheckpointStore {
   /**
    * The most recent run of a mode whose newest checkpoint may still be
    * resumed — what `--resume latest` names. Null when none is.
+   *
+   * `liveSince` is the heartbeat cutoff of a run still being executed: a
+   * `running` row whose heartbeat (`updated_at`) is newer than it has not
+   * stopped and is passed over — a row with no heartbeat on record cannot be
+   * told how old it is, so it is not live. Left out, every resumable row
+   * counts.
    */
-  latestResumableRunId(mode: "change" | "audit"): string | null {
-    const row = this.store.get<{ id: string }>(
-      `SELECT r.id AS id FROM review_runs r
-       JOIN run_checkpoints c ON c.run_id = r.id AND c.project_id = r.project_id
-       WHERE r.project_id = ? AND r.mode = ? AND c.resumable = 1
-       ORDER BY r.started_at DESC LIMIT 1`,
-      this.projectId,
-      mode,
-    );
+  latestResumableRunId(mode: "change" | "audit", options: { liveSince?: number } = {}): string | null {
+    const liveSince = options.liveSince;
+    const row = liveSince === undefined
+      ? this.store.get<{ id: string }>(
+        `SELECT r.id AS id FROM review_runs r
+         JOIN run_checkpoints c ON c.run_id = r.id AND c.project_id = r.project_id
+         WHERE r.project_id = ? AND r.mode = ? AND c.resumable = 1
+         ORDER BY r.started_at DESC LIMIT 1`,
+        this.projectId,
+        mode,
+      )
+      : this.store.get<{ id: string }>(
+        `SELECT r.id AS id FROM review_runs r
+         JOIN run_checkpoints c ON c.run_id = r.id AND c.project_id = r.project_id
+         WHERE r.project_id = ? AND r.mode = ? AND c.resumable = 1
+           AND (r.status != 'running' OR r.updated_at IS NULL OR r.updated_at <= ?)
+         ORDER BY r.started_at DESC LIMIT 1`,
+        this.projectId,
+        mode,
+        liveSince,
+      );
     return row?.id ?? null;
   }
 }

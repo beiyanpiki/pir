@@ -217,14 +217,15 @@ test("resume: a run that would stop where it stands is refused before any sessio
     assert.equal(done.incomplete, false);
     await assert.rejects(findIssues({ ...f.ctx, factory: idle, options: { maxRounds: 9, resume: { selector: done.runId } } }), refused(/is complete: there is nothing to continue/));
 
-    // A run whose reviewer signaled completion and left only a verifier error behind has nothing a resume can pick up either.
+    // A run whose reviewer signaled completion and left only a verifier error behind has nothing a resume can pick up either — and says so in its checkpoint, so `latest` passes it over.
     const errored = factory(async (tools) => { await record(tools, 0); await finish(tools); }, async (tools) => {
       await submitVerdictWithEvidence(tools, { verdict: "uncertain", rationale: "The provider cut the response short", uncertaintyReason: "provider-error" }, "src/counter.ts");
     });
     const broken = await findIssues({ ...f.ctx, factory: errored });
     assert.equal(broken.stoppedBecause, "reviewer signaled completion");
     assert.equal(broken.incomplete, true);
-    await assert.rejects(findIssues({ ...f.ctx, factory: idle, options: { maxRounds: 9, resume: { selector: broken.runId } } }), refused(/has nothing a resume can continue: it stopped because reviewer signaled completion, and no limit lifts that$/));
+    assert.equal(f.ctx.memory.checkpoints.load(broken.runId).resumable, false, "nothing is queued and discovery is done: the preflight would stop it at once");
+    await assert.rejects(findIssues({ ...f.ctx, factory: idle, options: { maxRounds: 9, resume: { selector: broken.runId } } }), refused(/has nothing a resume can continue: its reviewer signaled completion, and what it left unfinished — verification errors or a failed slice — is not work a resume picks up; start a new run$/));
     assert.equal(idle.sessions.length, 0);
   } finally { f.cleanup(); }
 
@@ -349,4 +350,45 @@ test("resume: a process that died mid-round is told from a live one by the heart
     // Force skips the liveness check alone: a run with nothing to continue is still refused.
     await assert.rejects(findIssues({ ...g.ctx, factory: idle, options: { maxRounds: 3, resume: { selector: before.runId, force: true } } }), refused(/is complete: there is nothing to continue/));
   } finally { g.cleanup(); }
+});
+
+test("resume latest: a run still being executed, and one whose reviewer signaled completion, are passed over", async () => {
+  const f = await fixture();
+  const stopper = () => factory(async (tools) => { await record(tools, 0); await finish(tools, ["the counter's callers"]); }, reject);
+  const finisher = () => factory(async (tools) => { await finish(tools); }, reject);
+  const idle = idleFactory();
+  try {
+    const older = await findIssues({ ...f.ctx, factory: stopper(), options: { maxRounds: 1, maxVerificationsPerRound: 1 } });
+    const live = await findIssues({ ...f.ctx, factory: stopper(), options: { maxRounds: 1, maxVerificationsPerRound: 1 } });
+    const setStartedAt = (runId, at) => f.ctx.memory.store.run("UPDATE review_runs SET started_at = ? WHERE id = ?", at, runId);
+    setStartedAt(older.runId, Date.now() - 20_000);
+    setStartedAt(live.runId, Date.now() - 10_000);
+
+    // The newer run is still executing: a `running` row whose heartbeat is fresh.
+    f.ctx.memory.store.run("UPDATE review_runs SET status = 'running', finished_at = NULL, updated_at = ? WHERE id = ?", Date.now(), live.runId);
+    // `latest` names what can be continued now: the live run has not stopped, so the older stopped run is it.
+    const resumed = await findIssues({ ...f.ctx, factory: finisher(), options: { maxRounds: 2, resume: { selector: "latest" } } });
+    assert.equal(resumed.runId, older.runId, "the run still executing is passed over");
+    assert.equal(resumed.resumed, true);
+    assert.equal(resumed.incomplete, false);
+
+    // Now only the live-looking run is resumable, and `latest` alone will not take it — it has not stopped.
+    await assert.rejects(findIssues({ ...f.ctx, factory: idle, options: { maxRounds: 3, resume: { selector: "latest" } } }), refused(/no change review can be resumed in this project/));
+    // `--resume-force` takes the run that looks live, and nothing else about the continue changes.
+    const forced = await findIssues({ ...f.ctx, factory: finisher(), options: { maxRounds: 3, resume: { selector: "latest", force: true } } });
+    assert.equal(forced.runId, live.runId);
+    assert.equal(forced.incomplete, false);
+    assert.equal(idle.sessions.length, 0);
+
+    // A newer run whose reviewer signaled completion (with a verifier error) has nothing to continue: `latest` passes it over too.
+    const errored = factory(async (tools) => { await record(tools, 0); await finish(tools); }, async (tools) => {
+      await submitVerdictWithEvidence(tools, { verdict: "uncertain", rationale: "The provider cut the response short", uncertaintyReason: "provider-error" }, "src/counter.ts");
+    });
+    const broken = await findIssues({ ...f.ctx, factory: errored });
+    assert.equal(broken.incomplete, true);
+    setStartedAt(broken.runId, Date.now());
+    await assert.rejects(findIssues({ ...f.ctx, factory: idle, options: { maxRounds: 3, resume: { selector: "latest" } } }), refused(/no change review can be resumed in this project/));
+    await assert.rejects(findIssues({ ...f.ctx, factory: idle, options: { maxRounds: 3, resume: { selector: broken.runId } } }), refused(/its reviewer signaled completion, and what it left unfinished/));
+    assert.equal(idle.sessions.length, 0);
+  } finally { f.cleanup(); }
 });

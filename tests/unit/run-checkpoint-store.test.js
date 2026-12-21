@@ -80,6 +80,35 @@ test("run_checkpoints: latestResumableRunId selects by mode and resumability, ne
   }
 });
 
+test("run_checkpoints: latestResumableRunId passes over a run whose heartbeat is fresh when given the liveness cutoff", () => {
+  const f = open();
+  try {
+    const older = runAt(f, 1000);
+    const newer = runAt(f, 2000);
+    f.checkpoints.save(older.id, payload(1), true);
+    f.checkpoints.save(newer.id, payload(1), true);
+    const now = Date.now();
+    // The older run has ended; the newer one is still executing: a `running` row with a fresh heartbeat.
+    f.store.run("UPDATE review_runs SET status = 'incomplete', finished_at = ?, updated_at = ? WHERE id = ?", now - 1000, now - 1000, older.id);
+    f.store.run("UPDATE review_runs SET status = 'running', updated_at = ? WHERE id = ?", now, newer.id);
+    // A run still being executed has not stopped: `latest` names the older run that did.
+    assert.equal(f.checkpoints.latestResumableRunId("change", { liveSince: now - 600_000 }), older.id);
+    // Once its heartbeat is ten minutes old its process is taken for gone, and it is the newest resumable run again.
+    assert.equal(f.checkpoints.latestResumableRunId("change", { liveSince: now }), newer.id);
+    // No cutoff: every resumable run counts, live-looking or not.
+    assert.equal(f.checkpoints.latestResumableRunId("change"), newer.id);
+    // A `running` row with no heartbeat on record cannot be told how old it is: not live.
+    f.store.run("UPDATE review_runs SET updated_at = NULL WHERE id = ?", newer.id);
+    assert.equal(f.checkpoints.latestResumableRunId("change", { liveSince: now - 600_000 }), newer.id);
+    // A fresh heartbeat does not make an ended run live: the row's status decides that first.
+    f.store.run("UPDATE review_runs SET updated_at = ? WHERE id = ?", now, newer.id);
+    f.store.run("UPDATE review_runs SET updated_at = ? WHERE id = ?", now, older.id);
+    assert.equal(f.checkpoints.latestResumableRunId("change", { liveSince: now - 600_000 }), older.id);
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("run_checkpoints: a run's checkpoint belongs to its project", () => {
   const f = open();
   try {

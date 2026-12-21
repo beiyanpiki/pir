@@ -1595,8 +1595,11 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
       status: incomplete ? "incomplete" : "completed",
       notes: `${state.stoppedBecause ?? "completed"}; ${state.pending.length} pending${sliceFailures.length > 0 ? `; ${sliceFailures.length} slice(s) failed: ${sliceFailures.map((failure) => failure.slice).join(", ")}` : ""}`,
     });
-    // An incomplete run can be resumed from here; a completed one has nothing left to continue.
-    saveCheckpoint(incomplete, state.stoppedBecause ?? "completed", rows);
+    // An incomplete run can be resumed from here — unless its reviewer signaled
+    // completion: nothing is queued and discovery is done, so the preflight
+    // would stop it at once (what it left unfinished is a verifier error or a
+    // failed slice, and a resume picks up neither).
+    saveCheckpoint(incomplete && state.stoppedBecause !== "reviewer signaled completion", state.stoppedBecause ?? "completed", rows);
     return rows;
   }, { immediate: true });
   const runVerdict = computeRunVerdict(state);
