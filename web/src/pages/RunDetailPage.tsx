@@ -46,7 +46,13 @@ interface Overview { projects: ProjectSummary[]; active: ActiveRunView[] }
 
 export function RunDetailPage() {
   const { projectId = "", runId = "" } = useParams();
-  const [resumeOpen, setResumeOpen] = useState(false);
+  // The dialog is open for a run, not for the page: `/runs/:projectId/:runId` renders one instance, and a state that
+  // only said "open" would carry a dialog opened on one run over to the next one navigated to, with the first run's
+  // draft (dogfood F-404). Which run it was opened on is what the state holds.
+  const [resumeOpenFor, setResumeOpenFor] = useState<string | null>(null);
+  const resumeOpen = resumeOpenFor === `${projectId}/${runId}`;
+  const openResume = (): void => setResumeOpenFor(`${projectId}/${runId}`);
+  const closeResume = (): void => setResumeOpenFor(null);
   const { get, update } = useQueryState({ tab: "overview" });
   const tab = pickTab(get("tab"));
   const findingId = get("finding") || null;
@@ -282,7 +288,7 @@ export function RunDetailPage() {
               {detail.data.resume && (detail.data.resume.resumable ? (
                 <>
                   <Space size={8} wrap>
-                    <Button size="small" type="primary" onClick={() => setResumeOpen(true)}>Resume…</Button>
+                    <Button size="small" type="primary" onClick={openResume}>Resume…</Button>
                     <span>Continue this run from its checkpoint under its own id — the dialog builds the command to run in a terminal.</span>
                   </Space>
                   {connection === "watching" && (
@@ -306,7 +312,7 @@ export function RunDetailPage() {
             <Space orientation="vertical" size={4}>
               <span>{`The review is complete and its findings stand, but a ceiling refused the coverage pass for ${unreadDiff ?? "part of the diff"}. A resume reads the rest under the run's own id.`}</span>
               <Space size={8} wrap>
-                <Button size="small" onClick={() => setResumeOpen(true)}>Resume…</Button>
+                <Button size="small" onClick={openResume}>Resume…</Button>
                 <span>The dialog builds the command with the ceiling raised.</span>
               </Space>
               {connection === "watching" && (
@@ -320,7 +326,7 @@ export function RunDetailPage() {
         <ResumeDialog
           key={resumeStandingKey}
           open={resumeOpen}
-          onClose={() => setResumeOpen(false)}
+          onClose={closeResume}
           runId={runId}
           resume={detail.data.resume}
           complete={detail.data.resume.complete === true}

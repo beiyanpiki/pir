@@ -241,6 +241,28 @@ test("a stopped run with nothing to continue says why and offers no Resume… ac
   await expect(page.getByRole("button", { name: "Resume…" })).toHaveCount(0);
 });
 
+test("the Resume… dialog is open for the run it was opened on: a page that moves to another run carries no dialog over (dogfood F-404)", async ({ page }) => {
+  await stoppedRun(page, resumeStanding);
+  // The other run can be continued too — stopped at another point — and its record answers for itself.
+  await page.route("**/api/runs/*/*", (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.split("/").length > 5) return route.fallback();
+    const id = url.pathname.split("/")[4];
+    const standing = id === runA ? resumeStanding : { ...resumeStanding, stoppedBecause: "max rounds reached (9)", roundsUsed: 9, limits: { ...resumeStanding.limits, maxRounds: 9 }, suggested: { maxRounds: 14 } };
+    route.fulfill({ json: detail(id, { run: run({ runId: id, status: "incomplete", incomplete: true, stoppedBecause: standing.stoppedBecause, finishedAt: 3, lastUpdatedAt: 3 }), resume: standing }) });
+  });
+  await page.getByRole("button", { name: "Resume…" }).click();
+  await expect(page.getByRole("dialog").getByText(`pir find --resume ${runA} --max-rounds 18`, { exact: true })).toBeVisible();
+
+  // The route's other params, under the one page instance.
+  await page.evaluate((url) => { history.pushState({}, "", url); dispatchEvent(new PopStateEvent("popstate")); }, `/runs/${projectA}/${runB}`);
+  await expect(page.getByText(/Stop reason: max rounds reached \(9\)\. Confirmed findings remain valid/)).toBeVisible();
+  // No dialog for a run the user did not ask to resume; its own action opens one for it.
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await page.getByRole("button", { name: "Resume…" }).click();
+  await expect(page.getByRole("dialog").getByText(new RegExp(`^pir find --resume ${runB} --max-rounds \\d+$`))).toBeVisible();
+});
+
 test("a run that started with a user background asks for it again before any command is offered", async ({ page }) => {
   await stoppedRun(page, { ...resumeStanding, needsBackground: true });
   await page.getByRole("button", { name: "Resume…" }).click();
