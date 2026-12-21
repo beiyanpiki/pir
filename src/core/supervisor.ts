@@ -1134,6 +1134,8 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
   // (`pir feedback` between two segments). The restored verdict takes the
   // row's status, so the counts, the verdict and the cap read what the report
   // shows (dogfood F-275); the row itself is never rewritten.
+  // A queued candidate the user decided against stays out of the report, but a session of an earlier segment recorded it: it and its row travel to the id maps, or that session's transcript loses the id (dogfood F-322).
+  const decided: typeof state.pending = [];
   if (loop) {
     for (const finding of state.verified) {
       const row = finding.rowId === undefined ? null : deps.memory.findings.get(finding.rowId);
@@ -1157,9 +1159,14 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
         return true;
       }
       if (row.status === "confirmed") state.verified.push({ ...candidate, status: "confirmed", severity: row.severity as VerifiedFinding["severity"], memoryMatches: [] });
+      else decided.push(candidate);
       return false;
     });
   }
+  const decidedRows = decided.flatMap((candidate) => {
+    const row = candidate.rowId === undefined ? null : deps.memory.findings.get(candidate.rowId);
+    return row ? [row] : [];
+  });
   const transcriptDir = transcriptsEnabled() ? runTranscriptDir(deps.memory.store.dbPath, run.id) : undefined;
   // A resumed run reports the whole run: its first segment's start, and the time every segment was active.
   const startedAtMs = resume ? resume.checkpoint.startedAt : Date.now();
@@ -1737,7 +1744,7 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
     // findings twice.
     deps.memory.store.transaction(() => {
       const failureRows = persistFindings(deps.memory, run.id, state);
-      mapSessionFindingIds(sessionFiles, [...failureRows.persisted, ...failureRows.pendingFindings], [...state.verified, ...state.pending]);
+      mapSessionFindingIds(sessionFiles, [...failureRows.persisted, ...failureRows.pendingFindings, ...decidedRows], [...state.verified, ...state.pending, ...decided]);
       deps.memory.findings.finishRun(run.id, {
         rounds: state.round, candidates: state.known.length, confirmed: state.verified.filter((f) => f.status === "confirmed").length,
         rejected: state.verified.filter((f) => f.status === "rejected").length, uncertain: state.verified.filter((f) => f.status === "uncertain").length,
@@ -1797,7 +1804,7 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
   // write the findings twice.
   const { persisted, pendingFindings } = deps.memory.store.transaction(() => {
     const rows = persistFindings(deps.memory, run.id, state);
-    mapSessionFindingIds(sessionFiles, [...rows.persisted, ...rows.pendingFindings], [...state.verified, ...state.pending]);
+    mapSessionFindingIds(sessionFiles, [...rows.persisted, ...rows.pendingFindings, ...decidedRows], [...state.verified, ...state.pending, ...decided]);
     deps.memory.findings.finishRun(run.id, {
       rounds: state.round, candidates: state.known.length,
       confirmed: state.verified.filter((f) => f.status === "confirmed").length,

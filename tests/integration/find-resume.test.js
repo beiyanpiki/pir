@@ -511,6 +511,10 @@ test("resume: a queued candidate the user decided between two segments is not ve
     assert.equal(f.ctx.memory.findings.list().length, 1, "and wrote nothing beside it");
     assert.equal(after.runVerdict, "correct", "the run's verdict reads what its rows show: nothing confirmed, nothing queued");
     assert.equal(after.incomplete, false);
+    // The session that recorded it still names it: the first segment's transcript keeps the id map of a candidate the user decided against (dogfood F-322).
+    const recorded = f.ctx.memory.checkpoints.load(after.runId).checkpoint.sessions.filter((session) => session.sessionKind === "reviewer");
+    assert.ok(recorded.length >= 1, "the first segment's reviewer session is among the run's");
+    assert.ok(recorded.some((session) => (session.findingIdMap ?? []).some((entry) => entry.to === queued.displayId)), `a session that recorded ${queued.displayId} maps an id to it`);
   } finally { f.cleanup(); }
 });
 
