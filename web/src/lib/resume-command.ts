@@ -1,0 +1,91 @@
+import type { RunResumeView } from "./types";
+
+/**
+ * The resume command generator (ADR 0029 Part I). The web tier is GET-only —
+ * it never starts a review — so its whole part in a resume is to say whether
+ * the run can be continued and build the command that does it, for the
+ * operator to run in a terminal. Everything here is pure so the command the
+ * dialog copies is tested without a browser.
+ */
+
+/** The stop-policy fields the dialog lets the operator raise; a limit it does not raise is inherited. */
+export interface ResumeDraft {
+  maxRounds: string;
+  maxTokens: string;
+  maxFindings: string;
+  force: boolean;
+}
+
+/**
+ * What the dialog opens with: the limits that let the run get past what
+ * stopped it (`resume.suggested`), else the run's own. `looksLive` starts the
+ * force switch on — the operator opening the dialog on a run whose heartbeat
+ * is still fresh is the one who knows whether its process is gone.
+ */
+export function initialResumeDraft(resume: RunResumeView): ResumeDraft {
+  const limits = resume.limits;
+  const suggested = resume.suggested;
+  const text = (value: number | null): string => (value === null ? "unlimited" : String(value));
+  const rounds = suggested.maxRounds ?? limits?.maxRounds ?? null;
+  const tokens = suggested.maxTokens !== undefined ? suggested.maxTokens : limits?.maxTokens ?? null;
+  const findings = suggested.maxFindings !== undefined ? suggested.maxFindings : limits?.maxFindings ?? null;
+  return {
+    maxRounds: rounds === null ? "" : text(rounds),
+    maxTokens: text(tokens),
+    maxFindings: text(findings),
+    force: resume.looksLive,
+  };
+}
+
+/** A draft field's value: a positive integer, `null` for unlimited, `undefined` for something the flag would reject. */
+function parseLimit(raw: string): number | null | undefined {
+  const text = raw.trim().toLowerCase();
+  if (text === "" || text === "unlimited") return null;
+  if (!/^\d+$/.test(text)) return undefined;
+  const value = Number(text);
+  return Number.isSafeInteger(value) && value >= 1 ? value : undefined;
+}
+
+/**
+ * The flags for a draft: each limit the draft changes from the run's own
+ * stop policy, in a stable order, and `--resume-force` when the switch is on.
+ * A limit left at the run's own value adds no flag — a resume inherits it.
+ * `errors` is non-empty when a field is not a value the flag accepts; the
+ * dialog shows them and offers no command until they are fixed.
+ */
+export function resumeFlags(resume: RunResumeView, draft: ResumeDraft): { flags: string[]; errors: string[] } {
+  const flags: string[] = [];
+  const errors: string[] = [];
+  const limits = resume.limits;
+  const changed = (value: number | null, inherited: number | null | undefined): boolean =>
+    limits === null || value !== inherited;
+  if (draft.maxRounds.trim() !== "") {
+    const rounds = parseLimit(draft.maxRounds);
+    if (rounds === undefined || rounds === null) errors.push("max rounds must be a positive whole number");
+    else if (rounds <= resume.roundsUsed) errors.push(`max rounds must be above the ${resume.roundsUsed} already run`);
+    else if (changed(rounds, limits?.maxRounds)) flags.push("--max-rounds", String(rounds));
+  }
+  if (draft.maxTokens.trim() !== "") {
+    const tokens = parseLimit(draft.maxTokens);
+    if (tokens === undefined) errors.push("max tokens must be a positive whole number or unlimited");
+    else if (tokens !== null && tokens <= resume.tokensSpent) errors.push(`max tokens must be above the ${resume.tokensSpent} already spent, or unlimited`);
+    else if (changed(tokens, limits?.maxTokens)) flags.push("--max-tokens", tokens === null ? "unlimited" : String(tokens));
+  }
+  if (draft.maxFindings.trim() !== "") {
+    const findings = parseLimit(draft.maxFindings);
+    if (findings === undefined) errors.push("max findings must be a positive whole number or unlimited");
+    else if (changed(findings, limits?.maxFindings)) flags.push("--max-findings", findings === null ? "unlimited" : String(findings));
+  }
+  if (draft.force) flags.push("--resume-force");
+  return { flags, errors };
+}
+
+/** The local command the dialog shows: `pir find --resume <run id> <flags>`. */
+export function resumeCommandFor(runId: string, flags: readonly string[]): string {
+  return ["pir", "find", "--resume", runId, ...flags].join(" ");
+}
+
+/** The same command sent to this server: `--server <origin>` appended. */
+export function remoteResumeCommand(local: string, origin: string): string {
+  return `${local} --server ${origin}`;
+}

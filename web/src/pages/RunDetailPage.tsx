@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import {
   Alert,
@@ -33,6 +33,7 @@ import { WorkflowPanel } from "../components/WorkflowPanel";
 import { CoveragePanel } from "../components/CoveragePanel";
 import { RunDetailsPanel } from "../components/RunDetailsPanel";
 import { SliceFailuresAlert } from "../components/SliceFailuresAlert";
+import { ResumeDialog } from "../components/ResumeDialog";
 
 const TABS = ["overview", "findings", "workflow", "coverage", "details"] as const;
 type Tab = (typeof TABS)[number];
@@ -45,6 +46,7 @@ interface Overview { projects: ProjectSummary[]; active: ActiveRunView[] }
 
 export function RunDetailPage() {
   const { projectId = "", runId = "" } = useParams();
+  const [resumeOpen, setResumeOpen] = useState(false);
   const { get, update } = useQueryState({ tab: "overview" });
   const tab = pickTab(get("tab"));
   const findingId = get("finding") || null;
@@ -228,8 +230,29 @@ export function RunDetailPage() {
       )}
       {detail.error && <Alert type="warning" showIcon style={{ marginBottom: 12 }} title="Background refresh failed" description={<span>{detail.error} <button type="button" className="wf-text-action" onClick={detail.reload}>Retry</button></span>} />}
       {!run.transcriptsAvailable && <Alert type="info" showIcon style={{ marginBottom: 12 }} title="Transcripts were not captured for this run" description="Run metadata, findings, and coverage remain available." />}
-      {projection.end?.status === "incomplete" && (
-        <Alert type="warning" showIcon style={{ marginBottom: 12 }} title="This review stopped before completion" description={`Stop reason: ${projection.end.stoppedBecause || "not recorded"}. Confirmed findings remain valid; pending candidates and unread coverage are not a clean result.`} />
+      {!running && projectedRun.incomplete && (
+        <Alert
+          type="warning"
+          showIcon
+          style={{ marginBottom: 12 }}
+          title="This review stopped before completion"
+          description={
+            <Space orientation="vertical" size={4}>
+              <span>{`Stop reason: ${projectedRun.stoppedBecause || "not recorded"}. Confirmed findings remain valid; pending candidates and unread coverage are not a clean result.`}</span>
+              {detail.data.resume && (detail.data.resume.resumable ? (
+                <Space size={8} wrap>
+                  <Button size="small" type="primary" onClick={() => setResumeOpen(true)}>Resume…</Button>
+                  <span>Continue this run from its checkpoint under its own id — the dialog builds the command to run in a terminal.</span>
+                </Space>
+              ) : (
+                <span>This run cannot be resumed: {detail.data.resume.reason}.</span>
+              ))}
+            </Space>
+          }
+        />
+      )}
+      {detail.data.resume?.resumable && (
+        <ResumeDialog open={resumeOpen} onClose={() => setResumeOpen(false)} runId={runId} resume={detail.data.resume} />
       )}
       <SliceFailuresAlert detail={projectedDetail} rounds={projection.rounds} />
 

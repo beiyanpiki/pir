@@ -243,7 +243,44 @@ export interface RunDetail {
   manifest: RunManifest | null;
   sessions: SessionRef[];
   transcriptsAvailable: boolean;
+  /** The run's standing for a resume, from its checkpoint (ADR 0029); null for a run written before checkpoints existed. */
+  resume: RunResumeView | null;
   live?: LiveRunMeta;
+}
+
+/** Mirrors src/core/run-checkpoint.ts's RunLimits: the stop policy a resume inherits. */
+export interface RunResumeLimits {
+  maxRounds: number | null;
+  maxTokens: number | null;
+  maxWallClockMs: number | null;
+  maxFindings: number | null;
+  maxVerificationsPerRound: number;
+  verifyConcurrency: number;
+  minConfidence: number;
+}
+
+/** Mirrors src/core/resume.ts's ResumeOverrides: the limits a resume may raise. */
+export interface RunResumeSuggested {
+  maxRounds?: number;
+  maxTokens?: number | null;
+  maxFindings?: number | null;
+  maxVerificationsPerRound?: number;
+  verifyConcurrency?: number;
+  minConfidence?: number;
+}
+
+/** Mirrors src/server/web-store.ts's RunResumeView: read-only standing the Resume dialog builds a command from. */
+export interface RunResumeView {
+  resumable: boolean;
+  reason: string | null;
+  stoppedBecause: string | null;
+  roundsUsed: number;
+  tokensSpent: number;
+  usageComplete: boolean;
+  pendingCandidates: number;
+  limits: RunResumeLimits | null;
+  suggested: RunResumeSuggested;
+  looksLive: boolean;
 }
 
 // ---------------------------------------------------------------------------

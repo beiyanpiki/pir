@@ -1,0 +1,102 @@
+import { useState } from "react";
+import { Alert, Button, Input, Modal, Space, Switch, Typography } from "antd";
+import { CopyButton } from "./CopyButton";
+import { fmtCount } from "../lib/format";
+import { initialResumeDraft, remoteResumeCommand, resumeCommandFor, resumeFlags, type ResumeDraft } from "../lib/resume-command";
+import type { RunResumeView } from "../lib/types";
+
+function CommandLine({ command }: { command: string }) {
+  return (
+    <div style={{ display: "flex", gap: 8, alignItems: "flex-start", marginTop: 4 }}>
+      <Typography.Text code style={{ whiteSpace: "pre-wrap", wordBreak: "break-all", flex: 1 }}>{command}</Typography.Text>
+      <CopyButton size="small" text={command} label="Copy" />
+    </div>
+  );
+}
+
+function LimitField({ label, hint, value, onChange }: { label: string; hint: string; value: string; onChange: (value: string) => void }) {
+  return (
+    <label style={{ display: "inline-flex", flexDirection: "column", gap: 2 }}>
+      <span className="pir-muted">{label}</span>
+      <Input aria-label={label} title={hint} value={value} onChange={(event) => onChange(event.target.value)} style={{ width: 140 }} />
+      <span className="pir-muted" style={{ fontSize: 12 }}>{hint}</span>
+    </label>
+  );
+}
+
+/**
+ * The resume command generator (ADR 0029 Part I). The web tier is read-only
+ * — it never starts a review — so its whole part in a resume is this: say
+ * what the run's checkpoint says about continuing it, build the
+ * `pir find --resume` command prefilled with the limits that get the run
+ * past what stopped it, and copy it for a terminal — for this checkout or
+ * for this server.
+ */
+export function ResumeDialog({ open, onClose, runId, resume }: { open: boolean; onClose: () => void; runId: string; resume: RunResumeView }) {
+  const [draft, setDraft] = useState<ResumeDraft>(() => initialResumeDraft(resume));
+  const { flags, errors } = resumeFlags(resume, draft);
+  const local = resumeCommandFor(runId, flags);
+  const remote = remoteResumeCommand(local, window.location.origin);
+  const update = (patch: Partial<ResumeDraft>): void => setDraft((previous) => ({ ...previous, ...patch }));
+
+  return (
+    <Modal
+      open={open}
+      onCancel={onClose}
+      title={`Resume run ${runId.slice(0, 8)}`}
+      width={640}
+      footer={<Button onClick={onClose}>Close</Button>}
+    >
+      <Space orientation="vertical" size={12} style={{ width: "100%" }}>
+        <Typography.Paragraph style={{ marginBottom: 0 }}>
+          This run stopped before completion{resume.stoppedBecause ? `: ${resume.stoppedBecause}` : " (its process died without a verdict)"}. It carries over{" "}
+          {resume.roundsUsed} round{resume.roundsUsed === 1 ? "" : "s"}, {resume.usageComplete ? "" : "about "}
+          {fmtCount(resume.tokensSpent)} tokens and {resume.pendingCandidates} pending candidate{resume.pendingCandidates === 1 ? "" : "s"}. The web UI never
+          starts a review: copy a command and run it in a terminal.
+        </Typography.Paragraph>
+        <div>
+          <Typography.Text strong>Raise a limit</Typography.Text>
+          <Typography.Paragraph type="secondary" style={{ marginBottom: 8 }}>
+            Rounds and tokens already spent count against the limit, so the resume needs the limit that stopped the run raised above what it used. Every
+            other limit is inherited; a field left at the run's own value adds no flag.
+          </Typography.Paragraph>
+          <Space wrap size={16} align="start">
+            <LimitField label="Max rounds" hint="whole number above the rounds already run" value={draft.maxRounds} onChange={(value) => update({ maxRounds: value })} />
+            <LimitField label="Max tokens" hint="whole number above the tokens spent, or unlimited" value={draft.maxTokens} onChange={(value) => update({ maxTokens: value })} />
+            <LimitField label="Max findings" hint="whole number, or unlimited" value={draft.maxFindings} onChange={(value) => update({ maxFindings: value })} />
+          </Space>
+        </div>
+        {resume.looksLive && (
+          <div>
+            <Space size={8} align="start">
+              <Switch checked={draft.force} onChange={(checked) => update({ force: checked })} aria-label="Add --resume-force" />
+              <span>
+                Add <code>--resume-force</code> — this run's heartbeat is under ten minutes old, so a resume refuses it while its process may still be
+                running. Turn this on only if you know that process is gone.
+              </span>
+            </Space>
+          </div>
+        )}
+        {errors.length > 0 && (
+          <Alert type="error" showIcon title="Fix the limits to build the command" description={errors.join("; ")} />
+        )}
+        {errors.length === 0 && (
+          <>
+            <div>
+              <Typography.Text strong>In this checkout</Typography.Text>
+              <CommandLine command={local} />
+            </div>
+            <div>
+              <Typography.Text strong>On this server</Typography.Text>
+              <CommandLine command={remote} />
+              <Typography.Paragraph type="secondary" style={{ marginBottom: 0 }}>
+                The server continues the run from its own project memory and needs the same pir version; its token goes in your config or in{" "}
+                <code>--token</code>.
+              </Typography.Paragraph>
+            </div>
+          </>
+        )}
+      </Space>
+    </Modal>
+  );
+}
