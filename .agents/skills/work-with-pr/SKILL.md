@@ -266,7 +266,7 @@ before the first run. Canonical form from inside the worktree:
 npm run build    # review with the code you just wrote, never a stale dist/
 PIR_CONFIG_DIR=/tmp/pir-dogfood-config PIR_NO_WIZARD=1 \
   node dist/cli/cli.js find --local --json --fail-on P2 \
-  --model 'zai-coding-cn/glm-5.3:max' --base "$BASE_REF"
+  --model 'opencode-go/deepseek-v4.1-flash' --base "$BASE_REF"
 ```
 
 `--base "$BASE_REF"` reviews the committed branch diff against the PR's

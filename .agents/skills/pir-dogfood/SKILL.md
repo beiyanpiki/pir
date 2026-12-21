@@ -1,6 +1,6 @@
 ---
 name: pir-dogfood
-description: "Dogfood code review: run pir built from THIS worktree's source to review pir's own changes during development. Use when developing pir (github.com/beiyanpiki/pir, any git worktree of it) and the user wants pir to review itself with its own in-development code — dogfooding, self-review, 自举, 吃自己的狗粮, 用本地源码评审, review a pir worktree with the worktree's own build, or mentions a dogfood model like glm-5.3:max. NOT for reviewing other projects, and NOT for released pir — for those use the plain `pir` skill with the installed CLI."
+description: "Dogfood code review: run pir built from THIS worktree's source to review pir's own changes during development. Use when developing pir (github.com/beiyanpiki/pir, any git worktree of it) and the user wants pir to review itself with its own in-development code — dogfooding, self-review, 自举, 吃自己的狗粮, 用本地源码评审, review a pir worktree with the worktree's own build, or mentions a dogfood model like deepseek-v4.1-flash. NOT for reviewing other projects, and NOT for released pir — for those use the plain `pir` skill with the installed CLI."
 ---
 
 # pir-dogfood — pir reviews itself, from this worktree's source
@@ -48,7 +48,7 @@ cd <pir-worktree>                    # the worktree under development
 npm run build                        # review with the code you just wrote
 mkdir -p /tmp/pir-dogfood-config
 PIR_CONFIG_DIR=/tmp/pir-dogfood-config PIR_NO_WIZARD=1 \
-  node dist/cli/cli.js find --local --json --model 'zai-coding-cn/glm-5.3:max' \
+  node dist/cli/cli.js find --local --json --model 'opencode-go/deepseek-v4.1-flash' \
   <range flags>
 ```
 
@@ -68,14 +68,20 @@ level; an invalid level is a hard error, not a fallback.
 
 - Level ∈ `off | minimal | low | medium | high | xhigh | max` (default when
   omitted: `medium`).
-- Fully qualified: `zai-coding-cn/glm-5.3`.
-- With intensity: `zai-coding-cn/glm-5.3:max` (what the user typically means by
-  "max thinking"), `zai-coding-cn/glm-5.3:high`, `glm-5.3-flash:low`.
-- Bare fuzzy ids (`glm-5.3`) work when unambiguous, but the same model id can
-  exist under several providers and resolution may then land on one without
-  credentials (e.g. `glm-5.3` → `vercel-ai-gateway`, failing with "No API key
-  found"). Prefer the `provider/model` form; take exact ids from
-  `models --ids`.
+- Fully qualified: `opencode-go/deepseek-v4.1-flash`.
+- With intensity: `opencode-go/deepseek-v4.1-flash:high`,
+  `zai-coding-cn/glm-5.3:max` (what the user typically means by "max
+  thinking"), `glm-5.3-flash:low`.
+- Bare fuzzy ids (`glm-5.3`, `deepseek-v4.1-flash`) work when unambiguous, but
+  the same model id can exist under several providers and resolution may then
+  land on one without credentials (e.g. `glm-5.3` → `vercel-ai-gateway`,
+  failing with "No API key found"). Prefer the `provider/model` form; take
+  exact ids from `models --ids`.
+
+Dogfood with `opencode-go/deepseek-v4.1-flash` unless the user names another
+model. It replaced `zai-coding-cn/glm-5.3:max` on 2026-12-21, after that
+account's five-hour quota (HTTP 429, code 1308) stopped a gate run
+mid-review.
 
 Reviewer and verifier sub-sessions both use this model. Heavier levels cost
 real tokens — match the intensity to the change size, and don't loop `find`.
