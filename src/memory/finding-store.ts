@@ -377,18 +377,35 @@ export class FindingStore {
   }
 
   /**
-   * Continue a finished run (`--resume`): back to `running` with no finish
-   * time and no verdict notes, as though it had not ended. The row keeps its
-   * id, its start time and its target — one run and one identity, however
-   * many segments it takes.
+   * Continue a finished or interrupted run (`--resume`, ADR 0029): back to
+   * `running` with no finish time and no verdict notes, as though it had not
+   * ended. The row keeps its id, its start time and its target — one run and
+   * one identity, however many segments it takes.
+   *
+   * `notLiveSince` is what keeps it to one process per run. Given a
+   * timestamp, a row that is still `running` with a heartbeat newer than it
+   * is left exactly as it is and the reopen reports false: the run looks
+   * live, and a second process must not continue it. The test sits in the
+   * UPDATE itself, so two resumes that pass an earlier read together still
+   * cannot both take the run. `null` reopens unconditionally — the
+   * caller was told the first process is gone (`--resume-force`).
    */
-  reopenRun(runId: string): void {
-    this.store.run(
-      "UPDATE review_runs SET status = 'running', finished_at = NULL, notes = NULL, updated_at = ? WHERE id = ? AND project_id = ?",
-      Date.now(),
-      runId,
-      this.projectId,
-    );
+  reopenRun(runId: string, notLiveSince: number | null = null): boolean {
+    const changed = notLiveSince === null
+      ? this.store.runCount(
+        "UPDATE review_runs SET status = 'running', finished_at = NULL, notes = NULL, updated_at = ? WHERE id = ? AND project_id = ?",
+        Date.now(),
+        runId,
+        this.projectId,
+      )
+      : this.store.runCount(
+        "UPDATE review_runs SET status = 'running', finished_at = NULL, notes = NULL, updated_at = ? WHERE id = ? AND project_id = ? AND (status != 'running' OR updated_at IS NULL OR updated_at <= ?)",
+        Date.now(),
+        runId,
+        this.projectId,
+        notLiveSince,
+      );
+    return changed > 0;
   }
 
   /**

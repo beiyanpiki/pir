@@ -141,3 +141,33 @@ test("ReviewRunRow carries the heartbeat: set at creation, advanced by touchRun"
     f.cleanup();
   }
 });
+
+test("reopenRun: a row whose heartbeat is still fresh is not taken, unless the caller forces it (ADR 0029)", () => {
+  const f = open();
+  try {
+    const run = f.findings.createRun({ base: "b", head: "h" });
+    const beat = (updatedAt) => f.store.run("UPDATE review_runs SET updated_at = ? WHERE id = ?", updatedAt, run.id);
+    const STALE = 10 * 60_000;
+    const now = Date.now();
+
+    // The heartbeat beat half a minute ago: whatever wrote it may well be alive.
+    beat(now - 30_000);
+    assert.equal(f.findings.reopenRun(run.id, now - STALE), false, "an ordinary resume leaves a live-looking row alone");
+    assert.equal(f.findings.runById(run.id).updatedAt, now - 30_000, "and does not so much as touch it");
+
+    // Ten minutes old: no session beats less often than that, so the process is gone.
+    beat(now - STALE);
+    assert.equal(f.findings.reopenRun(run.id, now - STALE), true);
+    assert.equal(f.findings.runById(run.id).updatedAt >= now, true, "the reopen is the new process's first heartbeat");
+
+    // A row from before the heartbeat existed cannot say how old it is: not live.
+    beat(null);
+    assert.equal(f.findings.reopenRun(run.id, now - STALE), true);
+
+    // --resume-force: the caller knows the process is gone, fresh heartbeat or not.
+    beat(now);
+    assert.equal(f.findings.reopenRun(run.id, null), true);
+  } finally {
+    f.cleanup();
+  }
+});
