@@ -127,6 +127,22 @@ interface ReadRange {
 /** The per-file detail list in `summary()` is capped; counts never are. */
 const MAX_SUMMARY_FILES = 200;
 
+/**
+ * The mutable state of one change-coverage ledger (`ChangeCoverage.exportState`),
+ * as a run checkpoint carries it. Hunk keys join a path and a hunk index with
+ * a NUL, exactly as the ledger keys them.
+ */
+export interface ChangeCoverageSnapshot {
+  /** Hunks a session paged or was handed whole. */
+  paged: string[];
+  /** Per hunk delivered only in part: the half-open raw-line intervals that reached a session. */
+  delivered: Array<[string, Array<[number, number]>]>;
+  /** Hunks of a diff delivered in parts: covered by delivery alone. */
+  deliveryOnly: string[];
+  /** Head read windows per path; an open-ended read has `end: null`. */
+  reads: Array<[string, Array<{ start: number; end: number | null }>]>;
+}
+
 export class ChangeCoverage {
   private readonly regions = new Map<string, Array<HunkRegion | null>>();
   /** Raw hunks per accounted file, in change-set order — what a coverage pass delivers. */
@@ -330,6 +346,31 @@ export class ChangeCoverage {
       }
     }
     return hunks.length > 0 ? chunk() : null;
+  }
+
+  /**
+   * The ledger's mutable state, for a run checkpoint: what was paged, which
+   * raw lines of which hunk reached a session, which hunks a split diff
+   * covers by delivery alone, and every head read window. `regions` and
+   * `bodies` are left out on purpose — the change set rebuilds them.
+   */
+  exportState(): ChangeCoverageSnapshot {
+    return {
+      paged: [...this.paged],
+      delivered: [...this.delivered].map(([key, intervals]) => [key, intervals.map((interval) => [interval[0], interval[1]] as [number, number])]),
+      deliveryOnly: [...this.deliveryOnly],
+      reads: [...this.reads].map(([path, ranges]) => [path, ranges.map((range) => ({ start: range.start, end: range.end }))]),
+    };
+  }
+
+  /** A ledger over `changeSet` carrying exactly the state `exportState` recorded — the ledger a resumed run continues. */
+  static restore(changeSet: ChangeSet, snapshot: ChangeCoverageSnapshot): ChangeCoverage {
+    const coverage = new ChangeCoverage(changeSet);
+    for (const key of snapshot.paged) coverage.paged.add(key);
+    for (const [key, intervals] of snapshot.delivered) coverage.delivered.set(key, intervals.map(([start, end]) => [start, end]));
+    for (const key of snapshot.deliveryOnly) coverage.deliveryOnly.add(key);
+    for (const [path, ranges] of snapshot.reads) coverage.reads.set(path, ranges.map((range) => ({ start: range.start, end: range.end })));
+    return coverage;
   }
 
   /** A hunk's raw lines no completing session received: maximal intervals, in order. */

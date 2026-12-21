@@ -1,0 +1,209 @@
+import { readPiStartupModel } from "../agents/pi-models.js";
+import type { CandidateFinding, UncertaintyReason, VerifiedFinding } from "../findings/types.js";
+import type { RunSessionRef } from "../observability/run-events.js";
+import { buildIdentity, type BuildIdentity } from "./build-identity.js";
+import type { BudgetSnapshot } from "./budget.js";
+import type { ChangeCoverageSnapshot } from "./change-coverage.js";
+import type { SliceFailure } from "./change-slices.js";
+import type { ActivePack } from "../plugins/index.js";
+import type { RoundInfo } from "./review-state.js";
+
+/**
+ * Run checkpoints: what a later `--resume` needs to continue an interrupted
+ * run from its next round, as one JSON payload per run.
+ *
+ * The supervisor writes a checkpoint at every round boundary and at every
+ * terminal path, so the stored row is always the latest safe point to
+ * continue from. Two rules shape what goes in:
+ *
+ * - Everything the next round reads that nothing else persists is here: the
+ *   reviewer's carry-over (the last summary, the focus, the verifier
+ *   feedback), the loop's own counters, the coverage ledger, the budget
+ *   spent, and the limits and options a resume inherits.
+ * - A change review's candidates are here in full. Their rows are written
+ *   only when the run ends, and a row cannot rebuild a candidate: the
+ *   normalized claim and trigger that dedup reads are not stored. An audit
+ *   needs none of this — its candidates are rows the moment they are found.
+ */
+
+export const RUN_CHECKPOINT_SCHEMA_VERSION = 1;
+
+/**
+ * The inputs a resume must find unchanged, as they were when the run
+ * started. Compared field by field; the stop policy is deliberately absent —
+ * limits change where a run stops, not what its rounds produced.
+ */
+export interface RunIdentity {
+  mode: "change" | "audit";
+  base: string | null;
+  head: string;
+  /** The model sessions were asked for, after the flag > PIR_MODEL > pi-settings precedence; null when the SDK's own default applies. */
+  model: string | null;
+  verifierModel: string | null;
+  /** The pi startup thinking level sessions ran with; null when pi settings name none. */
+  thinking: string | null;
+  /** Active language packs as `name@version`, plus `:activation` for a change review, whose guidance depends on how a pack activated. */
+  plugins: string[];
+  /** Canonical hash of the applied project rules; change mode only. */
+  projectRulesHash: string | null;
+  /** Canonical sha256 of the user background; change mode only — never its text. */
+  backgroundSha256: string | null;
+  build: BuildIdentity;
+}
+
+/** The stop policy a run ran under. A resume inherits it unless it overrides a field. */
+export interface RunLimits {
+  /** Rounds the loop may run in total; null when the mode has no round limit (audit). */
+  maxRounds: number | null;
+  /** The explicit whole-run token ceiling; null for none or "unlimited". */
+  maxTokens: number | null;
+  maxWallClockMs: number | null;
+  /** The cap on reported findings; null for none or "unlimited". */
+  maxFindings: number | null;
+  maxVerificationsPerRound: number;
+  verifyConcurrency: number;
+  minConfidence: number;
+}
+
+/** Options that are neither identity nor stop policy; a resume inherits them. */
+export interface RunOptions {
+  angles?: string[];
+  slices?: "auto" | "off";
+  pluginMode?: "auto" | "manual" | "off";
+  manualPlugins?: string[];
+}
+
+/** One earlier segment that resumed the run. */
+export interface RunResumeRecord {
+  startedAt: number;
+  /** The limits that segment ran under. */
+  limits: RunLimits;
+  /** Why the segment before it ended; null when that process died without a verdict. */
+  fromStoppedBecause: string | null;
+}
+
+/** The part of the review state a checkpoint keeps verbatim. */
+export interface ReviewStateSnapshot {
+  round: number;
+  dryRounds: number;
+  focus: string[];
+  priorSummary: string | undefined;
+  investigationFeedback: string[];
+  rounds: RoundInfo[];
+  stoppedBecause: string | null;
+}
+
+export interface VerificationErrorCounts {
+  verificationErrors: number;
+  uncertaintyReasons: Partial<Record<UncertaintyReason, number>>;
+}
+
+/** A candidate as the loop held it, with the row that carries it once there is one. */
+export type StoredCandidate = CandidateFinding & { rowId?: string };
+export type StoredVerified = VerifiedFinding & { rowId?: string };
+
+/** One entry of the unverified queue: the candidate's place in `known`, and its row once it has one. */
+export interface PendingRef {
+  index: number;
+  rowId?: string;
+}
+
+export interface FindLoopState {
+  /** Whether discovery still has more to investigate — the next round's gate. */
+  needsReview: boolean;
+  /** Coverage passes scheduled so far; a resumed run numbers its next pass after them. */
+  coveragePasses: number;
+  /** Slices of the round-1 fan-out whose review did not complete; they keep the run incomplete. */
+  sliceFailures: SliceFailure[];
+  review: ReviewStateSnapshot;
+  errors: VerificationErrorCounts;
+  /** Every candidate ever collected, in `known` order — the dedup baseline. */
+  known: StoredCandidate[];
+  /** The unverified queue, as places in `known`: the same objects, so a restored queue lands by identity as before. */
+  pending: PendingRef[];
+  verified: StoredVerified[];
+  changeCoverage: ChangeCoverageSnapshot;
+}
+
+export interface AuditLoopState {
+  review: ReviewStateSnapshot;
+  errors: VerificationErrorCounts;
+  /** What a unit's retry is told about its previous attempt, by unit id. */
+  unitSummaries: Record<string, string>;
+}
+
+export interface RunCheckpoint<S extends FindLoopState | AuditLoopState = FindLoopState | AuditLoopState> {
+  schemaVersion: typeof RUN_CHECKPOINT_SCHEMA_VERSION;
+  mode: "change" | "audit";
+  /** The inputs the run started under; a resume compares its own against them. */
+  identity: RunIdentity;
+  /** When the run first started; a resume keeps it. */
+  startedAt: number;
+  /** Rounds consumed when the checkpoint was written. */
+  round: number;
+  /** Why the segment that wrote this checkpoint ended: null while the run is going, and when its process died. */
+  stoppedBecause: string | null;
+  /** The stop policy in force; a resume inherits it unless it overrides a field. */
+  limits: RunLimits;
+  options: RunOptions;
+  /** Earlier resumed segments, oldest first. */
+  resumes: RunResumeRecord[];
+  budget: BudgetSnapshot;
+  /** Transcript references of earlier segments; a resumed segment appends its own. */
+  sessions: RunSessionRef[];
+  /** The loop's own state, by mode. */
+  loop: S;
+}
+
+/**
+ * The model spec a run's sessions resolve, by the precedence the session
+ * factory applies: the flag, then PIR_MODEL, then pi's startup settings. A
+ * config-file model reaches this as PIR_MODEL.
+ */
+export function requestedModelSpec(model: string | undefined): string | null {
+  return model ?? process.env.PIR_MODEL ?? readPiStartupModel().modelSpec ?? null;
+}
+
+/** Record a run's identity as its first session is about to start. */
+export function captureRunIdentity(input: {
+  mode: "change" | "audit";
+  base: string | null;
+  head: string;
+  model: string | undefined;
+  verifierModel: string | undefined;
+  plugins: ActivePack[];
+  projectRulesHash?: string | null;
+  backgroundSha256?: string | null;
+}): RunIdentity {
+  return {
+    mode: input.mode,
+    base: input.base,
+    head: input.head,
+    model: requestedModelSpec(input.model),
+    verifierModel: input.verifierModel ?? null,
+    thinking: readPiStartupModel().thinking ?? null,
+    plugins: input.plugins.map((pack) => `${pack.name}@${pack.version}${input.mode === "change" ? `:${pack.activation}` : ""}`),
+    projectRulesHash: input.projectRulesHash ?? null,
+    backgroundSha256: input.backgroundSha256 ?? null,
+    build: buildIdentity(),
+  };
+}
+
+/**
+ * Enough of a stored payload's shape to read it without assuming anything:
+ * the resume path checks the parts it goes on to use. A payload written by
+ * another schema version is not a checkpoint this build knows how to read.
+ */
+export function isRunCheckpoint(value: unknown): value is RunCheckpoint {
+  if (value === null || typeof value !== "object") return false;
+  const checkpoint = value as Record<string, unknown>;
+  return checkpoint.schemaVersion === RUN_CHECKPOINT_SCHEMA_VERSION
+    && (checkpoint.mode === "change" || checkpoint.mode === "audit")
+    && typeof checkpoint.startedAt === "number"
+    && typeof checkpoint.round === "number"
+    && checkpoint.limits !== null && typeof checkpoint.limits === "object"
+    && checkpoint.budget !== null && typeof checkpoint.budget === "object"
+    && Array.isArray(checkpoint.resumes)
+    && Array.isArray(checkpoint.sessions)
+    && checkpoint.loop !== null && typeof checkpoint.loop === "object";
+}

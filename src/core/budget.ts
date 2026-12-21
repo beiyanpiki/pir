@@ -70,6 +70,22 @@ export function addSessionUsage(target: SessionUsage, addend: SessionUsage): Ses
   return sum;
 }
 
+/**
+ * What a run checkpoint carries of a budget, so that a resumed segment
+ * continues the run's accounting instead of starting a second one.
+ */
+export interface BudgetSnapshot {
+  spentTokens: number;
+  spentInputTokens: number;
+  spentReviewerInput: number;
+  spentVerifierInput: number;
+  /** The summed measured usage so far; null when no session reported any. */
+  usage: SessionUsage | null;
+  missingUsage: boolean;
+  /** Active time of the earlier segments, for the run's reported duration. */
+  priorDurationMs: number;
+}
+
 export class Budget {
   private spentTokens = 0;
   private spentInputTokens = 0;
@@ -78,6 +94,7 @@ export class Budget {
   private measured?: SessionUsage;
   private missingUsage = false;
   private readonly startedAt = Date.now();
+  private priorDurationMs = 0;
 
   constructor(private readonly options: BudgetOptions) {}
 
@@ -87,8 +104,40 @@ export class Budget {
   get reviewerInputTokens(): number { return this.spentReviewerInput; }
   get verifierInputTokens(): number { return this.spentVerifierInput; }
   get elapsedMs(): number { return Date.now() - this.startedAt; }
+  /** The earlier segments' active time plus this one's. A wall-clock ceiling reads `elapsedMs` alone: it measures one process. */
+  get totalDurationMs(): number { return this.priorDurationMs + this.elapsedMs; }
   get usage(): SessionUsage | undefined { return this.measured ? { ...this.measured } : undefined; }
   get usageComplete(): boolean { return this.measured !== undefined && !this.missingUsage; }
+
+  snapshot(): BudgetSnapshot {
+    return {
+      spentTokens: this.spentTokens,
+      spentInputTokens: this.spentInputTokens,
+      spentReviewerInput: this.spentReviewerInput,
+      spentVerifierInput: this.spentVerifierInput,
+      usage: this.measured ? { ...this.measured } : null,
+      missingUsage: this.missingUsage,
+      priorDurationMs: this.totalDurationMs,
+    };
+  }
+
+  /**
+   * A budget that continues a snapshot's accounting under new ceilings. The
+   * token spend carries over — a ceiling that silently restarted would be no
+   * ceiling — while the wall clock starts afresh, because it measures one
+   * process and a resumed run is a new one.
+   */
+  static restore(snapshot: BudgetSnapshot, options: BudgetOptions): Budget {
+    const budget = new Budget(options);
+    budget.spentTokens = snapshot.spentTokens;
+    budget.spentInputTokens = snapshot.spentInputTokens;
+    budget.spentReviewerInput = snapshot.spentReviewerInput;
+    budget.spentVerifierInput = snapshot.spentVerifierInput;
+    budget.measured = snapshot.usage ? { ...snapshot.usage } : undefined;
+    budget.missingUsage = snapshot.missingUsage;
+    budget.priorDurationMs = snapshot.priorDurationMs;
+    return budget;
+  }
 
   chargeText(...texts: Array<string | undefined>): void {
     this.missingUsage = true;
