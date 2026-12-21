@@ -614,6 +614,11 @@ function sessionsFor(stateRoot: string, projectId: string, runId: string, manife
   });
 }
 
+/** Enough of a stored value's shape to read a field of it without assuming it. */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
 /**
  * The resume standing of one run, read from its checkpoint row (ADR 0029).
  * Null when the run has none — a run from before checkpoints existed, or an
@@ -621,11 +626,6 @@ function sessionsFor(stateRoot: string, projectId: string, runId: string, manife
  * is what a resume *would* run under, computed by the same helpers the CLI
  * uses, and `resumable` follows the same rules `resolveResume` does.
  */
-/** Enough of a stored value's shape to read a field of it without assuming it. */
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
 function resumeFor(db: DatabaseSync, row: RawRunRow, runId: string, now: number): RunResumeView | null {
   let stored: { resumable: number; checkpoint: string } | undefined;
   try {
