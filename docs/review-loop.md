@@ -186,8 +186,10 @@ rewritten, so a `pir feedback` decision made between two segments stands.
 The run's fan-out options (`--angles`, `--slices`) are its own: a resume
 neither changes nor accepts the flags, it keeps the options the run started
 with. One from the round-0 checkpoint comes to round 1 as a new run does:
-candidates already queued are drained first, as a new run's would be, and
-the fan-out is planned when discovery runs; one from a later checkpoint runs
+with nothing queued it plans round 1's fan-out and runs it. A round-0
+checkpoint can carry queued candidates too — a slice that settled before a
+sibling's session died — and then round 1 drains them and no fan-out runs:
+the fan-out is round 1's alone (ADR 0029). One from a later checkpoint runs
 no fan-out again.
 
 ## Audit scheduling and coverage
