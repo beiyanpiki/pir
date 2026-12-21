@@ -105,8 +105,21 @@ export function RunDetailPage() {
   // the record, the overview's outcome and the details' completeness among
   // them (dogfood F-454) — until a stream delivers its events again.
   const diedUnwritten = deadProcess && live.events === null;
+  // The run executes, and not here (dogfood F-499). Continued from a terminal —
+  // the dialog's "In this checkout" command — its row runs again with a fresh
+  // heartbeat, and this server holds nothing of the segment that runs: its
+  // registry never held the run, or still holds the segment that ended. A
+  // stream asked to wait stays waiting, and one that replayed the ended
+  // segment stays open, so a page watching for the resume read the run
+  // executing and went on saying it had stopped, offering Resume… for a run a
+  // resume refuses as live. What the page cannot see execute, it says executes
+  // elsewhere; the record is all it will get, and it goes on reading it.
+  const registry = detail.data?.live;
+  const elsewhere = executing && !(registry !== null && registry !== undefined && registry.end === null);
+  const ended = elsewhere ? null : projection.end;
   const execution = diedUnwritten
     ? "incomplete"
+    : elsewhere ? "running"
     : projection.executionState !== "unknown" ? projection.executionState : run?.status ?? "unknown";
   const running = execution === "running";
   const now = useNow(running ? 1_000 : 0);
@@ -117,7 +130,7 @@ export function RunDetailPage() {
   const uncertain = counts?.uncertain ?? run?.uncertain ?? 0;
   const pending = counts?.pending ?? detail.data?.manifest?.rounds?.at(-1)?.pending ?? null;
   const duration = run
-    ? projection.end?.durationMs
+    ? ended?.durationMs
       ?? (running ? Math.max(0, now - run.startedAt) : run.durationMs ?? (run.finishedAt ? run.finishedAt - run.startedAt : null))
     : null;
   const projectedRun: RunSummary | null = run
@@ -129,11 +142,11 @@ export function RunDetailPage() {
         uncertain,
         rounds,
         candidates: counts?.candidates ?? run.candidates,
-        incomplete: projection.end ? projection.end.status === "incomplete" : diedUnwritten ? true : run.incomplete,
-        stoppedBecause: projection.end?.stoppedBecause ?? run.stoppedBecause,
-        durationMs: projection.end?.durationMs ?? duration,
-        totalTokens: projection.end?.usage?.totalTokens ?? run.totalTokens,
-        cost: projection.end?.usage?.cost ?? run.cost,
+        incomplete: ended ? ended.status === "incomplete" : diedUnwritten ? true : run.incomplete,
+        stoppedBecause: ended?.stoppedBecause ?? run.stoppedBecause,
+        durationMs: ended?.durationMs ?? duration,
+        totalTokens: ended?.usage?.totalTokens ?? run.totalTokens,
+        cost: ended?.usage?.cost ?? run.cost,
       }
     : null;
   const projectedDetail: RunDetail | null = detail.data && projectedRun ? { ...detail.data, run: projectedRun } : null;
@@ -194,10 +207,14 @@ export function RunDetailPage() {
     : null;
   // A connected stream on a run that is not executing is a watch for its resume, not a live review: the server replays the ended segment and says ready.
   // A waiting stream under a run that is executing elsewhere is no observation of it (dogfood F-330, F-361): it reads as not connected, as the stream of a run this server does not hold always did.
-  const connection = live.connection === "watching" && running ? "unavailable" : live.connection === "open" && !running ? "watching" : live.connection;
+  const connection = elsewhere ? "unavailable"
+    : live.connection === "watching" && running ? "unavailable"
+    : live.connection === "open" && !running ? "watching"
+    : live.connection;
   const connectionNote = running && connection !== "open" && connection !== "connecting";
-  const phaseLabel = projection.end
-    ? projection.end.status === "completed" ? "Review finished" : `Review ${projection.end.status}`
+  const phaseLabel = elsewhere ? "Review in progress"
+    : ended
+    ? ended.status === "completed" ? "Review finished" : `Review ${ended.status}`
     : projection.phase === "done" ? "Review finished"
     : running ? (latestStage?.kind === "progress" ? `In progress · ${latestStage.phase}` : "Review in progress")
     : execution === "completed" ? (verdict !== "unknown" ? `Review finished · ${verdict}` : "Review finished")
