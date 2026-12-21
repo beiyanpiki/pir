@@ -158,6 +158,11 @@ async function reviewViaBundle(url: URL, argv: string[], options: RemoteOptions)
     process.stderr.write("pir: --uncommitted reviews the working tree and cannot be combined with an explicit --head\n");
     return 2;
   }
+  // Refused here, before the snapshot is taken: the executor's own refusal never runs for a forwarded command — by then the flag is a snapshot commit and the server resumes the run on its recorded range regardless (dogfood F-424).
+  if (argv.includes("--uncommitted") && (flags.has("--resume") || flags.has("--resume-force"))) {
+    process.stderr.write("pir: --resume continues the run's own range, and --uncommitted starts a review of the working tree — remove one\n");
+    return 2;
+  }
   const headFlag = flags.get("--head");
   let head = headFlag
     ? (await git(cwd, ["rev-parse", "--verify", `${headFlag}^{commit}`])).trim()

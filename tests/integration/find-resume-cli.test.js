@@ -277,3 +277,32 @@ test("find --resume: the printed command repeats a --background the run started 
     assert.match(second.output, new RegExp(`run id: ${runId} \\(continued with --resume`));
   } finally { repo.cleanup(); }
 });
+
+test("find --resume: a forwarded invocation refuses --uncommitted before the bundle lane takes its snapshot (dogfood F-424)", async () => {
+  const repo = seed();
+  const { remoteExec } = await import("../../dist/cli/remote.js");
+  const { git } = await import("../fixtures/helpers.js");
+  // A dirty working tree is what --uncommitted would snapshot; nothing may be sent for a command that cannot run.
+  repo.write("src/counter.ts", "export const next = (n: number) => n + 3;\n");
+  const objects = () => Number(git(repo.dir, ["cat-file", "--batch-all-objects", "--batch-check=%(objectname)"]).trim().split("\n").length);
+  const objectsBefore = objects();
+  const originalFetch = globalThis.fetch;
+  let fetches = 0;
+  globalThis.fetch = async () => { fetches += 1; throw new Error("the network is not reached"); };
+  const said = [];
+  const write = process.stderr.write.bind(process.stderr);
+  process.stderr.write = (chunk, ...rest) => { said.push(String(chunk)); return true; };
+  try {
+    // The executor's refusal sits behind the forwarding: by then the flag is a snapshot commit and the server resumes the run on its recorded range.
+    assert.equal(await remoteExec("https://pir.invalid", ["--cwd", repo.dir, "find", "--uncommitted", "--resume", "latest", "--json"], {}), 2);
+    assert.equal(await remoteExec("https://pir.invalid", ["--cwd", repo.dir, "find", "--uncommitted", "--resume=latest", "--json"], {}), 2, "the = form as well");
+    assert.equal(await remoteExec("https://pir.invalid", ["--cwd", repo.dir, "find", "--uncommitted", "--resume-force", "--resume", "latest"], {}), 2, "and --resume-force, a resume's flag too");
+  } finally {
+    process.stderr.write = write;
+    globalThis.fetch = originalFetch;
+  }
+  assert.equal(said.filter((line) => /--resume continues the run's own range, and --uncommitted starts a review of the working tree — remove one/.test(line)).length, 3, "each says what the executor would have");
+  assert.equal(fetches, 0, "no request left the machine");
+  assert.equal(objects(), objectsBefore, "and no snapshot commit was written into the repository");
+  repo.cleanup();
+});
