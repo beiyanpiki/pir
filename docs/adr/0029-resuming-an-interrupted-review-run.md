@@ -221,8 +221,16 @@ the run, and needs the same pir version to read the checkpoint.
 **9. The web tier stays read-only.** It is GET-only by construction — every
 `/api` route is a read, so the web tier can never start a review
 (`src/server/web.ts`). Its part in a resume is to show a stopped run's
-standing and offer the command that continues it; that entry is its own PR
-and changes no endpoint.
+standing and offer the command that continues it: the run detail's `resume`
+field reads the checkpoint (`resumable`, why not, what the run carries
+over, the limits it ran under and the limits suggested), and the Run detail
+page's Resume… dialog builds `pir find --resume` from it — for this
+checkout or for this server — without changing an endpoint's method or
+starting anything. The live view is told the same way: a resumed segment's
+`run-start` resets the live registry's state for the run and shifts the
+segment's events past the previous sequence, and the client projection
+reopens the run it had folded ended — rounds kept, the ended record
+cleared.
 
 ### Consequences
 

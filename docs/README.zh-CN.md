@@ -395,4 +395,4 @@ npm test
 
 运行的 Workflow 视图支持筛选实时和归档会话，并将会话、finding 链接保存在 URL 中，展示运行时编号到项目 finding 编号的映射。会话按其身份命名——finder 角度、大改动的 slice（`slice i/K`，重试带 `(retry)`）、coverage pass；被拒绝的终止调用（如 `finish_round` 的读取守卫）按失败呈现，并点名未完成的事项。分片审查中未完成的 slice 会在页面上方逐条列出。连接状态与执行状态分别显示；选择历史会话后暂停自动滚动，点击 Jump to latest 恢复。
 
-Run 页面按 Overview、Findings、Workflow、Coverage 和 Details 组织。Overview 分开显示执行状态与观察连接，并解释完整性和已记录结论。Finding 证据在桌面 Inspector 或窄屏模态抽屉中展开，来源 session 链接可直达 Workflow。Change Coverage 统计 diff hunk；Audit Coverage 从只读 ledger 展示工作单元和文件状态。旧 Run 缺失的覆盖数据会明确显示未记录。
+Run 页面按 Overview、Findings、Workflow、Coverage 和 Details 组织。Overview 分开显示执行状态与观察连接，并解释完整性和已记录结论。Finding 证据在桌面 Inspector 或窄屏模态抽屉中展开，来源 session 链接可直达 Workflow。Change Coverage 统计 diff hunk；Audit Coverage 从只读 ledger 展示工作单元和文件状态。旧 Run 缺失的覆盖数据会明确显示未记录。未完成、且 checkpoint 表明可以续跑的变更评审会在停止提示上显示 Resume… 动作：对话框以能让运行越过停止原因的限额开局（把轮数或 token 上调到已用量之上），随输入实时预览 `pir find --resume <run-id>` 命令，并可复制本地或发往本服务器的版本（`--server <origin>`）。Web 层保持只读——它只生成命令（ADR 0029）。
