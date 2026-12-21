@@ -1,4 +1,5 @@
 import { findIssues, type FindEvent, type FindOutcome, type FindOptions } from "../core/supervisor.js";
+import { resumeCommand, suggestResumeLimits, type ResumeAgain } from "../core/resume.js";
 import type { FindingRow } from "../memory/finding-store.js";
 import type { MemoryMatch } from "../findings/types.js";
 import type { AppContext } from "./context.js";
@@ -6,6 +7,35 @@ import type { AppContext } from "./context.js";
 export interface FindServiceResult extends FindOutcome {
   projectId: string;
   degraded: boolean;
+}
+
+/**
+ * The command that continues an incomplete run (ADR 0029 Part I), for the
+ * text report and the JSON envelope: the run's id, only the limit that
+ * stopped it raised, and — from `again` — the inputs a resume cannot
+ * inherit: the `--rule` path and the user background the run started with,
+ * which the checkpoint keeps as hashes. Null when nothing is left to
+ * continue. The supervisor's `resumable` is the preflight's own rule —
+ * discovery open, candidates queued, or diff still unread — so an
+ * incomplete run with none of these prints no command, whatever stopped it;
+ * and a complete run whose ceiling refused the coverage pass for diff no
+ * session read prints one (dogfood F-299): its review stands, and the
+ * command continues it to read the rest.
+ */
+export function resumeHint(
+  result: Pick<FindServiceResult, "runId" | "incomplete" | "resumable" | "stoppedBecause" | "rounds" | "limits" | "estimatedTokens" | "usageComplete" | "findings">,
+  again: ResumeAgain = {},
+): string | null {
+  if (!result.resumable) return null;
+  return resumeCommand(result.runId, suggestResumeLimits({
+    mode: "change",
+    stoppedBecause: result.stoppedBecause === "completed" ? null : result.stoppedBecause,
+    roundsUsed: result.rounds.length,
+    limits: result.limits,
+    tokensSpent: result.estimatedTokens,
+    usageComplete: result.usageComplete,
+    reported: result.findings.filter((row) => row.status === "confirmed" || row.status === "uncertain").length,
+  }), "change", again);
 }
 
 /**

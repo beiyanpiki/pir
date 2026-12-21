@@ -166,6 +166,11 @@ export class SqliteStore {
     this.db.prepare(sql).run(...params);
   }
 
+  /** `run` for a statement whose caller must also learn whether it matched anything: how many rows it changed. */
+  runCount(sql: string, ...params: (string | number | null)[]): number {
+    return Number(this.db.prepare(sql).run(...params).changes);
+  }
+
   recordMemoryVersion(type: string, id: string, payload: unknown, reason: string): void {
     const row = this.get<{ v: number | null }>(
       "SELECT MAX(version) AS v FROM memory_versions WHERE memory_type = ? AND memory_id = ?",

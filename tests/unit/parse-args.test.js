@@ -88,3 +88,30 @@ test("verifyConcurrencyFlag rejects out-of-range and non-integer values as usage
     /a value is required/,
   );
 });
+
+// --- ADR 0029 Part I: --resume <id|latest> and --resume-force ---
+
+test("parseArgs reads --resume as a value flag, in both forms, and --resume-force as boolean", () => {
+  const spaced = parseArgs(["find", "--resume", "latest", "--resume-force", "--max-rounds", "18"]);
+  assert.equal(spaced.flags.get("--resume"), "latest");
+  assert.equal(spaced.flags.get("--resume-force"), true);
+  assert.equal(spaced.flags.get("--max-rounds"), "18");
+  const equals = parseArgs(["find", "--resume=abc123"]);
+  assert.equal(equals.flags.get("--resume"), "abc123");
+  // A value flag with nothing after it is a usage error, never a resume of nothing.
+  assert.throws(() => parseArgs(["find", "--resume"]), /missing value for --resume/);
+});
+
+test("resumeFlag: what a resumed run cannot take is refused before the supervisor is asked", async () => {
+  const { resumeFlag } = await import("../../dist/cli/executor.js");
+  const { UsageError } = await import("../../dist/cli/executor.js");
+  const flags = (argv) => parseArgs(argv).flags;
+  assert.equal(resumeFlag(flags(["find"])), undefined, "no --resume, nothing to continue");
+  assert.deepEqual(resumeFlag(flags(["find", "--resume", "abc"])), { selector: "abc", force: false });
+  assert.deepEqual(resumeFlag(flags(["find", "--resume=latest", "--resume-force"])), { selector: "latest", force: true });
+  const usage = (argv, pattern) => assert.throws(() => resumeFlag(flags(argv)), (error) => error instanceof UsageError && pattern.test(error.message));
+  usage(["find", "--resume-force"], /--resume-force says a run may be continued although its heartbeat looks live; it needs --resume/);
+  usage(["find", "--resume", "  "], /invalid --resume: a run id or `latest` is required/);
+  usage(["find", "--resume", "abc", "--angles", "security"], /--resume continues past round 1, the only round --angles and --slices shape — remove them/);
+  usage(["find", "--resume", "abc", "--slices", "off"], /the only round --angles and --slices shape/);
+});

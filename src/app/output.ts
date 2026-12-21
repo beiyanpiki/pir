@@ -112,6 +112,10 @@ export function renderFindResultText(input: {
    * ADR 0027: the slices of the fan-out whose review did not complete — named one line each. No session reviewed the slice as its own; `unreadHunks` says what became of its diff, since a coverage pass delivers it only when the run's ceilings let one run (dogfood F-241).
    */
   sliceFailures?: ReadonlyArray<{ slice: number; files: readonly string[]; error: string; unreadHunks: number }>;
+  /** ADR 0029 Part I: the command that continues this run, the limit that stopped it raised — present only when it stopped with work a resume can pick up. */
+  resume?: string | null;
+  /** ADR 0029 Part I: this output continues an earlier segment of the run (`--resume`); the rounds and usage shown are the whole run's. */
+  resumed?: boolean;
 }): string {
   const lines: string[] = [];
   if (input.degraded) {
@@ -128,6 +132,9 @@ export function renderFindResultText(input: {
   lines.push(`stopped: ${input.stoppedBecause}`);
   if (input.runVerdict) lines.push(`run verdict: ${input.runVerdict}`);
   if (input.incomplete) lines.push("review incomplete: remaining work or verification errors; this is not a clean review");
+  // A complete run with diff no session read: the line alone would read as a contradiction (dogfood F-299).
+  if (input.resume && !input.incomplete) lines.push("diff left unread: a ceiling refused the coverage pass — the command below continues the run to read it");
+  if (input.resume) lines.push(`resume: ${input.resume}`);
   for (const failure of input.sliceFailures ?? []) {
     // True in both of a failed slice's outcomes: a pass (or another session's read) delivered its diff, or a budget or the cap ended the run first and part of it reached nobody.
     const tail = failure.unreadHunks > 0
@@ -138,7 +145,7 @@ export function renderFindResultText(input: {
   if (input.pendingCandidates) {
     lines.push(`pending: ${input.pendingCandidates} candidates were not verified; inspect with findings list --status candidate`);
   }
-  if (input.runId) lines.push(`run id: ${input.runId}`);
+  if (input.runId) lines.push(`run id: ${input.runId}${input.resumed ? " (continued with --resume; the rounds and usage above are the whole run)" : ""}`);
   if (input.transcriptDir) {
     lines.push(`transcripts: ${input.transcriptDir}`);
   }

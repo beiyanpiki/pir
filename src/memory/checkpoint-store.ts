@@ -27,6 +27,8 @@ export interface RunCheckpointRow {
   resumable: boolean;
   /** The parsed checkpoint payload — untyped here; core validates its shape. */
   checkpoint: unknown;
+  /** The payload exactly as stored: what a resume compares the row against when it takes the run (`FindingStore.reopenRun`). */
+  text: string;
   updatedAt: number;
 }
 
@@ -67,8 +69,9 @@ export class RunCheckpointStore {
     if (rows.length === 0) return null;
     const row = rows[0]!;
     let checkpoint: unknown = null;
+    const text = String(row.checkpoint);
     try {
-      checkpoint = JSON.parse(String(row.checkpoint)) as unknown;
+      checkpoint = JSON.parse(text) as unknown;
     } catch {
       checkpoint = null;
     }
@@ -78,23 +81,58 @@ export class RunCheckpointStore {
       round: Number(row.round),
       resumable: Number(row.resumable) === 1,
       checkpoint,
+      text,
       updatedAt: Number(row.updated_at),
     };
   }
 
   /**
+   * Whether the run's checkpoint is still the one a resume read, byte for
+   * byte. Every path that writes a run down rewrites it — each round
+   * boundary, each terminal path — so a resume that finds another text was
+   * overtaken: another process continued the run after this one read it, and
+   * what this one restored is no longer the run's state (dogfood F-425).
+   */
+  isUnchanged(runId: string, text: string): boolean {
+    const rows = this.store.all<Record<string, unknown>>(
+      "SELECT checkpoint FROM run_checkpoints WHERE run_id = ? AND project_id = ? LIMIT 1",
+      runId,
+      this.projectId,
+    );
+    return rows.length === 1 && String(rows[0]!.checkpoint) === text;
+  }
+
+  /**
    * The most recent run of a mode whose newest checkpoint may still be
    * resumed — what `--resume latest` names. Null when none is.
+   *
+   * `liveSince` is the heartbeat cutoff of a run still being executed: a
+   * `running` row whose heartbeat (`updated_at`) is newer than it has not
+   * stopped and is passed over — a row with no heartbeat on record cannot be
+   * told how old it is, so it is not live. Left out, every resumable row
+   * counts.
    */
-  latestResumableRunId(mode: "change" | "audit"): string | null {
-    const row = this.store.get<{ id: string }>(
-      `SELECT r.id AS id FROM review_runs r
-       JOIN run_checkpoints c ON c.run_id = r.id AND c.project_id = r.project_id
-       WHERE r.project_id = ? AND r.mode = ? AND c.resumable = 1
-       ORDER BY r.started_at DESC LIMIT 1`,
-      this.projectId,
-      mode,
-    );
+  latestResumableRunId(mode: "change" | "audit", options: { liveSince?: number } = {}): string | null {
+    const liveSince = options.liveSince;
+    const row = liveSince === undefined
+      ? this.store.get<{ id: string }>(
+        `SELECT r.id AS id FROM review_runs r
+         JOIN run_checkpoints c ON c.run_id = r.id AND c.project_id = r.project_id
+         WHERE r.project_id = ? AND r.mode = ? AND c.resumable = 1
+         ORDER BY r.started_at DESC LIMIT 1`,
+        this.projectId,
+        mode,
+      )
+      : this.store.get<{ id: string }>(
+        `SELECT r.id AS id FROM review_runs r
+         JOIN run_checkpoints c ON c.run_id = r.id AND c.project_id = r.project_id
+         WHERE r.project_id = ? AND r.mode = ? AND c.resumable = 1
+           AND (r.status != 'running' OR r.updated_at IS NULL OR r.updated_at <= ?)
+         ORDER BY r.started_at DESC LIMIT 1`,
+        this.projectId,
+        mode,
+        liveSince,
+      );
     return row?.id ?? null;
   }
 }

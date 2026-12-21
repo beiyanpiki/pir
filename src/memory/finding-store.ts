@@ -377,18 +377,46 @@ export class FindingStore {
   }
 
   /**
-   * Continue a finished run (`--resume`): back to `running` with no finish
-   * time and no verdict notes, as though it had not ended. The row keeps its
-   * id, its start time and its target — one run and one identity, however
-   * many segments it takes.
+   * Continue a finished or interrupted run (`--resume`, ADR 0029): back to
+   * `running` with no finish time and no verdict notes, as though it had not
+   * ended. The row keeps its id, its start time and its target — one run and
+   * one identity, however many segments it takes.
+   *
+   * `notLiveSince` is what keeps it to one process per run. Given a
+   * timestamp, a row that is still `running` with a heartbeat newer than it
+   * is left exactly as it is and the reopen reports false: the run looks
+   * live, and a second process must not continue it. The test sits in the
+   * UPDATE itself, so two resumes that pass an earlier read together still
+   * cannot both take the run. `null` reopens unconditionally — the
+   * caller was told the first process is gone (`--resume-force`).
+   *
+   * That test sees a live process only. A run the other resume has already
+   * written down is `completed`, `incomplete` or `failed`, and matches the
+   * UPDATE like any stopped run — so the loser of two resumes reopened a
+   * run from a snapshot older than the winner's whole segment, and wrote its
+   * findings a second time (dogfood F-425). `unchanged` closes that: called
+   * inside one immediate transaction with the UPDATE, it says whether the
+   * run is still as the caller read it (its checkpoint, byte for byte —
+   * every path that writes a run down rewrites it); when it does not, the
+   * reopen reports false and touches nothing, `--resume-force` or not.
    */
-  reopenRun(runId: string): void {
-    this.store.run(
-      "UPDATE review_runs SET status = 'running', finished_at = NULL, notes = NULL, updated_at = ? WHERE id = ? AND project_id = ?",
-      Date.now(),
-      runId,
-      this.projectId,
-    );
+  reopenRun(runId: string, notLiveSince: number | null = null, unchanged?: () => boolean): boolean {
+    const take = (): number => notLiveSince === null
+      ? this.store.runCount(
+        "UPDATE review_runs SET status = 'running', finished_at = NULL, notes = NULL, updated_at = ? WHERE id = ? AND project_id = ?",
+        Date.now(),
+        runId,
+        this.projectId,
+      )
+      : this.store.runCount(
+        "UPDATE review_runs SET status = 'running', finished_at = NULL, notes = NULL, updated_at = ? WHERE id = ? AND project_id = ? AND (status != 'running' OR updated_at IS NULL OR updated_at <= ?)",
+        Date.now(),
+        runId,
+        this.projectId,
+        notLiveSince,
+      );
+    if (!unchanged) return take() > 0;
+    return this.store.transaction(() => (unchanged() ? take() : 0) > 0, { immediate: true });
   }
 
   /**

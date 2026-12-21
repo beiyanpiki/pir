@@ -80,6 +80,35 @@ test("run_checkpoints: latestResumableRunId selects by mode and resumability, ne
   }
 });
 
+test("run_checkpoints: latestResumableRunId passes over a run whose heartbeat is fresh when given the liveness cutoff", () => {
+  const f = open();
+  try {
+    const older = runAt(f, 1000);
+    const newer = runAt(f, 2000);
+    f.checkpoints.save(older.id, payload(1), true);
+    f.checkpoints.save(newer.id, payload(1), true);
+    const now = Date.now();
+    // The older run has ended; the newer one is still executing: a `running` row with a fresh heartbeat.
+    f.store.run("UPDATE review_runs SET status = 'incomplete', finished_at = ?, updated_at = ? WHERE id = ?", now - 1000, now - 1000, older.id);
+    f.store.run("UPDATE review_runs SET status = 'running', updated_at = ? WHERE id = ?", now, newer.id);
+    // A run still being executed has not stopped: `latest` names the older run that did.
+    assert.equal(f.checkpoints.latestResumableRunId("change", { liveSince: now - 600_000 }), older.id);
+    // Once its heartbeat is ten minutes old its process is taken for gone, and it is the newest resumable run again.
+    assert.equal(f.checkpoints.latestResumableRunId("change", { liveSince: now }), newer.id);
+    // No cutoff: every resumable run counts, live-looking or not.
+    assert.equal(f.checkpoints.latestResumableRunId("change"), newer.id);
+    // A `running` row with no heartbeat on record cannot be told how old it is: not live.
+    f.store.run("UPDATE review_runs SET updated_at = NULL WHERE id = ?", newer.id);
+    assert.equal(f.checkpoints.latestResumableRunId("change", { liveSince: now - 600_000 }), newer.id);
+    // A fresh heartbeat does not make an ended run live: the row's status decides that first.
+    f.store.run("UPDATE review_runs SET updated_at = ? WHERE id = ?", now, newer.id);
+    f.store.run("UPDATE review_runs SET updated_at = ? WHERE id = ?", now, older.id);
+    assert.equal(f.checkpoints.latestResumableRunId("change", { liveSince: now - 600_000 }), older.id);
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("run_checkpoints: a run's checkpoint belongs to its project", () => {
   const f = open();
   try {
@@ -137,6 +166,64 @@ test("ReviewRunRow carries the heartbeat: set at creation, advanced by touchRun"
     // A row written before the heartbeat column existed reads as unknown, not as epoch.
     f.store.run("UPDATE review_runs SET updated_at = NULL WHERE id = ?", run.id);
     assert.equal(f.findings.runById(run.id).updatedAt, null);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("reopenRun: a row whose heartbeat is still fresh is not taken, unless the caller forces it (ADR 0029)", () => {
+  const f = open();
+  try {
+    const run = f.findings.createRun({ base: "b", head: "h" });
+    const beat = (updatedAt) => f.store.run("UPDATE review_runs SET updated_at = ? WHERE id = ?", updatedAt, run.id);
+    const STALE = 10 * 60_000;
+    const now = Date.now();
+
+    // The heartbeat beat half a minute ago: whatever wrote it may well be alive.
+    beat(now - 30_000);
+    assert.equal(f.findings.reopenRun(run.id, now - STALE), false, "an ordinary resume leaves a live-looking row alone");
+    assert.equal(f.findings.runById(run.id).updatedAt, now - 30_000, "and does not so much as touch it");
+
+    // Ten minutes old: no session beats less often than that, so the process is gone.
+    beat(now - STALE);
+    assert.equal(f.findings.reopenRun(run.id, now - STALE), true);
+    assert.equal(f.findings.runById(run.id).updatedAt >= now, true, "the reopen is the new process's first heartbeat");
+
+    // A row from before the heartbeat existed cannot say how old it is: not live.
+    beat(null);
+    assert.equal(f.findings.reopenRun(run.id, now - STALE), true);
+
+    // --resume-force: the caller knows the process is gone, fresh heartbeat or not.
+    beat(now);
+    assert.equal(f.findings.reopenRun(run.id, null), true);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("reopenRun: a run written down since the caller read it is not taken from the older snapshot — the checkpoint is the proof, force or not (ADR 0029, dogfood F-425)", () => {
+  const f = open();
+  try {
+    const run = f.findings.createRun({ base: "b", head: "h" });
+    f.checkpoints.save(run.id, payload(0), true);
+    const read = f.checkpoints.load(run.id);
+    assert.equal(typeof read.text, "string", "the row carries its payload as stored");
+    const unchanged = () => f.checkpoints.isUnchanged(run.id, read.text);
+    assert.equal(f.checkpoints.isUnchanged(run.id, read.text), true, "nothing wrote the run since it was read");
+    assert.equal(f.findings.reopenRun(run.id, null, unchanged), true, "so it is taken");
+
+    // The other resume finishes its segment and writes the run down: its checkpoint first, then its row — the row's status is one the liveness test never refuses.
+    f.checkpoints.save(run.id, payload(1, { resumes: [{ segment: 2 }] }), false);
+    f.findings.finishRun(run.id, { rounds: 1, candidates: 0, confirmed: 0, rejected: 0, uncertain: 0, status: "completed" });
+    assert.equal(f.checkpoints.isUnchanged(run.id, read.text), false, "the checkpoint is another one now");
+    assert.equal(f.findings.reopenRun(run.id, null, unchanged), false, "a resume that read the run before that does not reopen it, --resume-force or not");
+    assert.equal(f.findings.runById(run.id).status, "completed", "and does not so much as touch the row");
+
+    // Read again after the other resume: the run's current state is what is taken.
+    const again = f.checkpoints.load(run.id);
+    assert.equal(f.findings.reopenRun(run.id, Date.now() - 60_000, () => f.checkpoints.isUnchanged(run.id, again.text)), true);
+    assert.equal(f.findings.runById(run.id).status, "running");
+    assert.equal(f.checkpoints.isUnchanged(run.id, again.text), true, "the reopen rewrites the row, not the checkpoint");
   } finally {
     f.cleanup();
   }

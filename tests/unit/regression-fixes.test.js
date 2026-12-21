@@ -116,6 +116,7 @@ test("Default budget: find has no default token ceilings; no code path sets role
   assert.doesNotMatch(source, /DEFAULT_MAX_TOKENS/);
   // find and audit build the Budget the same way: only an explicit number sets a token ceiling.
   // The ceiling is resolved once, per mode, from the option alone — it is also what the run checkpoint records — and the Budget takes that and nothing else.
+  // A resumed find (ADR 0029) restores the checkpoint's accounting under that same ceiling — for a resumed run the option is the run's own — and never sets a ceiling of its own.
   const find = source.slice(source.indexOf("export async function findIssues"), source.indexOf("export async function auditIssues"));
   const audit = source.slice(source.indexOf("export async function auditIssues"));
   assert.ok(find.length > 0 && audit.length > 0, "both review modes are present");

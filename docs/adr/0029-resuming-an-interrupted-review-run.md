@@ -1,0 +1,286 @@
+# ADR 0029: Resuming an interrupted review run
+
+## Status
+
+Accepted (2026-12-21). Part I — the change review, `pir find --resume` — is
+delivered by #197 (the run checkpoint) and the PR that adds the flag. Part II
+— the audit — follows under the same rules and is recorded here when it
+lands.
+
+This supersedes the no-go of [ADR 0016](0016-invocation-inputs-outputs-and-long-runs.md)
+Part II. That part's revisit condition — a user or automation request to
+continue an interrupted run — has fired, for a change review rather than an
+audit. Its protocol is kept as it was written: identity compared field by
+field and refused whole, limits cumulative, the wall clock restarted, an
+explicit flag and never an implicit continuation.
+
+## Part I — `find --resume <run-id>`
+
+### Context
+
+On 2026-12-21 a `pir find --max-rounds 12` review of a large change stopped
+with `max rounds reached (12)` after spending about 85 million tokens. Its
+confirmed findings stood, but its pending candidates were never verified and
+its reviewer had asked for another round, so the result was not a clean
+review. The operator asked to continue that run under a larger limit.
+Nothing could. A run's next round needs what no table kept — the reviewer's
+carry-over (the last summary, the focus, the verifier feedback), the loop's
+counters, the coverage ledger, the tokens spent, the inputs and limits the
+run started under — and a finding row cannot rebuild the candidate it came
+from: the normalized claim and trigger that dedup reads are not stored, and
+a change review writes its rows only when it ends. The only way forward was
+a new run from round 1, spending the tokens again and reporting under a
+second run id.
+
+ADR 0016 Part II had already settled how a resume must behave and stopped at
+no-go for want of a request. It also named what was missing on the ground —
+identity and usage persisted on the run, a build identity anywhere — and
+both are what #197 put in place.
+
+### Decision
+
+**1. The checkpoint is the only thing a resume starts from.** #197 keeps one
+JSON row per run in `run_checkpoints`, written before the first session and
+at every round boundary, and at every terminal path in the same transaction
+as the finding rows and the run's final status. It carries everything the next round reads that nothing
+else persists, a change review's candidates in full, each with the row it
+already has. A run without a checkpoint — every run written before #197 —
+cannot be resumed, and nothing reconstructs one from finding rows or
+`run.json`: a resume that starts from a guess reports a review nobody ran.
+A best-effort import of a pre-checkpoint run, should one ever be wanted, is
+a separate decision with its own statement of what it loses.
+
+**2. One run, one identity: compare and refuse.** The inputs the run's
+report rests on must be the run's own. Any difference refuses the whole
+resume with exit 2, naming every differing field and both values; there is
+no partial reuse, because a report mixing two inputs has no field that says
+which part came from which.
+
+| Input | Recorded in the checkpoint | Differs at resume |
+| --- | --- | --- |
+| base, head | the resolved commits | refused |
+| model, verifier model | the spec after the flag > `PIR_MODEL` > pi settings precedence | refused |
+| thinking level | pi's startup setting | refused |
+| language packs | `name@version:activation` | refused |
+| project rules | the canonical hash of what applied | refused |
+| user background | the sha256 of the sanitised text | refused |
+| pir build | the version and a digest of `dist/**/*.js` | reported, never refused |
+
+The build is the one exception. Prompts and supervisor code change between
+releases, and a rule that refused every run older than the last rebuild
+would refuse every long-stopped run on the day pir is updated — which is
+exactly when such a run gets resumed. The inputs are what the report claims;
+the build that produced it is provenance, and the resume says when it
+changed.
+
+A flag that names an input is checked twice. `resolveResume` checks the
+range and the models first: it needs nothing but the checkpoint, so a resume
+with the wrong `--head` or `--model` is refused before a change set is
+built. `compareResumeIdentity` then checks what has to be resolved to be
+known — the packs at head, the rules, the background — and this is the last
+check before the run row is touched. A resumed run inherits every input its
+flags do not name, and a flag is what asks for another — an environment
+variable is not one. `PIR_VERIFIER_MODEL` is not read on a resume: a shell
+that exports another verifier model continues the run under the run's own,
+and only `--verify-model` is refused as asking for another (dogfood
+F-363); the limits' own variables, `PIR_VERIFY_CONCURRENCY` and
+`PIR_MIN_CONFIDENCE`, are not either (dogfood F-380). The reviewer's model
+is the run's own the same way — with one case a resume cannot inherit: a
+run that has no model of its own started on the provider's default, and a
+shell that now resolves one (`PIR_MODEL`, a pi default) would run its
+next rounds on another. That resume is refused, naming the model and the
+way out, which is the shell's: unset it (dogfood F-381). So a resume
+needs no flags but the ones it raises and the
+two it cannot inherit, the project rules and the background, which the
+command it prints repeats (decision 7).
+
+**3. Limits are cumulative, and what a resume does not raise it inherits.**
+The rounds and tokens a run already spent count against the `--max-rounds`
+and `--max-tokens` of the resumed segment: a ceiling that silently restarted
+would be no ceiling. Every other limit — the findings cap, the verifications
+per round, the verifier concurrency, the confidence threshold — is the run's
+own unless the flag raises it. An absent flag is never the default: a run
+started with `--max-rounds 12` and resumed bare still has twelve rounds, not
+two. A round is spent when it completed: a run that fails inside a round
+keeps that round unspent, and its resume runs it again under its own
+number, as it does for a process that died inside a round — the tokens the
+failed round spent stay spent (dogfood F-331); a checkpoint written
+before that fix, by a build that counted the failed round, is read as the
+counter now reads — the rounds that completed (dogfood F-383). A round run again starts
+clean: one resumed from the round-0 checkpoint plans round 1 anew, and when
+the fan-out runs, the slices that failed in the attempt that died inside it
+are not this segment's failures — a review whose every slice then succeeds
+is not incomplete (dogfood F-364). They go with the fan-out, not with the
+restore: a round-0 checkpoint can carry a queued candidate too — a slice
+that settled before a sibling's session died — and a round 1 that drains
+the queue runs no fan-out; there the failed slice stands as the run's
+failure, as it would had the run never stopped (dogfood F-408). The wall
+clock is the
+exception, because it measures one process and a resumed run is a new one:
+it restarts, under the length the run started with.
+
+**4. Nothing starts when nothing can be done.** The decision at the top of
+every round — stop, a coverage pass, or another round — is one function, and
+the resume runs it on the restored state before its first session. A resume
+that would stop at once is refused with the loop's own reason and the limit
+that moves it: *has already run 12 round(s) … `--max-rounds` must be above
+12 (try `--max-rounds` 18)*, or *has already spent ~85.0M tokens …
+`--max-tokens` must be above that or unlimited*. A run that stopped by its
+reviewer's completion is refused the same way when nothing is left: what it
+left unfinished — a verifier error, a failed slice — is not work a resume
+picks up, and with an empty queue and a read diff its checkpoint is written
+not resumable, so `latest` does not name it either. The one completed review
+a resume takes is one whose process died after its last round boundary,
+before it wrote the run down: its row still says `running`, its findings
+exist nowhere but in that boundary's checkpoint, and a refusal would leave
+them there for good — the resumed segment runs no session and writes the run
+down (dogfood F-343). Diff no session has read
+is work: the loop's next step for an empty queue is a coverage pass (ADR
+0025), and a run whose ceiling refused it is written resumable and prints
+the command that raises the ceiling — the reviewer's completion outranks the
+ceiling as the stop reason, so the reason alone would not say so. Such a run
+stands complete — its reviewer is done, nothing is queued, no exit code
+moves — and `--resume` continues it all the same, `latest` names it, and the
+result's `resume:` line says what is left: diff no session read (dogfood
+F-299, F-303). The
+convergence counter starts over at every resume, not only for a run that
+stopped as converged: the operator asked to go on, and a run stopped at its
+round cap after two dry rounds would otherwise be refused on the first
+iteration by a reason no limit lifts. The two-dry-rounds rule still binds
+the resumed segment from zero.
+
+**5. One process per run.** A resumed segment reopens the run's own row, and
+takes it only where no live heartbeat defends it. The heartbeat is
+`review_runs.updated_at`: written at every round end and, since #197, at most
+once a minute from session events, so one long session keeps it alive. A
+`running` row whose heartbeat is less than ten minutes old looks live, and
+the resume is refused; `--resume-force` says the caller knows that process
+is gone, and skips that check and nothing else — a complete run, another
+input or an empty next round are refused with it as without. `--resume
+latest` names the project's most recent run that can be continued now: a
+`running` row whose heartbeat is still fresh has not stopped and is passed
+over, and `--resume-force` is what lets `latest` take it. The test is
+made in the reopen's own `UPDATE` — `status != 'running' OR updated_at` no
+newer than the cutoff — so two resumes that pass the earlier read together
+still cannot both take the run. That test sees a live process only. A run
+the other resume has already written down is `completed`, `incomplete` or
+`failed`, which the `UPDATE` takes like any stopped run: the reopen also
+compares the checkpoint against the one the resume read, byte for byte, in
+the same immediate transaction as the `UPDATE` — every path that writes a
+run down rewrites it — and a resume that finds another text is refused as
+overtaken, `--resume-force` or not (dogfood F-425). The resumed segment sends no heartbeat of
+its own before its reopen succeeds: one sent earlier would make a dead
+process's row look live to the very resume trying to take it.
+
+**6. Candidates are verified where they stood, never discovered again, and a
+verified row is never rewritten.** A resumed run restores `known` as its
+dedup baseline and the pending queue as the same objects, so round 13
+verifies what round 12 left queued and discovers only what is new. A queued
+candidate that already has its row keeps it: the verdict updates that row
+in place, under the same display id, so no finding of a resumed run is
+written twice. A row that already carries a verdict is returned untouched —
+what the user decided about it between two segments, with `pir feedback`, is
+the user's, and this segment's verdict would be the same one. The restored
+verdict takes the row's status, so the run's verdict, its counts and the
+cap read what the report shows; a queued candidate whose row the user
+decided is not verified again. A priority the user moved between the
+segments is the resumed report's too, whether the row carries a verdict or
+is still a queued candidate's: the candidate verified this segment becomes
+a finding with the row's priority, so the run's verdict and the row agree
+(dogfood F-349, F-365). The resumed
+discovery round receives the carry-over the stopped round produced: its
+summary, its focus and the verifier's code-only feedback.
+
+**7. One run id.** `reopenRun` puts the row back to `running` with its id,
+its start and its target. The checkpoint's `resumes[]` records each segment
+with its start, the limits it ran under and why the segment before it ended;
+the manifest carries the same list. Rounds, usage and duration in the
+report, the JSON envelope and `run.json` are the whole run's, every segment
+together. The JSON envelope adds `run.resumed`, `run.limits` and `resume` —
+the command that continues an incomplete run with the limit that stopped it
+raised and, where the run started with one, the same `--rule` or
+`--background` (decision 2: they are kept as hashes and cannot be inherited)
+— and the text report prints the same command as a `resume:` line under the
+incomplete verdict. Exit codes do not change: an incomplete run is
+still incomplete, and still exits 3 under `--fail-on`.
+
+**8. The non-resume path changes only where a stopped run can be
+continued.** Exit codes and the order in which rows are written are what
+they were. Stdout adds, and moves nothing: `find --json` carries
+`run.resumed`, `run.limits` and `resume` in its envelope, and a text report
+prints a `resume:` line for a result with something to continue — an
+incomplete one, or a complete one with diff left unread. The loop's top-of-round
+decision moved into the function the preflight shares; what it decides for
+a run that started here did not move. `--resume` is refused with
+`--uncommitted` (a resumed run reviews the range it started with),
+`--angles` and `--slices` (they shape round 1, which is over), and
+`--preview`. Remotely it is forwarded as sent, like any flag: the server
+continues the run from its own project memory, which must therefore hold
+the run, and needs the same pir version to read the checkpoint.
+
+**9. The web tier stays read-only.** It is GET-only by construction — every
+`/api` route is a read, so the web tier can never start a review
+(`src/server/web.ts`). Its part in a resume is to show a stopped run's
+standing and offer the command that continues it; that entry is its own PR
+and changes no endpoint.
+
+### Consequences
+
+- An incomplete run is now a safe place to stop. `--max-rounds` can be a
+  first budget rather than a guess that has to be right the first time:
+  raise it and continue, and the rounds already paid for are kept.
+- A process that dies mid-round loses that round and nothing else — in its
+  first round too, because the checkpoint is written before the first
+  session. The next resume continues from the last round boundary once the
+  heartbeat is ten minutes old, or at once with `--resume-force`.
+- Every run writes one more row per round boundary. It is as large as the
+  run's candidate list, which a change review keeps in full; it is local
+  state and is not part of memory sync.
+- A run older than #197 cannot be resumed — the 85-million-token run that
+  prompted this among them. Its finding rows and, where transcripts were on,
+  its `run.json` remain readable; what its next round needed was never
+  written down.
+- A process that is alive but silent for ten minutes — suspended with its
+  machine, or frozen — is taken for dead, and `--resume` will continue its
+  run beside it. If it then thaws, two processes write one run. The
+  heartbeat is the documented liveness signal and sessions are bounded by
+  `--model-timeout`, so this needs a fault outside pir; it is a known limit,
+  not a case the design covers.
+- The rounds of a resumed segment run on the current build's prompts. After
+  an upgrade a run's round 13 may be judged by slightly different wording
+  than its round 12; the resume says the build changed, and the inputs the
+  report rests on are unchanged.
+
+### Rejected alternatives
+
+- **Start a new run seeded with the old findings.** It loses what makes the
+  next round the next round — the carry-over, the coverage ledger, the
+  accounting — and reports under a second run id, so the result is two runs
+  that have to be read together.
+- **Store enough on finding rows to rebuild candidates.** The normalized
+  claim and trigger, the queue state and the reviewer's carry-over would
+  turn the findings table into a second state machine. The checkpoint is one
+  row, written where the loop already sits, and the rows stay what they
+  were: the report.
+- **Continue implicitly.** A `find` over the same range could pick up the
+  last run on its own. ADR 0016 Part II's reason stands: a resume that can
+  start silently is one nobody verified.
+- **Continue the sessions, not the run.** Replaying a reviewer's own context
+  from round 12 would carry everything and reconstruct nothing, but a
+  transcript is a record of settled messages, not a wire capture —
+  compaction may have replaced the earlier context — and the next round is
+  built from state in any case. Session-level continuation is not attempted.
+- **Refuse on a different build.** It would make every resume fail on the
+  day pir is updated, for a difference that changes wording rather than
+  inputs.
+
+### References
+
+- [ADR 0016](0016-invocation-inputs-outputs-and-long-runs.md), Part II — the
+  identity and state protocol this follows, and the no-go it lifts.
+- [ADR 0025](0025-coverage-passes.md) — the coverage ledger a resumed run
+  continues, and the passes its preflight can schedule.
+- [ADR 0006](0006-default-token-budget-with-grace.md) — the token ceiling a
+  resume inherits and must raise.
+- `src/core/resume.ts`, `src/core/run-checkpoint.ts` and `findIssues` in
+  `src/core/supervisor.ts`; `docs/review-loop.md` for the behavior.

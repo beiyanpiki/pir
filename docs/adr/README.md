@@ -20,13 +20,14 @@ and [`docs/for-llm.md`](../for-llm.md).
 | [0008](0008-structured-verifier-rejection-grounds.md) | Structured verifier rejection grounds | accepted |
 | [0010](0010-project-rules-and-introspection.md) | Layered project rule file and rule introspection | accepted |
 | [0011](0011-deferred-and-rejected-directions.md) | Deferred and rejected directions — slicing, session audit, non-borrows | accepted; slicing and session-audit rejected, non-borrows recorded; Part I's slicing decision replaced by ADR 0027 on 2026-12-08 |
-| [0016](0016-invocation-inputs-and-long-runs.md) | Invocation inputs, outputs and long-running execution | accepted; audit resume is a no-go |
+| [0016](0016-invocation-inputs-and-long-runs.md) | Invocation inputs, outputs and long-running execution | accepted; Part II's audit-resume no-go is lifted by ADR 0029 |
 | [0023](0023-gitea-pr-webhook-integration.md) | Gitea PR-review webhook integration on `pir serve` | accepted |
 | [0024](0024-parallel-server-reviews.md) | Bounded parallel review admission on `pir serve` | accepted |
 | [0025](0025-coverage-passes.md) | Coverage passes — delivering unread diff hunks until the change is covered | accepted |
 | [0026](0026-structural-map-of-the-change.md) | Structural map of the change | accepted |
 | [0027](0027-slice-fan-out-of-a-large-change.md) | Slice fan-out of a large change | accepted |
 | [0028](0028-session-retries-for-transient-provider-errors.md) | Session retries for transient provider errors | accepted |
+| [0029](0029-resuming-an-interrupted-review-run.md) | Resuming an interrupted review run — the checkpoint, identity and cumulative limits of `--resume` | accepted; Part I (find) delivered, Part II (audit) to follow |
 
 New records take the next unused number — currently **0029**. Numbers are
 never reused: a superseded decision is marked as such in its own file and
