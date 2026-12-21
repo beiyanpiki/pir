@@ -1046,6 +1046,8 @@ function restoredAuditState(head: string, snapshot: ReviewStateSnapshot, rows: r
   }
   const state = restoreReviewState("(snapshot)", head, Number.MAX_SAFE_INTEGER, snapshot, known, pending, verified);
   state.pending.sort((a, b) => SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity]);
+  // The counter is the rounds that completed (the audit counterpart of dogfood F-331); a checkpoint a build before that fix wrote counts the unit attempt that failed (dogfood F-383).
+  if (state.round !== state.rounds.length) state.round = state.rounds.length;
   return state;
 }
 

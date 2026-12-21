@@ -320,9 +320,11 @@ For review results, inspect these fields in order:
    (other confirmed), `needs-review` (uncertain, nothing confirmed), or
    `correct`.
 4. `data.pendingCandidates` and `pendingFindings`: list unresolved work.
-   `data.resume` is the command that continues an incomplete `find` with the
-   limit that stopped it raised, repeating a `--rule` or `--background` the
-   run started with (the checkpoint keeps them as hashes) — run it rather
+   `data.resume` is the command that continues an incomplete `find` — or,
+   under `pir audit --json`, an incomplete `audit` — with the limit that
+   stopped it raised, repeating a `--rule` or `--background` the run
+   started with (the checkpoint keeps them as hashes; an audit's command
+   repeats none) — run it rather
    than starting over, which would spend the rounds again; it is `null`
    when nothing is left to continue: not only discovery and queued
    candidates count as work, but diff no session has read, which a raised

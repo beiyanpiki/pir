@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import path from "node:path";
 import { createTempGitRepo, submitVerdictWithEvidence } from "../fixtures/helpers.js";
 import { executePirCommand, UsageError } from "../../dist/cli/executor.js";
+import { createAppContext } from "../../dist/app/context.js";
 
 /**
  * `pir audit --resume <id|latest>` (ADR 0029 Part II) at its real surface:
@@ -114,6 +115,36 @@ test("audit --resume --json: the envelope says the run was continued and carries
     assert.equal(second.data.findings[0].status, "confirmed");
     assert.equal(second.data.usage.totalTokens, 3 * USAGE.totalTokens, "every session of both segments, together: the first unit's reviewer, the candidate's verifier and the second unit's reviewer");
   } finally { repo.cleanup(); }
+});
+
+test("audit --resume: the environment names no model and no limit — PIR_VERIFIER_MODEL, PIR_VERIFY_CONCURRENCY and PIR_MIN_CONFIDENCE in the resuming shell are not read (dogfood F-392)", async () => {
+  const repo = seed();
+  const saved = { verifier: process.env.PIR_VERIFIER_MODEL, concurrency: process.env.PIR_VERIFY_CONCURRENCY, confidence: process.env.PIR_MIN_CONFIDENCE };
+  try {
+    const first = JSON.parse((await run(repo, ["audit", "--json", "--max-tokens", "1"], scripted({ record: true }))).output);
+    assert.equal(first.data.run.limits.verifyConcurrency, 1);
+    assert.equal(first.data.run.limits.minConfidence, 0);
+
+    process.env.PIR_VERIFIER_MODEL = "ambient/verifier";
+    process.env.PIR_VERIFY_CONCURRENCY = "not-a-number";
+    process.env.PIR_MIN_CONFIDENCE = "0.9";
+    const second = JSON.parse((await run(repo, ["audit", "--json", "--resume", first.data.run.id, "--max-tokens", "100"], scripted())).output);
+    assert.equal(second.data.run.resumed, true, second.output);
+    assert.equal(second.data.run.limits.verifyConcurrency, 1, "the run's own verifier concurrency is inherited");
+    assert.equal(second.data.run.limits.minConfidence, 0, "as is its own confidence threshold");
+    assert.equal(second.data.incomplete, false);
+
+    // What the resumed segment recorded of itself is the run's own: no verifier model was asked for.
+    const ctx = await createAppContext(repo.dir, { noSyncIndex: true, dbPath: path.join(repo.dir, "memory.sqlite") });
+    try {
+      assert.equal(ctx.memory.checkpoints.load(first.data.run.id).checkpoint.identity.verifierModel, null);
+    } finally { ctx.memory.close(); }
+  } finally {
+    for (const [name, value] of [["PIR_VERIFIER_MODEL", saved.verifier], ["PIR_VERIFY_CONCURRENCY", saved.concurrency], ["PIR_MIN_CONFIDENCE", saved.confidence]]) {
+      if (value === undefined) delete process.env[name]; else process.env[name] = value;
+    }
+    repo.cleanup();
+  }
 });
 
 test("audit coverage: --resume is refused — the coverage lane reads a recorded ledger and continues nothing (dogfood F-354)", async () => {

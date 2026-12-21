@@ -386,6 +386,33 @@ test("audit resume: a unit attempt that failed is not a round the audit ran — 
   } finally { f.cleanup(); }
 });
 
+test("audit resume: a checkpoint a build before the failed-attempt fix wrote counts the attempt that failed — the resume reads the rounds that completed (dogfood F-383)", async () => {
+  const f = await fixture();
+  try {
+    let reviewerSessions = 0;
+    const healthy = factory(coverAndFinish, confirmVerifier);
+    const failing = {
+      async createSession(config) {
+        if (config.systemRole === "code reviewer" && ++reviewerSessions === 2) throw new Error("session crashed on the second unit");
+        return healthy.createSession(config);
+      },
+    };
+    await assert.rejects(auditIssues({ ...f.ctx, factory: failing, options: { maxTokens: 1_000 } }), /session crashed on the second unit/);
+    const failed = f.ctx.memory.findings.latestRun("audit");
+    // What an earlier build's failure path wrote: the attempt it failed in counted, with the one record that completed.
+    const stored = f.ctx.memory.checkpoints.load(failed.id);
+    const old = { ...stored.checkpoint, round: 2, loop: { ...stored.checkpoint.loop, review: { ...stored.checkpoint.loop.review, round: 2 } } };
+    f.ctx.memory.checkpoints.save(failed.id, old, true);
+    assert.equal(f.ctx.memory.checkpoints.load(failed.id).round, 2);
+
+    const after = await auditIssues({ ...f.ctx, factory: factory(coverAndFinish, confirmVerifier), options: { maxTokens: 1_000, resume: { selector: failed.id } } });
+    assert.equal(after.resumed, true);
+    assert.deepEqual(after.rounds.map((round) => round.round), [1, 2], "round 2 is the resumed segment's own round");
+    assert.equal(after.units.filter((unit) => unit.state === "reviewed").length, 2);
+    assert.equal(f.ctx.memory.findings.runById(failed.id).rounds, 2);
+  } finally { f.cleanup(); }
+});
+
 test("audit resume: a process that died after its last unit, before it wrote the run down, has the run written down by the resume — no session, no refusal (dogfood F-343)", async () => {
   const f = await fixture();
   const memory = f.ctx.memory;
@@ -438,7 +465,8 @@ test("audit resume: the run-end event of a resumed segment carries the run's dur
     assert.deepEqual(ends.map((event) => event.runId), [before.runId, before.runId], "one run-end per segment, under the run's own id");
     assert.ok(ends[0].durationMs >= 30, `the first segment's duration is measurable: ${ends[0].durationMs}`);
     assert.ok(ends[1].durationMs >= ends[0].durationMs, `the resumed segment's event counts the segment before it: ${ends[1].durationMs} vs ${ends[0].durationMs}`);
-    assert.ok(Math.abs(ends[1].durationMs - after.durationMs) <= 10, `the event says what the report says: ${ends[1].durationMs} vs ${after.durationMs}`);
+    // Two reads of one live clock, taken at different points of the same termination path: they agree to within the time between them (dogfood F-398).
+    assert.ok(ends[1].durationMs <= after.durationMs && after.durationMs - ends[1].durationMs <= 2_000, `the event says what the report says: ${ends[1].durationMs} vs ${after.durationMs}`);
   } finally {
     off();
     f.cleanup();
