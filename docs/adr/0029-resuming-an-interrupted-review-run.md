@@ -374,7 +374,10 @@ queue, and the rows that carry a verdict are the verified list
 (`FindingStore.toCandidate` / `toVerified`; the identity is rebuilt from the
 row's own fields and its fingerprint must reproduce, or the row is refused
 rather than guessed at, because dedup and issue memory key on it). The
-coverage ledger is restored from the persisted unit rows
+restored queue is ordered most severe first, as every discovery path orders
+the one it found: the rows stand in discovery order, and which candidate a
+ceiling lets in must not depend on where the run stopped (dogfood F-373).
+The coverage ledger is restored from the persisted unit rows
 (`CoverageLedger.restore`): the file records follow from the unit states, as
 they do during a run. The round history, the focus and prior summary, the
 investigation feedback, the error counters, the per-unit summaries and the

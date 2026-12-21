@@ -1030,7 +1030,10 @@ function resumedAuditQueue(units: readonly ReviewWorkUnit[], persisted: readonly
  * `candidate` are the pending queue, and the rows that carry a verdict are
  * the verified list. The queue holds the same objects as `known`, so the
  * drain's identity lookup lands as it does mid-run; the round and its history
- * come from the checkpoint, and the convergence counter starts over.
+ * come from the checkpoint, and the convergence counter starts over. The
+ * rows are in the order the run wrote them, which is discovery's: the queue
+ * is ordered as every discovery path orders it, most severe first (dogfood
+ * F-373).
  */
 function restoredAuditState(head: string, snapshot: ReviewStateSnapshot, rows: readonly FindingRow[], memory: Memory): ReviewState {
   const known: StoredCandidate[] = [];
@@ -1041,7 +1044,9 @@ function restoredAuditState(head: string, snapshot: ReviewStateSnapshot, rows: r
     if (row.status === "candidate") pending.push({ index: known.length - 1, rowId: row.id });
     else verified.push({ ...memory.findings.toVerified(row), rowId: row.id });
   }
-  return restoreReviewState("(snapshot)", head, Number.MAX_SAFE_INTEGER, snapshot, known, pending, verified);
+  const state = restoreReviewState("(snapshot)", head, Number.MAX_SAFE_INTEGER, snapshot, known, pending, verified);
+  state.pending.sort((a, b) => SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity]);
+  return state;
 }
 
 export async function findIssues(deps: FindDeps): Promise<FindOutcome> {

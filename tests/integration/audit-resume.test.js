@@ -146,6 +146,40 @@ test("audit resume: a budget-stopped audit continues under its own id; reviewed 
   } finally { f.cleanup(); }
 });
 
+test("audit resume: the queue restored from the run's rows is drained most severe first, as a live audit drains the one it discovered (dogfood F-373)", async () => {
+  const f = await fixture();
+  const first = factory(async (tools, prompt) => {
+    const owned = ownedFromPrompt(prompt);
+    for (const file of owned) await tools("read_code").execute({ path: file });
+    // Discovery order is the reviewer's: the minor candidate first.
+    for (const [title, severity] of [["Minor naming", "P3"], ["Reachable crash", "P0"]]) {
+      await tools("record_candidate").execute({
+        title, claim: `${title} in the first unit`, trigger: "normal operation",
+        category: "correctness", severity,
+        anchors: [{ path: owned[0], startLine: 1 }],
+        evidence: [{ kind: "code", path: owned[0], startLine: 1, excerpt: "export const" }],
+      });
+    }
+    await tools("finish_round").execute({ summary: `covered ${owned.join(", ")}`, nextFocus: [], needsMoreRounds: false });
+  }, confirmVerifier);
+  try {
+    // The ceiling stops the audit before its first drain: both candidates wait for the resumed segment.
+    const before = await auditIssues({ ...f.ctx, factory: first, options: { maxTokens: 1 } });
+    assert.equal(before.pendingCandidates, 2);
+    assert.deepEqual(f.ctx.memory.findings.listByRun(before.runId).map((row) => row.severity), ["P3", "P0"], "the rows stand in discovery order");
+
+    const order = [];
+    const second = factory(coverAndFinish, async (tools, text) => {
+      order.push(/Reachable crash/.test(text) ? "P0" : "P3");
+      await submitVerdictWithEvidence(tools, { verdict: "confirmed", rationale: "reachable at the pinned snapshot" }, "src/a/util.ts");
+    });
+    const after = await auditIssues({ ...f.ctx, factory: second, options: { maxTokens: 1_000, resume: { selector: before.runId } } });
+    assert.equal(order.length, 2, "each queued candidate is verified once");
+    assert.deepEqual(order, ["P0", "P3"], "the restored queue is drained most severe first, not in row order");
+    assert.equal(after.incomplete, false);
+  } finally { f.cleanup(); }
+});
+
 test("audit resume: a unit failed with attempts left runs again; a reviewed unit is not", async () => {
   const f = await fixture();
   let reviewerRuns = 0;
