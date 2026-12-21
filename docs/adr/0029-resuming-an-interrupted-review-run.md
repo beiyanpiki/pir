@@ -59,7 +59,8 @@ which part came from which.
 | Input | Recorded in the checkpoint | Differs at resume |
 | --- | --- | --- |
 | base, head | the resolved commits | refused |
-| model, verifier model | the spec after the flag > `PIR_MODEL` > pi settings precedence | refused |
+| model | the spec after the flag > `PIR_MODEL` > pi settings precedence | refused |
+| verifier model | `--verify-model` > `PIR_VERIFIER_MODEL`; neither named means the reviewer's model | refused |
 | thinking level | pi's startup setting | refused |
 | language packs | `name@version:activation` | refused |
 | project rules | the canonical hash of what applied, and whether an explicit `--rule` was among it | refused |

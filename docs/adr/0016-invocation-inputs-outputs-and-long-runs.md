@@ -19,11 +19,13 @@ built; Part IV is the cheap durability remedy the same series did build.
 
 **2026-12-21 — Part II's revisit condition has fired.** An operator asked to
 continue a change review that had stopped at its round limit after 85 million
-tokens. [ADR 0029](0029-resuming-an-interrupted-review-run.md) is the
-implementation — `find --resume` first, the audit to follow — and follows
-the protocol below as written: identity compared and refused whole, limits
-cumulative, an explicit flag. Part II stays as the record of why the
-capability waited.
+tokens — the request Part II waited for, made for a change review rather
+than the audit it was written around. [ADR 0029](0029-resuming-an-interrupted-review-run.md)
+is the implementation — `find --resume` and `audit --resume` — and follows
+the protocol below as written, with one exception it records: a different
+pir build is reported, never refused. Identity is compared and refused
+whole, limits are cumulative, the flag is explicit. Part II stays as the
+record of why the capability waited.
 
 ## Part I — Explicit user background for `find`
 
