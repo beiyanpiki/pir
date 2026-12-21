@@ -121,7 +121,14 @@ export interface RunEventOptions {
  * `waitForResume` is read when a connection opens and is not a dependency: a
  * stream asked to wait stays open through the segment it was waiting for —
  * reopening it the moment the run is running again would trade a live stream
- * for a replay.
+ * for a replay. One turn does reopen it: a page that asked for no wait, opened
+ * while the run executed elsewhere and answered `unavailable` — which ends a
+ * connection for good — reads that the run stopped and asks to wait (dogfood
+ * F-436, F-437). The latch is taken in the render that asks, not in an effect
+ * after it: a page opened on a stopped run asks in the render its record
+ * arrives, the same render that enables the stream, and a latch one render
+ * late would reopen the stream that render had just opened — two connections,
+ * one aborted, for every such page.
  */
 export function useRunEvents(
   runId: string | null,
@@ -138,6 +145,8 @@ export function useRunEvents(
   locationRef.current = location;
   const waitForResumeRef = useRef(options.waitForResume === true);
   waitForResumeRef.current = options.waitForResume === true;
+  const [waitAsked, setWaitAsked] = useState(options.waitForResume === true);
+  if (options.waitForResume === true && !waitAsked) setWaitAsked(true);
 
   useEffect(() => {
     if (!enabled || runId === null) {
@@ -267,7 +276,7 @@ export function useRunEvents(
       active = false;
       controller.abort();
     };
-  }, [runId, enabled, navigate]);
+  }, [runId, enabled, navigate, waitAsked]);
 
   return status;
 }
