@@ -889,3 +889,66 @@ test("resume: a round 1 planned anew from the round-0 checkpoint leaves the fail
     repo.cleanup();
   }
 });
+
+test("resume: a round-0 checkpoint that carries a queued candidate is resumed at the queue — no fan-out runs again, and the slice that failed is the run's failure still (dogfood F-408)", async () => {
+  const repo = sliceRepo();
+  const dbPath = path.join(repo.dir, "memory.sqlite");
+  const ctx = await createAppContext(repo.dir, { noSyncIndex: true, dbPath });
+  const delivered = (prompt) => [...prompt.matchAll(/^## "([^"]+)" \[/gm)].map((match) => match[1]);
+  // Round 1's fan-out: the session over src/a.ts reports a candidate and finishes; the one over src/c.ts dies on each of its attempts, so its slice is recorded failed; and with the candidate queued, the drain that follows dies too — in the observer here. The failure path writes round 0 with the queue and the failure together.
+  const first = factory(async (tools, prompt) => {
+    if (delivered(prompt).includes("src/c.ts")) throw new Error("session died");
+    if (delivered(prompt).includes("src/a.ts")) {
+      const result = await tools("record_candidate").execute({
+        title: "defect a", claim: "defect a: the value reader skips its guard", trigger: "reading a",
+        category: "correctness", severity: "P1", entityKey: "Value.a",
+        anchors: [{ path: "src/a.ts", startLine: 4 }], evidence: [{ kind: "code", path: "src/a.ts", startLine: 4, excerpt: "export const" }],
+      });
+      assert.ok(!result.text.startsWith("ERROR"), result.text);
+    }
+    await sliceReviewer(tools, prompt);
+  }, async () => { assert.fail("no verifier is reached: the drain dies in the observer"); }, false);
+  try {
+    await assert.rejects(
+      findIssues({ ...ctx, factory: first, options: { slices: "auto" }, onProgress: (event) => { if (event.type === "verify") throw new Error("observer died"); } }),
+      /observer died/,
+    );
+    const failed = ctx.memory.findings.latestRun("change");
+    assert.equal(failed.status, "failed");
+    const stored = ctx.memory.checkpoints.load(failed.id);
+    assert.equal(stored.checkpoint.round, 0, "round 1 never completed");
+    assert.equal(stored.checkpoint.loop.sliceFailures.length, 1, "the slice whose sessions died is recorded with it");
+    assert.equal(stored.checkpoint.loop.pending.length, 1, "and so is the candidate the other slice queued");
+    assert.equal(stored.resumable, true);
+    ctx.memory.store.run("UPDATE review_runs SET updated_at = ? WHERE id = ?", Date.now() - RESUME_HEARTBEAT_STALE_MS, failed.id);
+
+    // The resumed round 1 drains the queue first, as any round with work queued does: no fan-out runs, so the failed slice is not run again — and is not forgotten either.
+    const second = factory(async (tools, prompt) => {
+      if (prompt.includes("=== SLICE DIFF")) await sliceReviewer(tools, prompt);
+      else if (prompt.includes("COVERAGE PASS")) {
+        // The pass that delivers the failed slice's hunks reads each delivered file at head, as its finish requires.
+        for (const file of delivered(prompt)) {
+          let request = { path: file };
+          for (let page = 0; page < 100; page++) {
+            const { text } = await tools("read_code").execute(request);
+            const continuation = /^truncated: (?:true|false); continuation: (.+)$/m.exec(text)?.[1];
+            if (continuation === "null") break;
+            assert.ok(continuation, `read_code names its continuation:\n${text}`);
+            request = JSON.parse(continuation);
+          }
+        }
+        await finish(tools);
+      } else { await readWholeDiff(tools); await finish(tools); }
+    }, async (tools) => { await submitVerdictWithEvidence(tools, { verdict: "rejected", rationale: "The caller rules this input out" }, "src/a.ts"); }, false);
+    const after = await findIssues({ ...ctx, factory: second, options: { slices: "auto", resume: { selector: failed.id } } });
+    assert.equal(after.runId, failed.id);
+    assert.equal(after.resumed, true);
+    assert.ok(!second.prompts.some((prompt) => prompt.role === "code reviewer" && prompt.text.includes("=== SLICE DIFF")), "no slice session ran again");
+    assert.equal(second.prompts.filter((prompt) => prompt.role === "finding verifier").length, 1, "the queued candidate was verified where it stood");
+    assert.equal(after.incomplete, true, "the slice that failed makes the run incomplete, as it does in a run that never stopped");
+    assert.deepEqual(after.sliceFailures.map((failure) => failure.slice), stored.checkpoint.loop.sliceFailures.map((failure) => failure.slice), "and it is the same slice");
+  } finally {
+    try { ctx.memory.close(); } catch { /* closed by the test */ }
+    repo.cleanup();
+  }
+});

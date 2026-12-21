@@ -1157,8 +1157,8 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
   const sliceFanout = resume && state.round > 0 ? null : prepareSliceFanout(changeSet, structure?.context ?? null, options.slices);
   // Every hunk of a diff delivered in parts is covered by delivery alone (ADR 0004 Part I as amended, dogfood F-258, F-259): a part's session reads its own part, and that must not pass for a review of a failed part's lines — its own sessions' read no more than a sibling's — nor of a remainder no slice was spare for.
   for (const { path, hunkIndex } of sliceFanout?.deliveryOnlyHunks ?? []) changeCoverage.markDeliveryOnly(path, hunkIndex);
-  // The failures of the attempt that died inside round 1 are not this segment's: round 1 planned anew runs every slice again, and kept, they would end a review whose every slice then succeeded as `incomplete` — with nothing left for a resume to pick up (dogfood F-364).
-  const sliceFailures: SliceFailure[] = resume && state.round === 0 ? [] : loop?.sliceFailures ?? [];
+  // The failures of the attempt that died inside round 1 are not this segment's once round 1 is planned anew: every slice runs again, and kept, they would end a review whose every slice then succeeded as `incomplete` — with nothing left for a resume to pick up (dogfood F-364). They go when the fan-out runs, not on restore: a round-0 checkpoint carries queued candidates too — a slice that settled before a sibling's session died — and a round 1 that drains them runs no fan-out. There the slices that failed are this run's failures still, as they are in a run that never stopped (dogfood F-408).
+  const sliceFailures: SliceFailure[] = loop?.sliceFailures ?? [];
   // Run checkpoint (run-checkpoint.ts): the latest safe point a `--resume` may
   // continue from. Rewritten at every round boundary and at every terminal
   // path, so a process that dies loses at most the round it was in.
@@ -1502,6 +1502,8 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
         } else if (runSliceFanout && !coveragePass && state.round === 1) {
           // ADR 0027: round 1 of a large change is one reviewer session per slice. Every session was charged and replayed as it settled; what is left is the same composition the angle fan-out gets — a round in which every slice failed still fails the run.
           announceSliceFanout();
+          // Every slice runs again: the attempt that died has no failures left here (dogfood F-364, F-408).
+          if (resume) sliceFailures.length = 0;
           const fanned = await runSliceFanout();
           roundSlices = fanned.slices;
           result = adoptComposition(fanned.composed);

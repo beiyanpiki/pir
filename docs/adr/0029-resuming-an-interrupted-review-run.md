@@ -107,10 +107,15 @@ number, as it does for a process that died inside a round — the tokens the
 failed round spent stay spent (dogfood F-331); a checkpoint written
 before that fix, by a build that counted the failed round, is read as the
 counter now reads — the rounds that completed (dogfood F-383). A round run again starts
-clean: one resumed from the round-0 checkpoint plans round 1 anew, and the
-slices that failed in the attempt that died inside it are not this
-segment's failures — a review whose every slice then succeeds is not
-incomplete (dogfood F-364). The wall clock is the
+clean: one resumed from the round-0 checkpoint plans round 1 anew, and when
+the fan-out runs, the slices that failed in the attempt that died inside it
+are not this segment's failures — a review whose every slice then succeeds
+is not incomplete (dogfood F-364). They go with the fan-out, not with the
+restore: a round-0 checkpoint can carry a queued candidate too — a slice
+that settled before a sibling's session died — and a round 1 that drains
+the queue runs no fan-out; there the failed slice stands as the run's
+failure, as it would had the run never stopped (dogfood F-408). The wall
+clock is the
 exception, because it measures one process and a resumed run is a new one:
 it restarts, under the length the run started with.
 
