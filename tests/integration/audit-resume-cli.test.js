@@ -82,7 +82,7 @@ test("audit --resume: an incomplete audit prints the command that continues it, 
     // Raised, `latest` names the run, and the same run goes on to completion.
     const second = await run(repo, ["audit", "--resume", "latest", "--max-tokens", "100"], scripted());
     assert.equal(second.code, 0);
-    assert.match(second.output, /stopped: audit discovery complete\nrun verdict: incorrect\nrun id: [0-9a-f-]{36} \(continued with --resume; the rounds and usage above are the whole run\)\n/);
+    assert.match(second.output, /stopped: audit discovery complete\nrun verdict: incorrect\nrun id: [0-9a-f-]{36} \(continued with --resume; the lines above describe the whole run, earlier segments included\)\n/);
     assert.doesNotMatch(second.output, /resume: |audit incomplete/, "nothing is left to continue, so nothing suggests it");
     assert.ok(second.output.includes(runId), "the same run id");
 
@@ -113,5 +113,14 @@ test("audit --resume --json: the envelope says the run was continued and carries
     assert.equal(second.data.findings.length, 1, "the queued candidate was verified in place");
     assert.equal(second.data.findings[0].status, "confirmed");
     assert.equal(second.data.usage.totalTokens, 3 * USAGE.totalTokens, "every session of both segments, together: the first unit's reviewer, the candidate's verifier and the second unit's reviewer");
+  } finally { repo.cleanup(); }
+});
+
+test("audit coverage: --resume is refused — the coverage lane reads a recorded ledger and continues nothing (dogfood F-354)", async () => {
+  const repo = seed();
+  try {
+    // Before this guard the flags were ignored in silence: the ledger printed, exit 0, and nothing was continued.
+    await assert.rejects(run(repo, ["audit", "coverage", "--latest", "--resume", "abc"], scripted()), /--resume continues a stopped audit run; audit coverage reads a recorded ledger — run `pir audit --resume <run-id>` to continue the audit/);
+    await assert.rejects(run(repo, ["audit", "coverage", "--latest", "--resume-force"], scripted()), /--resume continues a stopped audit run; audit coverage reads a recorded ledger/);
   } finally { repo.cleanup(); }
 });

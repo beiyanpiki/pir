@@ -246,7 +246,8 @@ export function renderAuditResultText(input: {
   if (input.pendingCandidates) {
     lines.push(`pending: ${input.pendingCandidates} candidates were not verified; inspect with findings list --status candidate`);
   }
-  if (input.runId) lines.push(`run id: ${input.runId}${input.resumed ? " (continued with --resume; the rounds and usage above are the whole run)" : ""}`);
+  // The audit report prints no round or usage lines to point back at: what it prints is the whole run's (dogfood F-353).
+  if (input.runId) lines.push(`run id: ${input.runId}${input.resumed ? " (continued with --resume; the lines above describe the whole run, earlier segments included)" : ""}`);
   if (input.transcriptDir) {
     lines.push(`transcripts: ${input.transcriptDir}`);
   }

@@ -641,8 +641,13 @@ function resumeFor(db: DatabaseSync, row: RawRunRow, runId: string, now: number)
   }
   const checkpoint: RunCheckpoint = parsed;
   const loop = checkpoint.loop;
-  const pendingCandidates = "pending" in loop && Array.isArray(loop.pending) ? loop.pending.length : 0;
-  const reported = "verified" in loop && Array.isArray(loop.verified)
+  // An audit's queued candidates and reported findings are finding rows, not the checkpoint's loop: counted from the run's rows (dogfood F-355).
+  const auditCounts = checkpoint.mode === "audit"
+    ? (db.prepare("SELECT status, COUNT(*) AS n FROM findings WHERE run_id = ? GROUP BY status").all(runId) as Array<{ status: string; n: number }>)
+    : [];
+  const auditCount = (statuses: string[]): number => auditCounts.filter((row) => statuses.includes(row.status)).reduce((sum, row) => sum + Number(row.n), 0);
+  const pendingCandidates = checkpoint.mode === "audit" ? auditCount(["candidate"]) : "pending" in loop && Array.isArray(loop.pending) ? loop.pending.length : 0;
+  const reported = checkpoint.mode === "audit" ? auditCount(["confirmed", "uncertain"]) : "verified" in loop && Array.isArray(loop.verified)
     ? loop.verified.filter((finding) => finding.status === "confirmed" || finding.status === "uncertain").length
     : 0;
   const tokensSpent = checkpoint.budget.spentTokens;

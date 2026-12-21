@@ -2048,6 +2048,10 @@ async function cmdAuditCoverage(
 ): Promise<number> {
   const runFlag = flags.get("--run");
   const latest = flags.get("--latest") === true;
+  // A resume continues an audit; the coverage lane only reads a recorded ledger (dogfood F-354).
+  if (flags.has("--resume") || flags.has("--resume-force")) {
+    throw new UsageError("--resume continues a stopped audit run; audit coverage reads a recorded ledger — run `pir audit --resume <run-id>` to continue the audit");
+  }
   if ((typeof runFlag === "string") === latest) {
     throw new UsageError("audit coverage needs exactly one of --run <run-id> or --latest");
   }
