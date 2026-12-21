@@ -152,6 +152,7 @@ does.
 | New flag/behavior "not found" | Stale `dist/` — `npm run build` and re-run |
 | `Model "…" not found` | `models --ids` for exact ids; pass `provider/model`; check `~/.pi/agent/auth.json` |
 | `No API key found for <provider>` | Bare model id resolved to a provider you have no credentials for — re-run with the fully qualified `provider/model:level` from `models --ids` |
+| `401 … Invalid credential` on every session | The stored key for that provider is revoked or expired. `models --ids` lists every provider with an entry in `~/.pi/agent/auth.json`, valid or not — ask the user to re-issue the key and update the file; do not switch model on your own |
 | `no config yet — running with local defaults` | Expected with the isolated `PIR_CONFIG_DIR`; not an error |
 | Wizard hint on stderr | Already silenced by `PIR_NO_WIZARD=1`; harmless |
 | Review feels like released pir | Re-check you invoked `node dist/cli/cli.js`, not `pir` |
