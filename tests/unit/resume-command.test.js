@@ -16,7 +16,7 @@ const RUN_ID = "11111111-1111-4111-8111-111111111111";
 const LIMITS = { maxRounds: 12, maxTokens: null, maxWallClockMs: null, maxFindings: 10, maxVerificationsPerRound: 8, verifyConcurrency: 1, minConfidence: 0 };
 
 const resume = (over = {}) => ({
-  resumable: true, reason: null, stoppedBecause: "max rounds reached (12)", roundsUsed: 12, tokensSpent: 29_467,
+  resumable: true, reason: null, complete: false, stoppedBecause: "max rounds reached (12)", roundsUsed: 12, tokensSpent: 29_467,
   usageComplete: true, pendingCandidates: 2, limits: LIMITS, suggested: { maxRounds: 18 }, looksLive: false, needsRule: false, needsBackground: false, ...over,
 });
 
@@ -43,8 +43,9 @@ test("resume command: token and findings ceilings, and raising a ceiling to unli
   assert.equal(initialResumeDraft(unlimited).maxTokens, "unlimited");
   assert.equal(command(unlimited), `pir find --resume ${RUN_ID} --max-tokens unlimited`);
 
-  const capped = resume({ stoppedBecause: "max findings reached (10)", limits: { ...LIMITS, maxFindings: 10 }, suggested: { maxFindings: 20 } });
-  assert.equal(command(capped), `pir find --resume ${RUN_ID} --max-findings 20`);
+  // A capped run at its round cap: the suggestion carries the rounds too, as `suggestResumeLimits` gives them (dogfood F-301), so the command the dialog builds is one the preflight accepts (dogfood F-328).
+  const capped = resume({ stoppedBecause: "max findings reached (10)", limits: { ...LIMITS, maxFindings: 10 }, suggested: { maxRounds: 18, maxFindings: 20 } });
+  assert.equal(command(capped), `pir find --resume ${RUN_ID} --max-rounds 18 --max-findings 20`);
 
   const raised = resume({ stoppedBecause: "token budget exhausted (1 tokens)", tokensSpent: 5, limits: { ...LIMITS, maxTokens: 100 }, suggested: { maxRounds: 20, maxTokens: 500, maxFindings: null } });
   assert.equal(command(raised), `pir find --resume ${RUN_ID} --max-rounds 20 --max-tokens 500 --max-findings unlimited`, "a stable order, every changed limit at once");
@@ -56,7 +57,7 @@ test("resume command: a run stopped by its reviewer's completion needs no rounds
   assert.equal(initialResumeDraft(view).maxRounds, "2");
   assert.deepEqual(resumeFlags(view, initialResumeDraft(view)), { flags: ["--max-tokens", "127500000"], errors: [] }, "the round limit at the rounds already used is not an error: the pass bypasses it");
   assert.equal(command(view), `pir find --resume ${RUN_ID} --max-tokens 127500000`);
-  // Any other stop at its round cap is refused for its rounds, as the preflight refuses it.
+  // Any other stop at its round cap is refused for its rounds, as the preflight refuses it: a suggestion that names the cap alone builds no command.
   const capped = resume({ stoppedBecause: "max findings reached (10)", roundsUsed: 12, suggested: { maxFindings: 20 } });
   assert.deepEqual(resumeFlags(capped, initialResumeDraft(capped)).errors, ["max rounds must be above the 12 already run"]);
 });
