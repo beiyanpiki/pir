@@ -20,6 +20,8 @@ export interface LiveRunProjection {
   resumable: boolean;
   /** When the stream last saw the run start; an end the detail carries from before it belongs to the segment that ended (dogfood F-362). */
   runStartedAt: number | null;
+  /** The end a later finish of the row superseded (dogfood F-432): the registry holds it a while yet, and a record read in that time would hand it back (dogfood F-475). Null once none was. */
+  supersededEndTs: number | null;
   sessions: Array<{
     sessionId: string;
     transcriptFile?: string;
@@ -37,7 +39,7 @@ export type ProjectionAction =
 export function createLiveRunProjection(runId: string): LiveRunProjection {
   return {
     runId, executionState: "unknown", connectionState: "idle", lastSeq: 0,
-    lastEventAt: null, phase: null, round: 0, rounds: [], counts: null, end: null, resumable: false, runStartedAt: null, sessions: [],
+    lastEventAt: null, phase: null, round: 0, rounds: [], counts: null, end: null, resumable: false, runStartedAt: null, supersededEndTs: null, sessions: [],
   };
 }
 
@@ -93,7 +95,9 @@ export function reduceLiveRunProjection(state: LiveRunProjection, action: Projec
       && (live === null || live === undefined || staleEnd);
     // A row written down again after the end the page folded is the run's state now: it was continued elsewhere and finished there, and no stream of this server said so — a page that watches it through the replay of the ended segment folds that end, and would otherwise keep it for good (dogfood F-361, F-432). The row is finished before its segment's end is emitted, so a finish after a folded end is always another segment's.
     const refinished = state.end !== null && terminal(rowStatus) && run.finishedAt !== null && run.finishedAt > state.end.ts;
-    const end = refinished ? null : state.end ?? (staleEnd ? null : liveEnd);
+    // The registry holds the segment that ended for a while after the row was finished again, and a record read in that time carries its end back. Refused once, it stays refused until the run starts again (dogfood F-475).
+    const supersededEnd = liveEnd !== null && state.supersededEndTs !== null && liveEnd.ts <= state.supersededEndTs;
+    const end = refinished ? null : state.end ?? (staleEnd || supersededEnd ? null : liveEnd);
     // A run the stream has already seen restart is running while the registry
     // holds it without an end, whatever a row fetched a moment earlier says —
     // an end older than that start is the same row's.
@@ -117,7 +121,7 @@ export function reduceLiveRunProjection(state: LiveRunProjection, action: Projec
       ? { rounds: run.rounds, candidates: run.candidates, confirmed: run.confirmed, rejected: run.rejected, uncertain: run.uncertain, pending: 0 }
       : state.counts);
     // `phase: "done"` was that end's too: left, the page would read a run whose row says it stopped again as finished outright.
-    return { ...state, executionState, end, counts, ...(refinished ? { phase: null } : {}),
+    return { ...state, executionState, end, counts, ...(refinished ? { phase: null, supersededEndTs: state.end!.ts } : {}),
       round: Math.max(state.round, run.rounds, ...rounds.map((item) => item.round)), rounds, sessions,
       resumable: resume?.resumable === true,
       lastEventAt: Math.max(state.lastEventAt ?? 0, live?.lastEventAt ?? 0) || null };
@@ -140,6 +144,7 @@ export function reduceLiveRunProjection(state: LiveRunProjection, action: Projec
     next.end = null;
     next.phase = null;
     next.counts = null;
+    next.supersededEndTs = null;
   } else if (event.kind === "run-start" && !terminal(state.executionState)) {
     next.executionState = "running";
   }
