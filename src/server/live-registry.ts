@@ -135,6 +135,8 @@ export class LiveRegistry {
    * per run this process has seen the end of, bounded.
    */
   private readonly seqOffsets = new Map<string, number>();
+  /** The event `handle` stored on the emit in progress, at the sequence it stored it with: what that emit's subscribers are handed (dogfood F-463). */
+  private inflight: { raw: RunEvent; stored: RunEvent } | null = null;
   private readonly unsubscribeBus: () => void;
   private readonly sweep: ReturnType<typeof setInterval> | undefined;
   private readonly endedRunGraceMs: number;
@@ -202,6 +204,11 @@ export class LiveRegistry {
     // sequence space per run id for the replay buffer and live delivery alike.
     const offset = this.seqOffsets.get(event.runId) ?? 0;
     const stored: RunEvent = offset === 0 ? event : { ...event, seq: event.seq + offset };
+    // Subscribers on this emit are handed the event as stored here. The base
+    // may move before they hear it — the prune below can drop the very run
+    // being handled — and a shift read again from it would shift this event
+    // twice (dogfood F-463).
+    this.inflight = { raw: event, stored };
     if (stored.seq > state.lastSeq) state.lastSeq = stored.seq;
 
     if (stored.kind === "session-start") {
@@ -480,7 +487,14 @@ export class LiveRegistry {
     const wrapped = (event: RunEvent): void => {
       if (runId && event.runId !== runId) return;
       // Live delivery speaks the same shifted sequence as the replay buffer: a
-      // client folds replay and live through one seq cursor per run.
+      // client folds replay and live through one seq cursor per run. The shift
+      // is the one the buffer was just written with — this registry handles
+      // every emit before any subscriber hears it.
+      const inflight = this.inflight?.raw === event ? this.inflight.stored : null;
+      if (inflight) {
+        listener(inflight);
+        return;
+      }
       const offset = this.seqOffsets.get(event.runId) ?? 0;
       listener(offset === 0 ? event : { ...event, seq: event.seq + offset });
     };

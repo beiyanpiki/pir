@@ -513,6 +513,29 @@ test("the base of a run still held is not the one the cap evicts — a resumed s
   }
 });
 
+test("a subscriber hears the event as the buffer stored it when the same emit drops its run — the shift is not read again from the base the drop moved (ADR 0029, dogfood F-463)", () => {
+  const registry = new LiveRegistry({ endedRunGraceMs: 60_000, pruneIntervalMs: 60_000 });
+  const runId = "ended-over-the-cap";
+  try {
+    // As many other runs held as the registry tracks: when this one ends, the prune that follows the end drops it — and writes its highest seq as its base.
+    for (let index = 0; index < 8; index += 1) emitRunEventForTest(runStart(`held-${index}`));
+    const delivered = [];
+    const { unsubscribe } = registry.subscribe(runId, (event) => delivered.push(event));
+    emitRunEventForTest(runStart(runId));
+    emitRunEventForTest(sessionStart(runId, "s1", "x"));
+    const end = runEnd(runId);
+    emitRunEventForTest(end);
+    assert.equal(registry.has(runId), false, "dropped as it ended: nine runs were held, eight are kept");
+    assert.equal(delivered.at(-1).seq, end.seq, "delivered at the seq it was stored with, not shifted again by the base its own drop wrote");
+    // The segment that continues the run lands past it — for the page that heard the end, as for a connection opened after it.
+    emitRunEventForTest({ ...runStart(runId), seq: 1 });
+    assert.equal(delivered.at(-1).seq, end.seq + 1);
+    unsubscribe();
+  } finally {
+    registry.dispose();
+  }
+});
+
 test("a run the registry does not hold: has() says so, and a subscriber hears the segment that starts it", () => {
   const registry = new LiveRegistry({ endedRunGraceMs: 60_000, pruneIntervalMs: 60_000 });
   const runId = "stopped-run";
