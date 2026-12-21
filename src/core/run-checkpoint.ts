@@ -207,3 +207,31 @@ export function isRunCheckpoint(value: unknown): value is RunCheckpoint {
     && Array.isArray(checkpoint.sessions)
     && checkpoint.loop !== null && typeof checkpoint.loop === "object";
 }
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/**
+ * Whether a stored loop state is one a change review can go on to use: the
+ * parts the resume path reads are checked without assuming them, so a
+ * payload this build cannot read is refused before any session exists
+ * instead of failing in the middle of a resumed round. A pending place must
+ * point at a known candidate — the queue is rebuilt from those places.
+ */
+export function isFindLoopState(value: unknown): value is FindLoopState {
+  if (!isRecord(value)) return false;
+  const { known, pending } = value;
+  if (!Array.isArray(known) || !Array.isArray(pending) || !Array.isArray(value.verified)) return false;
+  if (typeof value.needsReview !== "boolean" || typeof value.coveragePasses !== "number") return false;
+  if (!Array.isArray(value.sliceFailures)) return false;
+  if (!pending.every((ref) => isRecord(ref) && typeof ref.index === "number" && Number.isInteger(ref.index) && ref.index >= 0 && ref.index < known.length)) return false;
+  const { review, errors, changeCoverage } = value;
+  if (!isRecord(review) || typeof review.round !== "number" || typeof review.dryRounds !== "number") return false;
+  if (!Array.isArray(review.focus) || !Array.isArray(review.investigationFeedback) || !Array.isArray(review.rounds)) return false;
+  if (!isRecord(errors) || typeof errors.verificationErrors !== "number" || !isRecord(errors.uncertaintyReasons)) return false;
+  if (!isRecord(changeCoverage) || !Array.isArray(changeCoverage.paged) || !Array.isArray(changeCoverage.deliveryOnly)) return false;
+  if (!Array.isArray(changeCoverage.delivered) || !Array.isArray(changeCoverage.reads)) return false;
+  return known.every((candidate) => isRecord(candidate) && isRecord(candidate.identity) && typeof candidate.identity.fingerprint === "string")
+    && value.verified.every((finding) => isRecord(finding) && isRecord(finding.identity) && typeof finding.identity.fingerprint === "string");
+}
