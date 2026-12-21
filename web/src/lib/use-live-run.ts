@@ -138,15 +138,26 @@ export function useLiveRun(input: {
       return;
     }
     if (event.runId !== runId || event.projectId !== projectId) return;
-    // A `run-start` newer than the end this page folded, at a seq the cursor
-    // has passed, is the segment that continues the run as a serve process
-    // that did not see the one before numbers it — from its own 1, since the
-    // base that shifts a resumed segment lives in the process that saw its
-    // predecessor — and such a process answers the reconnection with its
-    // replay, not with `waiting` (dogfood F-466). Dropped as already seen, the
-    // page would stay on the ended segment for the whole resumed one.
-    const foldedEnd = foldedEndTsRef.current;
-    if (event.kind === "run-start" && foldedEnd !== null && event.ts > foldedEnd && event.seq <= maxSeqRef.current) startSequenceOver();
+    // A `run-start` this page has not folded is the segment that continues the
+    // run, and the page starts over with it, as it does on `waiting`: what it
+    // folded was the segment before. One is newer than the end the page folded
+    // at a seq the cursor has passed — a serve process that did not see the
+    // segment before numbers this one from its own 1, since the base that
+    // shifts a resumed segment lives in the process that saw its predecessor,
+    // and answers the reconnection with its replay, not with `waiting`; dropped
+    // as already seen, the page would stay on the ended segment for the whole
+    // resumed one (dogfood F-466). The other lands past the cursor while the
+    // page holds events of the run — the process that ran the segment before
+    // is running this one too. Kept beside them, the two segments would share
+    // runtime session ids, a fresh sink numbering its sessions as the one
+    // before did, and the resumed segment's sessions would collapse into the
+    // ended segment's (dogfood F-479). A fresh page sees the resumed segment
+    // alone; so does one that stayed open.
+    if (event.kind === "run-start") {
+      const foldedEnd = foldedEndTsRef.current;
+      const folded = maxSeqRef.current > 0;
+      if ((foldedEnd !== null && event.ts > foldedEnd && event.seq <= maxSeqRef.current) || (folded && event.seq > maxSeqRef.current)) startSequenceOver();
+    }
     if (event.seq <= maxSeqRef.current) return;
     maxSeqRef.current = event.seq;
     if (event.kind === "run-end") foldedEndTsRef.current = event.ts;

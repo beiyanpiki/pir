@@ -523,3 +523,41 @@ test("a page that folded a run's segment, back on a serve process that has since
   send(0, liveRunEnd(3));
   await expect(page.getByRole("heading", { name: "Review finished" })).toBeVisible();
 });
+
+test("a page that folded a run's segment follows the segment that continues it in the same serve process: its sessions are its own, though the sink numbers them as the segment before did (ADR 0029, dogfood F-479)", async ({ page }) => {
+  // The process holds the ended segment, with a session the page folds — completed — past seq 5.
+  const shared = "reviewer-1-abcdef01";
+  opening = [
+    liveRunStart(1),
+    { kind: "session-start", seq: 2, ts: 1, runId: liveRun, projectId: projectA, sessionId: shared, sessionKind: "reviewer", role: "code reviewer", model: "fixture/model", round: 1, prompt: "The ended segment's reviewer." },
+    { kind: "session-block", seq: 3, ts: 1, runId: liveRun, projectId: projectA, sessionId: shared, block: { type: "text", text: "The ended segment's last words." } },
+    { kind: "session-end", seq: 4, ts: 1, runId: liveRun, projectId: projectA, sessionId: shared, usage: { totalTokens: 100, cost: 0.01 } },
+    { kind: "run-end", seq: 5, ts: 2, runId: liveRun, projectId: projectA, status: "incomplete", stoppedBecause: "max rounds reached (1)", durationMs: 9000, counts: { rounds: 1, candidates: 1, confirmed: 0, rejected: 0, uncertain: 0, pending: 1 }, findings: [] },
+    { kind: "ready", runId: liveRun },
+  ];
+  const phaseRef = { phase: "stopped" };
+  await page.route("**/api/runs/*/*", (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.split("/").length > 5) return route.fallback();
+    route.fulfill({ json: detailFor(phaseRef.phase) });
+  });
+  await page.goto(`runs/${projectA}/${liveRun}?tab=workflow`);
+  await expect(page.locator(".wf-session")).toHaveCount(1);
+  await expect(page.locator(".wf-prompt")).toContainText("The ended segment's reviewer.");
+  await expect(page.locator(".wf-end")).toContainText("Session complete");
+  // The resume runs in this process: its segment lands past the folded seq on the open stream, and its sink numbers its first reviewer as the segment before numbered its.
+  phaseRef.phase = "running";
+  send(0, liveRunStart(6));
+  send(0, { kind: "session-start", seq: 7, ts: Date.now(), runId: liveRun, projectId: projectA, sessionId: shared, sessionKind: "reviewer", role: "code reviewer", model: "fixture/model", round: 2, prompt: "The resumed segment's reviewer." });
+  send(0, { kind: "session-block", seq: 8, ts: Date.now(), runId: liveRun, projectId: projectA, sessionId: shared, block: { type: "text", text: "The resumed segment's first words." } });
+  // One session, the resumed segment's own: the ended segment's — completed, with its own prompt — is neither merged into it nor left beside it.
+  await expect(page.locator(".wf-session")).toHaveCount(1);
+  await expect(page.locator(".wf-prompt")).toContainText("The resumed segment's reviewer.");
+  await expect(page.locator(".wf-prompt")).not.toContainText("The ended segment's reviewer.");
+  await expect(page.locator(".wf-thread")).toContainText("The resumed segment's first words.");
+  await expect(page.locator(".wf-thread")).not.toContainText("The ended segment's last words.");
+  // Running, not completed: the ended segment's end is not this session's.
+  await expect(page.locator(".wf-end")).toContainText("Session running");
+  send(0, { kind: "session-end", seq: 9, ts: Date.now(), runId: liveRun, projectId: projectA, sessionId: shared, usage: { totalTokens: 100, cost: 0.01 } });
+  await expect(page.locator(".wf-end")).toContainText("Session complete");
+});
