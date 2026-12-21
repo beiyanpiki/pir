@@ -13,13 +13,15 @@ export interface FindServiceResult extends FindOutcome {
  * The command that continues an incomplete run (ADR 0029 Part I), for the
  * text report and the JSON envelope: the run's id, and only the limit that
  * stopped it, raised. Null when nothing is left to continue — a complete run,
- * or one whose reviewer signaled completion, since what such a run left
- * unfinished is not work a resume can pick up.
+ * or one a resume would refuse: the supervisor's `resumable` is the
+ * preflight's own rule (discovery open or candidates queued), so a run whose
+ * reviewer signaled completion with an empty queue prints no command,
+ * whatever stopped it.
  */
 export function resumeHint(
-  result: Pick<FindServiceResult, "runId" | "incomplete" | "stoppedBecause" | "rounds" | "limits" | "estimatedTokens" | "usageComplete" | "findings">,
+  result: Pick<FindServiceResult, "runId" | "incomplete" | "resumable" | "stoppedBecause" | "rounds" | "limits" | "estimatedTokens" | "usageComplete" | "findings">,
 ): string | null {
-  if (!result.incomplete || result.stoppedBecause === "reviewer signaled completion") return null;
+  if (!result.incomplete || !result.resumable) return null;
   return resumeCommand(result.runId, suggestResumeLimits({
     mode: "change",
     stoppedBecause: result.stoppedBecause === "completed" ? null : result.stoppedBecause,

@@ -173,6 +173,14 @@ export interface FindOutcome {
    * them when the run's ceilings let one run, and nothing does otherwise.
    */
   sliceFailures: SliceFailure[];
+  /**
+   * ADR 0029 Part I: a resume would be accepted for this run — it stopped
+   * incomplete with work a resume can pick up: discovery still open
+   * (`needsReview`) or candidates queued. A run whose reviewer signaled
+   * completion with an empty queue has nothing, however it stopped and
+   * whatever it is incomplete for: the preflight stops it at once.
+   */
+  resumable: boolean;
   /** ADR 0029 Part I: this invocation continued an earlier segment of the run (`--resume`); false for a run that started here. */
   resumed: boolean;
   /** The stop policy the run ran under, every segment together — what a resume inherits and the next raise starts from. */
@@ -1581,6 +1589,14 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
   accountSliceFailures();
   const incomplete = state.pending.length > 0 || errors.verificationErrors > 0 ||
     (needsReview && state.stoppedBecause !== "reviewer signaled completion") || sliceFailures.length > 0;
+  // A resume continues a run only when there is work it can pick up: discovery
+  // still open, or candidates queued (ADR 0029). A run whose reviewer signaled
+  // completion with an empty queue has nothing — what may still make it
+  // incomplete (a verifier error, a failed slice) is not work a resume picks
+  // up — however it stopped: the findings cap is checked before completion, so
+  // such a run can stop as "max findings reached" — and the preflight would
+  // stop it at once.
+  const resumable = incomplete && (needsReview || state.pending.length > 0);
   // The finding rows, the run row and the checkpoint land in one commit: a
   // resume that found the rows without the checkpoint that names them would
   // write the findings twice.
@@ -1595,11 +1611,8 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
       status: incomplete ? "incomplete" : "completed",
       notes: `${state.stoppedBecause ?? "completed"}; ${state.pending.length} pending${sliceFailures.length > 0 ? `; ${sliceFailures.length} slice(s) failed: ${sliceFailures.map((failure) => failure.slice).join(", ")}` : ""}`,
     });
-    // An incomplete run can be resumed from here — unless its reviewer signaled
-    // completion: nothing is queued and discovery is done, so the preflight
-    // would stop it at once (what it left unfinished is a verifier error or a
-    // failed slice, and a resume picks up neither).
-    saveCheckpoint(incomplete && state.stoppedBecause !== "reviewer signaled completion", state.stoppedBecause ?? "completed", rows);
+    // An incomplete run with work a resume can pick up can be resumed from here; one with nothing left is not.
+    saveCheckpoint(resumable, state.stoppedBecause ?? "completed", rows);
     return rows;
   }, { immediate: true });
   const runVerdict = computeRunVerdict(state);
@@ -1638,6 +1651,7 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
     minConfidence, lowConfidenceFindings, runVerdict,
     plugins: languagePacks.active,
     sliceFailures,
+    resumable,
     resumed: resume !== null,
     limits,
     ...(transcriptDir ? { transcriptDir } : {}),

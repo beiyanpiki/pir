@@ -141,7 +141,9 @@ test("resumeCommand: the command an incomplete result prints", () => {
 test("resolveResume: a run that cannot be continued is refused with the reason", async () => {
   await assert.rejects(resolveResume(memoryWith({ stored: null }), request()), /has no checkpoint to continue from/);
   await assert.rejects(resolveResume(memoryWith({ stored: { ...checkpoint(), schemaVersion: 7 } }), request()), /cannot read \(schema 7/);
-  await assert.rejects(resolveResume(memoryWith({ resumable: false }), request()), /is complete: there is nothing to continue/);
+  await assert.rejects(resolveResume(memoryWith({ resumable: false, row: runRow({ status: "completed" }) }), request()), /is complete: there is nothing to continue/);
+  // Incomplete with nothing a resume can pick up: a run whose reviewer signaled completion with an empty queue, whatever stop reason it carries (the cap is checked before completion).
+  await assert.rejects(resolveResume(memoryWith({ resumable: false, stored: checkpoint({ stoppedBecause: "max findings reached (10)" }) }), request()), /has nothing a resume can continue: its reviewer signaled completion/);
   await assert.rejects(resolveResume(memoryWith({ row: runRow({ mode: "audit" }) }), request()), /is an audit: continue it with `pir audit --resume/);
   await assert.rejects(resolveResume(memoryWith({ latest: null }), request({ selector: "latest" })), /no change review can be resumed in this project/);
   await assert.rejects(

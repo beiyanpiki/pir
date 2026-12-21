@@ -117,7 +117,12 @@ export async function resolveResume<S extends RunCheckpoint>(memory: Memory, req
   }
   const checkpoint = row.checkpoint as S;
   if (!row.resumable) {
-    if (run.status === "incomplete" && checkpoint.stoppedBecause === "reviewer signaled completion") {
+    if (run.status === "incomplete") {
+      // Incomplete with nothing a resume can pick up: the reviewer signaled
+      // completion with an empty queue, and what still makes the run
+      // incomplete — a verifier error, a failed slice — is not work a resume
+      // does. The stop reason may be the findings cap (checked before
+      // completion), not the completion string.
       throw new ResumeRefusedError(`run ${runId} has nothing a resume can continue: its reviewer signaled completion, and what it left unfinished — verification errors or a failed slice — is not work a resume picks up; start a new run`);
     }
     throw new ResumeRefusedError(`run ${runId} is complete: there is nothing to continue, and its findings stand as they are`);

@@ -392,3 +392,34 @@ test("resume latest: a run still being executed, and one whose reviewer signaled
     assert.equal(idle.sessions.length, 0);
   } finally { f.cleanup(); }
 });
+
+test("resume: a run that stopped at its findings cap with nothing a resume picks up is not resumable (dogfood F-269)", async () => {
+  const f = await fixture();
+  let verifiers = 0;
+  const sessions = factory(async (tools) => {
+    await record(tools, 0);
+    await record(tools, 1);
+    // The reviewer asks for no more rounds: with the queue drained there is nothing left to investigate.
+    await finish(tools);
+  }, async (tools) => {
+    verifiers += 1;
+    if (verifiers === 1) await submitVerdictWithEvidence(tools, { verdict: "uncertain", rationale: "The provider cut the response short", uncertaintyReason: "provider-error" }, "src/counter.ts");
+    else await submitVerdictWithEvidence(tools, { verdict: "confirmed", rationale: "The arithmetic is wrong at src/counter.ts:1" }, "src/counter.ts");
+  });
+  const idle = idleFactory();
+  try {
+    const out = await findIssues({ ...f.ctx, factory: sessions, options: { maxFindings: 2 } });
+    // The cap is checked before completion: such a run stops as "max findings reached", not "reviewer signaled completion".
+    assert.equal(out.stoppedBecause, "max findings reached (2)");
+    assert.equal(out.incomplete, true, "the verifier error left it incomplete");
+    assert.equal(out.pendingCandidates, 0, "the queue drained");
+    assert.equal(out.resumable, false, "the reviewer had signaled completion: a preflight would stop it at once");
+    assert.equal(f.ctx.memory.checkpoints.load(out.runId).resumable, false, "so latest does not name it either");
+    await assert.rejects(
+      findIssues({ ...f.ctx, factory: idle, options: { maxFindings: 99, resume: { selector: out.runId } } }),
+      refused(/has nothing a resume can continue: its reviewer signaled completion, and what it left unfinished — verification errors or a failed slice — is not work a resume picks up; start a new run$/),
+    );
+    assert.equal(idle.sessions.length, 0);
+    assert.equal(f.ctx.memory.checkpoints.latestResumableRunId("change"), null);
+  } finally { f.cleanup(); }
+});
