@@ -50,6 +50,21 @@ function terminal(state: ExecutionState): boolean {
 }
 
 /**
+ * A run whose row still says `running` because its process died mid-round:
+ * nothing finalized it, its checkpoint says it can be continued, and the
+ * server read a heartbeat too old to be executing anything (ADR 0029; dogfood
+ * F-401). The page reads it as a run to resume and to watch, not as one in
+ * progress — in its headline, in the record it shows, and in what it waits for.
+ */
+export function isDeadProcess(detail: RunDetail | null | undefined): boolean {
+  const run = detail?.run;
+  const resume = detail?.resume;
+  return run !== undefined && resume !== undefined && resume !== null
+    && run.status === "running" && run.finishedAt === null
+    && resume.resumable === true && resume.looksLive === false;
+}
+
+/**
  * The newest progress event that names a real stage. Retry lines (ADR 0028),
  * fan-out and coverage-pass announcements ride `phase: "info"` — they are
  * narration, not the run's stage, and must not replace the headline.

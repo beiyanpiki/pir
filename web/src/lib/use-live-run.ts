@@ -3,6 +3,7 @@ import { useRunEvents, type RunEventContext, type SseStatus } from "./hooks";
 import { mergeEvents } from "./live-fold";
 import {
   createLiveRunProjection,
+  isDeadProcess,
   reduceLiveRunProjection,
   type LiveRunProjection,
 } from "./live-projection";
@@ -189,8 +190,12 @@ export function useLiveRun(input: {
   // the page's to say — a run it does not see executing, on an open stream —
   // whichever way the server answered it: `waiting` when it holds nothing of
   // the run, the ended segment's replay and `ready` when it still does, within
-  // its grace (dogfood F-432).
-  const waiting = (connection === "open" || connection === "watching") && projection.executionState !== "running";
+  // its grace (dogfood F-432). A run whose process died is one the page
+  // watches too, although its row says running and the projection with it:
+  // the page reads it as stopped, and a resume started elsewhere is not
+  // something its stream would tell (dogfood F-459).
+  const waiting = (connection === "open" || connection === "watching")
+    && (projection.executionState !== "running" || isDeadProcess(detailRef.current));
   useEffect(() => {
     if (!waiting) return;
     const timer = setInterval(() => calibrate(), WATCHING_POLL_MS);

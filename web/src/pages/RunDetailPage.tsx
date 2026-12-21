@@ -19,7 +19,7 @@ import { apiGet } from "../lib/api";
 import { fmtCost, fmtCount, fmtDuration, relTime, shortSha } from "../lib/format";
 import { useApi, useNow } from "../lib/hooks";
 import { useQueryState } from "../lib/query";
-import { stageProgress, workflowSessions } from "../lib/live-projection";
+import { isDeadProcess, stageProgress, workflowSessions } from "../lib/live-projection";
 import { useLiveRun } from "../lib/use-live-run";
 import { useLiveSessions } from "../lib/use-live-sessions";
 import type { ActiveRunView, CoverageView, ProjectSummary, RunDetail, RunSummary } from "../lib/types";
@@ -81,7 +81,7 @@ export function RunDetailPage() {
   // (dogfood F-401). The run is one to resume and to watch, not one in
   // progress — until a stream delivers its events again: those are the
   // segment that resumes it, whatever a REST snapshot taken before it said.
-  const deadProcess = restRunning && resumable && detail.data?.resume?.looksLive === false;
+  const deadProcess = isDeadProcess(detail.data);
   const executing = restRunning && !deadProcess;
   const liveEnabled = executing
     || Boolean(detail.data?.live !== undefined && detail.data.live !== null && detail.data.live.end === null)

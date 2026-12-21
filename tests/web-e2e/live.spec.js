@@ -433,6 +433,29 @@ test("a run whose process died is watched like a stopped one, and follows the se
   await resumeAndFollow(page, phaseRef, 1);
 });
 
+test("a page watching a run whose process died reads its record again too — a run continued elsewhere and finished there is not watched forever (dogfood F-459)", async ({ page }) => {
+  await page.clock.install();
+  const phaseRef = { phase: "stopped" };
+  await page.route("**/api/runs/*/*", (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.split("/").length > 5) return route.fallback();
+    // Killed mid-round, as the F-401 test's run: the row still says running, and the page reads it as one to resume and to watch.
+    const stopped = detailFor("stopped");
+    route.fulfill({ json: phaseRef.phase === "stopped"
+      ? { ...stopped, run: { ...stopped.run, status: "running", incomplete: false, stoppedBecause: null, finishedAt: null, durationMs: null }, resume: { ...stoppedStanding, stoppedBecause: null } }
+      : detailFor(phaseRef.phase) });
+  });
+  await page.goto(`runs/${projectA}/${liveRun}?tab=overview`);
+  await expect(page.getByRole("heading", { name: "Review incomplete" })).toBeVisible();
+  await expect(page.getByText("Watching for a resume")).toBeVisible();
+  // The run is continued from a terminal and finishes there: nothing reaches the waiting stream; only the record says so.
+  phaseRef.phase = "completed";
+  await page.clock.runFor(31_000);
+  await expect(page.getByRole("heading", { name: "Review finished" })).toBeVisible();
+  await expect(page.getByText("Watching for a resume")).toHaveCount(0);
+  await expect(page.getByText("This review stopped before completion")).toHaveCount(0);
+});
+
 test("a page opened while the run executed elsewhere — answered `unavailable`, having asked to wait for nothing — watches once it reads that the run stopped: its stream is opened again for the wait (dogfood F-436, F-437)", async ({ page }) => {
   // As pir serve answers a stream that asks for no wait on a run it does not hold: `unavailable`, and the stream ends.
   await page.route("**/api/events?*", (route) => {
