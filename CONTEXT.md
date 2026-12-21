@@ -40,6 +40,11 @@ A glossary of the terms this codebase uses. Implementation details live in
 - **Run (review run)** — one review request: a `review_runs` row with its
   own run id, verdicts and (when transcripts are on) a transcript directory.
   The unit the web UI pages over; distinct from the sessions inside it.
+- **Run checkpoint** — the latest safe point of a run: one JSON row per run,
+  rewritten at every round boundary and terminal path, holding what a
+  continuation needs (reviewer carry-over, candidates, coverage ledger,
+  budget spent, limits, identity). The only thing a continued run may start
+  from — finding rows and transcripts are records of it, not checkpoints.
 - **Job** — the serve-side delivery wrapper around one queued `/v1/review`
   execution (materialize + run + cleanup): async requests answer with its id
   and pick the result up later (`GET /v1/jobs/<id>`, `pir jobs fetch`);
