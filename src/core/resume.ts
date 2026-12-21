@@ -315,7 +315,8 @@ export function wouldStopMessage(runId: string, reason: string, standing: Resume
     return `run ${runId} has already run ${standing.roundsUsed} round(s), and rounds are cumulative across a resume: --max-rounds must be above ${standing.roundsUsed} (try --max-rounds ${suggested.maxRounds})`;
   }
   if (/token budget exhausted/.test(reason)) {
-    const ceiling = suggested.maxTokens === undefined ? "" : ` (try --max-tokens ${suggested.maxTokens === null ? "unlimited" : formatTokens(suggested.maxTokens)})`;
+    // The spend reads as an operator reads it; the suggestion is spelled exactly as the flag takes it, so it can be typed as it stands.
+    const ceiling = suggested.maxTokens === undefined ? "" : ` (try --max-tokens ${suggested.maxTokens === null ? "unlimited" : suggested.maxTokens})`;
     return `run ${runId} has already spent ${tokens}, and tokens are cumulative across a resume: --max-tokens must be above that or unlimited${ceiling}`;
   }
   if (reason.startsWith("max findings reached")) {

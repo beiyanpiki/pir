@@ -225,10 +225,10 @@ test("wouldStopMessage: each way a resume would stop at once names the limit tha
     wouldStopMessage(RUN, "max rounds reached (12)", standing()),
     `run ${RUN} has already run 12 round(s), and rounds are cumulative across a resume: --max-rounds must be above 12 (try --max-rounds 18)`,
   );
-  // What the new ceiling has to clear is what was already spent — estimated where a session reported no usage.
+  // What the new ceiling has to clear is what was already spent — estimated where a session reported no usage — and the suggestion is the exact number the flag takes, never an abbreviation it would reject.
   assert.equal(
     wouldStopMessage(RUN, "token budget exhausted (85000000 tokens)", standing({ limits: limits({ maxTokens: 85_000_000 }), usageComplete: false })),
-    `run ${RUN} has already spent ~85.0M tokens, and tokens are cumulative across a resume: --max-tokens must be above that or unlimited (try --max-tokens 127.5M)`,
+    `run ${RUN} has already spent ~85.0M tokens, and tokens are cumulative across a resume: --max-tokens must be above that or unlimited (try --max-tokens 127500000)`,
   );
   assert.equal(
     wouldStopMessage(RUN, "max findings reached (10)", standing({ limits: limits({ maxFindings: 10 }) })),
