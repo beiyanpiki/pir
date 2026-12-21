@@ -193,18 +193,18 @@ test("a manifest's slice failures are named one line each and the rounds table n
 });
 
 const resumeStanding = {
-  resumable: true, mode: "change", reason: null, stoppedBecause: "max rounds reached (12)", roundsUsed: 12, tokensSpent: 85_000_000,
+  resumable: true, mode: "change", reason: null, complete: false, stoppedBecause: "max rounds reached (12)", roundsUsed: 12, tokensSpent: 85_000_000,
   usageComplete: true, pendingCandidates: 4,
   limits: { maxRounds: 12, maxTokens: null, maxWallClockMs: null, maxFindings: 10, maxVerificationsPerRound: 8, verifyConcurrency: 1, minConfidence: 0 },
   suggested: { maxRounds: 18 }, looksLive: false,
 };
 
-async function stoppedRun(page, resume) {
+async function stoppedRun(page, resume, runOver = {}) {
   await page.route("**/api/runs/*/*", (route) => {
     const url = new URL(route.request().url());
     if (url.pathname.split("/").length > 5) return route.fallback();
     route.fulfill({ json: detail(url.pathname.split("/")[4], {
-      run: run({ runId: runA, status: "incomplete", incomplete: true, stoppedBecause: "max rounds reached (12)", finishedAt: 3, lastUpdatedAt: 3 }),
+      run: run({ runId: runA, status: "incomplete", incomplete: true, stoppedBecause: "max rounds reached (12)", finishedAt: 3, lastUpdatedAt: 3, ...runOver }),
       resume,
     }) });
   });
@@ -262,7 +262,7 @@ test("a complete run with diff left unread offers Resume… from an info alert, 
     route.fulfill({ json: detail(url.pathname.split("/")[4], {
       run: run({ runId: runA, status: "completed", incomplete: false, stoppedBecause: "reviewer signaled completion", finishedAt: 3, lastUpdatedAt: 3, durationMs: 9000 }),
       resume: {
-        ...resumeStanding, stoppedBecause: "reviewer signaled completion", roundsUsed: 2, tokensSpent: 85_000_000, pendingCandidates: 0,
+        ...resumeStanding, complete: true, stoppedBecause: "reviewer signaled completion", roundsUsed: 2, tokensSpent: 85_000_000, pendingCandidates: 0,
         limits: { maxRounds: 2, maxTokens: 85_000_000, maxWallClockMs: null, maxFindings: 10, maxVerificationsPerRound: 8, verifyConcurrency: 1, minConfidence: 0 },
         suggested: { maxTokens: 127_500_000 },
       },
@@ -278,4 +278,44 @@ test("a complete run with diff left unread offers Resume… from an info alert, 
   const dialog = page.getByRole("dialog");
   await expect(dialog.getByText(`pir find --resume ${runA} --max-tokens 127500000`, { exact: true })).toBeVisible();
   await expect(dialog.getByText(/This run is complete, with diff no session read: a ceiling refused its coverage pass\. Its findings stand; the resume reads the rest\./)).toBeVisible();
+});
+
+test("a failed run that left work is offered Resume… from the stop alert, never as a complete run whose coverage pass a ceiling refused (dogfood F-327)", async ({ page }) => {
+  // Failed in a terminal without transcripts: no manifest says `incomplete`, so the row's status is all the page has — and a failed row reads as not incomplete.
+  await stoppedRun(page, { ...resumeStanding, stoppedBecause: "session crashed in verification" }, { status: "failed", incomplete: false, stoppedBecause: "session crashed in verification" });
+  await expect(page.getByRole("heading", { name: "Review failed" })).toBeVisible();
+  await expect(page.getByText("This review stopped before completion")).toBeVisible();
+  await expect(page.getByText(/Stop reason: session crashed in verification\. Confirmed findings remain valid/)).toBeVisible();
+  await expect(page.getByText("Diff of this change reached no session")).toHaveCount(0);
+  await expect(page.getByText(/a ceiling refused the coverage pass/)).toHaveCount(0);
+  await page.getByRole("button", { name: "Resume…" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByText(/This run stopped before completion: session crashed in verification\. It carries over/)).toBeVisible();
+  await expect(dialog.getByText(/This run is complete, with diff no session read/)).toHaveCount(0);
+  await expect(dialog.getByText(`pir find --resume ${runA} --max-rounds 18`, { exact: true })).toBeVisible();
+});
+
+test("the dialog opens on the standing the run stopped with last: stopped again after a resumed segment, its draft is the new stop's (dogfood F-329)", async ({ page }) => {
+  // The page's first read of the run is the first stop; the stream's `unavailable` calibrates it from REST once, and that read is the second stop's.
+  let reads = 0;
+  const stoppedAgain = { ...resumeStanding, stoppedBecause: "max rounds reached (18)", roundsUsed: 18, tokensSpent: 120_000_000, limits: { ...resumeStanding.limits, maxRounds: 18 }, suggested: { maxRounds: 27 } };
+  await page.route("**/api/runs/*/*", (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.split("/").length > 5) return route.fallback();
+    reads += 1;
+    const standing = reads === 1 ? resumeStanding : stoppedAgain;
+    route.fulfill({ json: detail(url.pathname.split("/")[4], {
+      run: run({ runId: runA, status: "incomplete", incomplete: true, stoppedBecause: standing.stoppedBecause, finishedAt: 3, lastUpdatedAt: 3 }),
+      resume: standing,
+    }) });
+  });
+  await page.route("**/api/events?*", (route) => route.fulfill({ status: 200, contentType: "text/event-stream", body: `data: ${JSON.stringify({ kind: "unavailable", runId: runA })}\n\n` }));
+  await page.goto(`runs/${projectA}/${runA}`);
+  await expect(page.getByText(/Stop reason: max rounds reached \(18\)\. Confirmed findings remain valid/)).toBeVisible();
+  await page.getByRole("button", { name: "Resume…" }).click();
+  const dialog = page.getByRole("dialog");
+  // A draft left from the stop before would offer 18 rounds — refused for the 18 already run — and no command.
+  await expect(dialog.getByLabel("Max rounds")).toHaveValue("27");
+  await expect(dialog.getByText(`pir find --resume ${runA} --max-rounds 27`, { exact: true })).toBeVisible();
+  await expect(dialog.getByText("Fix the fields to build the command")).toHaveCount(0);
 });

@@ -108,6 +108,11 @@ export function RunDetailPage() {
       }
     : null;
   const projectedDetail: RunDetail | null = detail.data && projectedRun ? { ...detail.data, run: projectedRun } : null;
+  // The dialog's draft opens on the standing the run stopped with. A run that stops again after a resumed segment has a new standing — more rounds and tokens spent, another suggestion — and a draft left from the stop before would be refused for it (dogfood F-329): a new standing is a new dialog.
+  const resumeStanding = detail.data?.resume;
+  const resumeStandingKey = resumeStanding
+    ? `${resumeStanding.roundsUsed}:${resumeStanding.tokensSpent}:${resumeStanding.stoppedBecause ?? ""}:${resumeStanding.looksLive ? 1 : 0}`
+    : "";
 
   const selectedSessionKey = useMemo(() => {
     if (!sessionParam) return null;
@@ -246,7 +251,8 @@ export function RunDetailPage() {
       )}
       {detail.error && <Alert type="warning" showIcon style={{ marginBottom: 12 }} title="Background refresh failed" description={<span>{detail.error} <button type="button" className="wf-text-action" onClick={detail.reload}>Retry</button></span>} />}
       {!run.transcriptsAvailable && <Alert type="info" showIcon style={{ marginBottom: 12 }} title="Transcripts were not captured for this run" description="Run metadata, findings, and coverage remain available." />}
-      {!running && projectedRun.incomplete && (
+      {/* A failed run is resumable too when it left work (its checkpoint says so), and is never a complete one with a refused coverage pass: which of the two a resumable run is comes from the server (`resume.complete`, the row's own status), not from the page's `incomplete`, which a failed run without a transcript manifest reads as false (dogfood F-327). */}
+      {!running && (projectedRun.incomplete || execution === "failed") && (
         <Alert
           type="warning"
           showIcon
@@ -272,7 +278,7 @@ export function RunDetailPage() {
           }
         />
       )}
-      {!running && !projectedRun.incomplete && detail.data.resume?.resumable && (
+      {!running && detail.data.resume?.complete === true && (
         <Alert
           type="info"
           showIcon
@@ -293,7 +299,14 @@ export function RunDetailPage() {
         />
       )}
       {detail.data.resume?.resumable && (
-        <ResumeDialog open={resumeOpen} onClose={() => setResumeOpen(false)} runId={runId} resume={detail.data.resume} complete={!projectedRun.incomplete} />
+        <ResumeDialog
+          key={resumeStandingKey}
+          open={resumeOpen}
+          onClose={() => setResumeOpen(false)}
+          runId={runId}
+          resume={detail.data.resume}
+          complete={detail.data.resume.complete === true}
+        />
       )}
       <SliceFailuresAlert detail={projectedDetail} rounds={projection.rounds} />
 

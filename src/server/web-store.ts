@@ -139,6 +139,15 @@ export interface RunResumeView {
   resumable: boolean;
   /** Why the run cannot be continued; null when it can. */
   reason: string | null;
+  /**
+   * The run stands complete and is resumable all the same: its reviewer
+   * finished and nothing is queued, but a ceiling refused the coverage pass
+   * for diff no session read (ADR 0029 decision 4), and the resume reads the
+   * rest. Read from the row's status, which no page-side `incomplete` stands
+   * in for: a failed run without a transcript manifest reads as not
+   * incomplete (dogfood F-327).
+   */
+  complete: boolean;
   /** The stop reason the checkpoint recorded: null while the run was still going when it was written, and when its process died without a verdict. */
   stoppedBecause: string | null;
   /** Rounds the run had run in total when the checkpoint was written. */
@@ -623,7 +632,7 @@ function resumeFor(db: DatabaseSync, row: RawRunRow, runId: string, now: number)
   try { parsed = JSON.parse(stored.checkpoint); } catch { parsed = null; }
   if (!isRunCheckpoint(parsed)) {
     return {
-      resumable: false, reason: "the run's checkpoint cannot be read by this pir", stoppedBecause: null,
+      resumable: false, reason: "the run's checkpoint cannot be read by this pir", stoppedBecause: null, complete: false,
       roundsUsed: 0, tokensSpent: 0, usageComplete: false, pendingCandidates: 0, limits: null, suggested: {}, looksLive,
       needsRule: false, needsBackground: false,
     };
@@ -656,6 +665,7 @@ function resumeFor(db: DatabaseSync, row: RawRunRow, runId: string, now: number)
   return {
     resumable: reason === null,
     reason,
+    complete: row.status === "completed" && reason === null,
     stoppedBecause: checkpoint.stoppedBecause,
     roundsUsed: checkpoint.round,
     tokensSpent,

@@ -67,6 +67,7 @@ test("web-store resume: a run stopped at its round limit reports what it carries
     assert.deepEqual(view, {
       resumable: true,
       reason: null,
+      complete: false,
       stoppedBecause: "max rounds reached (12)",
       roundsUsed: 12,
       tokensSpent: 85_000_000,
@@ -195,6 +196,26 @@ test("web-store resume: a completed run whose checkpoint says resumable can be c
     assert.equal(view.stoppedBecause, "reviewer signaled completion");
     assert.equal(view.pendingCandidates, 0);
     assert.deepEqual(view.suggested, { maxTokens: 127_500_000 }, "the ceiling that refused the pass, and no rounds: a coverage pass bypasses the round limit");
+    assert.equal(view.complete, true, "the page says of this run, and of no other, that the review is complete and a ceiling refused the pass");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("web-store resume: a failed run that left work is resumable and is not complete — the page must not call it a refused coverage pass (dogfood F-327)", async () => {
+  const f = await fixture();
+  try {
+    const failed = f.memory.findings.createRun({ base: "b".repeat(40), head: "h".repeat(40) });
+    f.memory.findings.finishRun(failed.id, { rounds: 1, candidates: 1, confirmed: 0, rejected: 0, uncertain: 0, status: "failed", notes: "session crashed in verification" });
+    f.memory.checkpoints.save(failed.id, checkpoint({ round: 1, stoppedBecause: "session crashed in verification", limits: { ...LIMITS, maxRounds: 2 } }), true);
+    const view = f.detail(failed.id);
+    assert.equal(view.resumable, true, "a candidate is still queued: work a resume picks up");
+    assert.equal(view.complete, false, "read from the row's status — a failed run is never a complete one with unread diff, whatever a page derives from `incomplete`");
+
+    // An in-flight run's checkpoint says resumable as well; it is not complete either.
+    const running = f.memory.findings.createRun({ base: "b".repeat(40), head: "h".repeat(40) });
+    f.memory.checkpoints.save(running.id, checkpoint({ round: 0, stoppedBecause: null }), true);
+    assert.equal(f.detail(running.id).complete, false);
   } finally {
     f.cleanup();
   }

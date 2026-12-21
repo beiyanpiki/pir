@@ -273,6 +273,8 @@ export interface RunResumeSuggested {
 export interface RunResumeView {
   resumable: boolean;
   reason: string | null;
+  /** The run stands complete and is resumable all the same — a ceiling refused its coverage pass for diff no session read; the resume reads the rest. */
+  complete: boolean;
   stoppedBecause: string | null;
   roundsUsed: number;
   tokensSpent: number;
@@ -281,7 +283,7 @@ export interface RunResumeView {
   limits: RunResumeLimits | null;
   suggested: RunResumeSuggested;
   looksLive: boolean;
-  /** The run started with a project rule file / a user background: kept as a hash, so the command must repeat the flag. */
+  /** The run started with an explicit `--rule` / a user background: kept as a hash, so the command must repeat the flag. */
   needsRule: boolean;
   needsBackground: boolean;
 }
