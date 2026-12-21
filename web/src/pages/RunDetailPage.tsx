@@ -60,14 +60,19 @@ export function RunDetailPage() {
   const coverage = useApi<CoverageView>((signal) => apiGet<CoverageView>(`/api/runs/${projectId}/${runId}/coverage`, signal), [projectId, runId], { identity: [projectId, runId] });
 
   const run = detail.data?.run;
+  const restRunning = Boolean(run && run.status === "running" && run.finishedAt === null);
   // A stopped run with something to continue is observed too (ADR 0029): its
   // stream waits for the segment that resumes it — run from the dialog's
-  // `--server` command, it continues in this serve process.
+  // `--server` command, it continues in this serve process. A run executing
+  // elsewhere is resumable too by its checkpoint, but there is nothing to
+  // wait for while it runs: asked to wait, a stream the server does not hold
+  // would say so, and the page would call a running review one it is
+  // watching (dogfood F-330).
   const resumable = detail.data?.resume?.resumable === true;
-  const liveEnabled = Boolean(run && run.status === "running" && run.finishedAt === null)
+  const liveEnabled = restRunning
     || Boolean(detail.data?.live !== undefined && detail.data.live !== null && detail.data.live.end === null)
     || resumable;
-  const live = useLiveRun({ projectId, runId, detail: detail.data, enabled: liveEnabled, waitForResume: resumable, reloadDetail: detail.reload });
+  const live = useLiveRun({ projectId, runId, detail: detail.data, enabled: liveEnabled, waitForResume: resumable && !restRunning, reloadDetail: detail.reload });
   const liveSessions = useLiveSessions(live.events, `${projectId}/${runId}`);
   const workflow = useMemo(() => workflowSessions(live.events, detail.data?.sessions ?? []), [live.events, detail.data?.sessions]);
   const project = overview.data?.projects.find((candidate) => candidate.projectId === projectId);

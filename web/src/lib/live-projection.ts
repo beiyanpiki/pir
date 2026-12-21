@@ -98,12 +98,13 @@ export function reduceLiveRunProjection(state: LiveRunProjection, action: Projec
   const next: LiveRunProjection = { ...state, lastSeq: event.seq, lastEventAt: event.ts };
   // A resumed segment (ADR 0029) starts under the same run id: when this
   // projection folded the segment that ended (an event-carried end), or knows
-  // from the detail that the run stopped with something to continue, the run
-  // is running again and its ended state is not its state any more. Its
-  // rounds stay — a resumed run's rounds continue, they do not restart. A
-  // `run-start` that is a connection's replay never reopens anything: the
-  // registry replays only the segment that ended, whose end is in the replay.
-  const revived = event.kind === "run-start" && action.replay !== true && (state.end !== null || state.resumable);
+  // from the detail that the run stopped — with something to continue, or
+  // without — the run is running again and its ended state is not its state
+  // any more. Its rounds stay — a resumed run's rounds continue, they do not
+  // restart. A `run-start` that is a connection's replay of the segment that
+  // ended never reopens anything; one that is the start of the segment still
+  // running when the connection opened arrives as live (`useRunEvents`).
+  const revived = event.kind === "run-start" && action.replay !== true && (state.end !== null || terminal(state.executionState) || state.resumable);
   if (revived) {
     next.executionState = "running";
     next.end = null;

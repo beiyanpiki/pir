@@ -421,6 +421,32 @@ test("a resumed segment resets the run's live state and continues its sequence",
   }
 });
 
+test("a resumed segment continues its sequence past an ended segment the grace has already evicted (ADR 0029, dogfood F-325)", async () => {
+  const registry = new LiveRegistry({ endedRunGraceMs: 20, pruneIntervalMs: 10 });
+  const runId = "resumed-after-eviction";
+  try {
+    // The segment that ended, and a page that folded it and is still open on the run.
+    const delivered = [];
+    const { unsubscribe } = registry.subscribe(runId, (event) => delivered.push(event));
+    emitRunEventForTest(runStart(runId));
+    emitRunEventForTest(sessionStart(runId, "s1", "prompt"));
+    emitRunEventForTest(runEnd(runId));
+    const lastSeq = delivered.at(-1).seq;
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    assert.equal(registry.has(runId), false, "the ended segment's buffer is gone with the grace");
+
+    // The segment that continues the run starts its own sink: seq begins at 1 again.
+    emitRunEventForTest({ ...runStart(runId), seq: 1 });
+    emitRunEventForTest({ ...sessionStart(runId, "s2", "prompt"), seq: 2 });
+
+    assert.deepEqual(delivered.slice(3).map((event) => event.seq), [lastSeq + 1, lastSeq + 2], "it lands past what the page folded — not at 1 and 2, which the page would drop as seen");
+    assert.deepEqual(registry.snapshot(runId).events.map((event) => event.seq), [lastSeq + 1, lastSeq + 2], "and the replay a later connection gets says the same");
+    unsubscribe();
+  } finally {
+    registry.dispose();
+  }
+});
+
 test("a run the registry does not hold: has() says so, and a subscriber hears the segment that starts it", () => {
   const registry = new LiveRegistry({ endedRunGraceMs: 60_000, pruneIntervalMs: 60_000 });
   const runId = "stopped-run";

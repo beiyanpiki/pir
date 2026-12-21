@@ -72,7 +72,8 @@ test("terminal REST calibration survives older SSE replay and running snapshots"
   let state = createLiveRunProjection("r1");
   const run = { runId: "r1", status: "completed", finishedAt: 100, rounds: 2, candidates: 3, confirmed: 2, rejected: 1, uncertain: 0 };
   state = reduceLiveRunProjection(state, { type: "detail", detail: { run, manifest: null } });
-  state = reduceLiveRunProjection(state, { type: "event", event: { ...base, kind: "run-start", mode: "change", base: "b", head: "h", model: null } });
+  // The registry's replay of the ended segment, arriving after the snapshot: its start is history, not a resume.
+  state = reduceLiveRunProjection(state, { type: "event", event: { ...base, kind: "run-start", mode: "change", base: "b", head: "h", model: null }, replay: true });
   state = reduceLiveRunProjection(state, { type: "detail", detail: { run: { ...run, status: "running", finishedAt: null }, manifest: null } });
   assert.equal(state.executionState, "completed");
   assert.equal(state.counts.confirmed, 2);
@@ -207,11 +208,11 @@ test("a page opened on a stopped, resumable run knows only its record until the 
   assert.equal(state.counts.rounds, 2);
 });
 
-test("a run the detail says cannot be continued is not reopened, and a connection's replay never reopens one", () => {
-  // Not resumable: a run-start is not a resume of it.
+test("a connection's replay of the segment that ended never reopens a projection; a live start does, whatever the detail last said of continuing it", () => {
+  // The detail fetched before a resume reopened the row says nothing can be continued; a live start under the run's id is the run running again all the same (dogfood F-324).
   let state = reduceLiveRunProjection(createLiveRunProjection("r1"), { type: "detail", detail: stoppedDetail(false) });
   state = reduceLiveRunProjection(state, { type: "event", event: { ...base, seq: 1, kind: "run-start", mode: "change", base: "b", head: "h", model: null } });
-  assert.equal(state.executionState, "incomplete");
+  assert.equal(state.executionState, "running", "the stream saw the run start; the detail was a moment older");
 
   // Ended inside the registry's grace, page opened on it: the replay carries the
   // segment that ended, run-start first. That start is history.

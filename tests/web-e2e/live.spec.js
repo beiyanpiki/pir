@@ -206,7 +206,7 @@ test("an info progress line does not replace the stage headline", async ({ page 
 // --- ADR 0029: a page opened on a stopped run follows the segment that continues it ---
 
 const stoppedStanding = {
-  resumable: true, mode: "change", reason: null, stoppedBecause: "max rounds reached (1)", roundsUsed: 1, tokensSpent: 5000,
+  resumable: true, mode: "change", reason: null, complete: false, stoppedBecause: "max rounds reached (1)", roundsUsed: 1, tokensSpent: 5000,
   usageComplete: true, pendingCandidates: 1, looksLive: false, needsRule: false, needsBackground: false,
   limits: { maxRounds: 1, maxTokens: null, maxWallClockMs: null, maxFindings: 10, maxVerificationsPerRound: 8, verifyConcurrency: 1, minConfidence: 0 },
   suggested: { maxRounds: 2 },
@@ -296,4 +296,43 @@ test("a stopped run whose ended segment is still replayed is watched the same wa
   await expect(page.getByText("Live", { exact: true })).toHaveCount(0);
   // The resumed segment's sequence continues past the replay's last seq 3.
   await resumeAndFollow(page, phaseRef, 4);
+});
+
+test("a page watching a stopped run whose stream drops before the resume began follows it all the same: the reconnection's replay of the running segment reopens the run (ADR 0029, dogfood F-324)", async ({ page }) => {
+  const phaseRef = { phase: "stopped" };
+  await stoppedRunPage(page, phaseRef);
+  // The stream drops while the run is still stopped, and the resume begins before the page reconnects: the server then answers the waiting request with the segment that is running and `ready`, not `waiting`.
+  opening = [
+    liveRunStart(1),
+    { kind: "progress", seq: 2, ts: Date.now(), runId: liveRun, projectId: projectA, phase: "verify", round: 2, message: "Verifying F-102", roundInfo: { round: 2, candidates: 0, fresh: 0, confirmed: 0, rejected: 0, uncertain: 1, pending: 0, summary: "Verifying", reviewerRan: false } },
+    { kind: "ready", runId: liveRun },
+  ];
+  phaseRef.phase = "running";
+  streams.filter((stream) => !stream.destroyed && !stream.writableEnded)[0].destroy();
+  // Replayed for what it is — the live segment's beginning — its start reopens the run; taken for history, the page would have stayed incomplete until the run's end.
+  await expect(page.getByRole("heading", { name: "In progress · verify" })).toBeVisible();
+  await expect(page.getByText("Live", { exact: true }).first()).toBeVisible();
+  await expect(page.getByText("Review incomplete")).toHaveCount(0);
+
+  phaseRef.phase = "completed";
+  send(0, liveRunEnd(3));
+  await expect(page.getByRole("heading", { name: "Review finished" })).toBeVisible();
+  await expect(page.locator(".ant-statistic").filter({ hasText: "Confirmed" }).first()).toContainText("1");
+  await expect(page.getByText("Watching for a resume")).toHaveCount(0);
+});
+
+test("a run still executing elsewhere is not said to be watched: its stream is not asked to wait for a resume (dogfood F-330)", async ({ page }) => {
+  // A run in flight writes a resumable checkpoint before its first round; one running in a terminal is not in this serve process's registry.
+  await page.route("**/api/runs/*/*", (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.split("/").length > 5) return route.fallback();
+    route.fulfill({ json: { ...liveDetail, resume: { ...stoppedStanding, looksLive: true } } });
+  });
+  const eventRequests = [];
+  page.on("request", (request) => { const url = new URL(request.url()); if (url.pathname === "/api/events") eventRequests.push(url.search); });
+  await page.goto(`runs/${projectA}/${liveRun}?tab=overview`);
+  await expect(page.getByRole("heading", { name: "Review in progress" })).toBeVisible();
+  await expect(page.getByText("Live", { exact: true }).first()).toBeVisible();
+  expect(eventRequests.some((search) => search.includes("waitForResume=1"))).toBe(false);
+  await expect(page.getByText("Watching for a resume")).toHaveCount(0);
 });

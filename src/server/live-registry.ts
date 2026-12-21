@@ -86,6 +86,8 @@ const MAX_BUFFERED_EVENTS_PER_RUN = 50_000;
 const EVENT_CAP_EVICTION_BATCH = 1024;
 const ENDED_RUN_GRACE_MS = 5 * 60 * 1000;
 const MAX_TRACKED_RUNS = 8;
+/** Sequence bases kept for runs whose buffers are gone: the newest ones, one number each. */
+const MAX_SEQUENCE_BASES = 4096;
 const PRUNE_INTERVAL_MS = 60 * 1000;
 
 export interface LiveRegistryOptions {
@@ -117,7 +119,11 @@ export class LiveRegistry {
    * Per-run sequence base for a resumed segment (ADR 0029): the last seq the
    * segment before it reached. The new segment's events are shifted past it,
    * so a client that already folded the ended segment keeps accepting events
-   * instead of dropping them as already seen (`seq <= lastSeq`).
+   * instead of dropping them as already seen (`seq <= lastSeq`). It outlives
+   * the segment's buffer, which the grace evicts: a page that folded the
+   * ended segment may still be open, connected or waiting to reconnect, when
+   * the run is resumed minutes or hours later (dogfood F-325). One number
+   * per run this process has seen the end of, bounded.
    */
   private readonly seqOffsets = new Map<string, number>();
   private readonly unsubscribeBus: () => void;
@@ -176,8 +182,7 @@ export class LiveRegistry {
       // process: the run is running again, so the ended segment's sessions,
       // events and end are not its state. Its timeline stays only as the
       // sequence base the new segment's events are shifted past.
-      const lastSeq = state.events.at(-1)?.seq ?? this.seqOffsets.get(event.runId) ?? 0;
-      this.seqOffsets.set(event.runId, lastSeq);
+      this.rememberSequenceBase(event.runId, this.sequenceBase(state));
       for (const old of state.events) this.bufferedChars -= eventChars(old);
       state = this.freshRun(event);
       this.runs.set(event.runId, state);
@@ -366,9 +371,21 @@ export class LiveRegistry {
   }
 
   private dropRun(state: LiveRunState): void {
+    // The run's sequence base stays past its buffer: the segment that continues the run must still land past what a client folded of this one.
+    this.rememberSequenceBase(state.runId, this.sequenceBase(state));
     for (const event of state.events) this.bufferedChars -= eventChars(event);
     this.runs.delete(state.runId);
-    this.seqOffsets.delete(state.runId);
+  }
+
+  /** The last seq a run's segment reached — what the next segment's events are shifted past. */
+  private sequenceBase(state: LiveRunState): number {
+    return state.events.at(-1)?.seq ?? this.seqOffsets.get(state.runId) ?? 0;
+  }
+
+  private rememberSequenceBase(runId: string, seq: number): void {
+    this.seqOffsets.delete(runId);
+    this.seqOffsets.set(runId, seq);
+    while (this.seqOffsets.size > MAX_SEQUENCE_BASES) this.seqOffsets.delete(this.seqOffsets.keys().next().value!);
   }
 
   /** Drop oldest events (any kind) until the budget holds again. */
