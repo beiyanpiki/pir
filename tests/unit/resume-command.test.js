@@ -115,3 +115,12 @@ test("resume command: the remote form appends --server with the page's origin", 
   const local = command(resume());
   assert.equal(remoteResumeCommand(local, "https://pir.example:8790"), `${local} --server https://pir.example:8790`);
 });
+
+test("resume command: no server command for a draft the CLI refuses to forward — a rule file or a background file is a path on this machine (dogfood F-357)", () => {
+  const local = `pir find --resume ${RUN_ID} --max-rounds 18`;
+  assert.equal(remoteResumeCommand(local, "https://pir.example:8790", ["--max-rounds", "18"]), `${local} --server https://pir.example:8790`);
+  // Inline text is forwarded (ADR 0016); a file path is not (ADR 0010, ADR 0016).
+  assert.equal(remoteResumeCommand(local, "https://pir.example:8790", ["--background", "'the rollout'"]), `${local} --server https://pir.example:8790`);
+  assert.equal(remoteResumeCommand(local, "https://pir.example:8790", ["--background-file", "'/tmp/bg.md'"]), null);
+  assert.equal(remoteResumeCommand(local, "https://pir.example:8790", ["--rule", "'.pir/rule.json'"]), null);
+});

@@ -42,7 +42,7 @@ export function ResumeDialog({ open, onClose, runId, resume, complete = false }:
   const [draft, setDraft] = useState<ResumeDraft>(() => initialResumeDraft(resume));
   const { flags, errors } = resumeFlags(resume, draft);
   const local = resumeCommandFor(runId, flags);
-  const remote = remoteResumeCommand(local, window.location.origin);
+  const remote = remoteResumeCommand(local, window.location.origin, flags);
   const update = (patch: Partial<ResumeDraft>): void => setDraft((previous) => ({ ...previous, ...patch }));
 
   return (
@@ -116,11 +116,22 @@ export function ResumeDialog({ open, onClose, runId, resume, complete = false }:
             </div>
             <div>
               <Typography.Text strong>On this server</Typography.Text>
-              <CommandLine command={remote} />
-              <Typography.Paragraph type="secondary" style={{ marginBottom: 0 }}>
-                The server continues the run from its own project memory and needs the same pir version; its token goes in your config or in{" "}
-                <code>--token</code>.
-              </Typography.Paragraph>
+              {remote === null ? (
+                // The CLI does not forward a path on the caller's machine (dogfood F-357): the command is not offered, and the reason is said.
+                <Typography.Paragraph type="secondary" style={{ marginBottom: 0 }}>
+                  Not offered for this draft: <code>--rule</code> and <code>--background-file</code> name files on this machine, which the CLI
+                  does not forward to a server. A background can be given as text instead; a run that started with a project rule file is
+                  continued in this checkout.
+                </Typography.Paragraph>
+              ) : (
+                <>
+                  <CommandLine command={remote} />
+                  <Typography.Paragraph type="secondary" style={{ marginBottom: 0 }}>
+                    The server continues the run from its own project memory and needs the same pir version; its token goes in your config or in{" "}
+                    <code>--token</code>.
+                  </Typography.Paragraph>
+                </>
+              )}
             </div>
           </>
         )}

@@ -118,7 +118,13 @@ export function resumeCommandFor(runId: string, flags: readonly string[]): strin
   return ["pir", "find", "--resume", runId, ...flags].join(" ");
 }
 
-/** The same command sent to this server: `--server <origin>` appended. */
-export function remoteResumeCommand(local: string, origin: string): string {
+/**
+ * The same command sent to this server: `--server <origin>` appended — or
+ * null for a draft the CLI refuses to forward. `--rule` and
+ * `--background-file` name files on the caller's machine (ADR 0010, ADR 0016),
+ * so a server command carrying one exits 2 as printed (dogfood F-357).
+ */
+export function remoteResumeCommand(local: string, origin: string, flags: readonly string[] = []): string | null {
+  if (flags.includes("--rule") || flags.includes("--background-file")) return null;
   return `${local} --server ${origin}`;
 }

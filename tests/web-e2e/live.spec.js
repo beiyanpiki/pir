@@ -336,3 +336,28 @@ test("a run still executing elsewhere is not said to be watched: its stream is n
   expect(eventRequests.some((search) => search.includes("waitForResume=1"))).toBe(false);
   await expect(page.getByText("Watching for a resume")).toHaveCount(0);
 });
+
+test("a page that folded a run's segment, back on a serve process that has since restarted, follows the segment that continues the run: the waiting stream starts the sequence over (ADR 0029, dogfood F-358)", async ({ page }) => {
+  // The first process holds the ended segment: the page folds it, past seq 3.
+  opening = [
+    liveRunStart(1),
+    { kind: "progress", seq: 2, ts: 1, runId: liveRun, projectId: projectA, phase: "round-end", round: 1, message: "round 1", roundInfo: roundOne },
+    { kind: "run-end", seq: 3, ts: 2, runId: liveRun, projectId: projectA, status: "incomplete", stoppedBecause: "max rounds reached (1)", durationMs: 9000, counts: { rounds: 1, candidates: 1, confirmed: 0, rejected: 0, uncertain: 0, pending: 1 }, findings: [] },
+    { kind: "ready", runId: liveRun },
+  ];
+  const phaseRef = { phase: "stopped" };
+  await stoppedRunPage(page, phaseRef);
+  // The stream drops and comes back to a restarted process, which holds nothing for the run: it answers `waiting`.
+  opening = null;
+  streams.filter((stream) => !stream.destroyed && !stream.writableEnded)[0].destroy();
+  await expect.poll(() => streams.filter((stream) => !stream.destroyed && !stream.writableEnded).length).toBe(1);
+  await expect.poll(() => streams.length).toBe(2);
+  phaseRef.phase = "running";
+  // The resumed segment starts its own sequence in the new process — seq 1 and 2, numbers the page folded before the restart.
+  send(0, liveRunStart(1));
+  send(0, { kind: "progress", seq: 2, ts: Date.now(), runId: liveRun, projectId: projectA, phase: "verify", round: 2, message: "Verifying F-102", roundInfo: { round: 2, candidates: 0, fresh: 0, confirmed: 0, rejected: 0, uncertain: 1, pending: 0, summary: "Verifying", reviewerRan: false } });
+  await expect(page.getByRole("heading", { name: "In progress · verify" })).toBeVisible();
+  phaseRef.phase = "completed";
+  send(0, liveRunEnd(3));
+  await expect(page.getByRole("heading", { name: "Review finished" })).toBeVisible();
+});

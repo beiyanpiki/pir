@@ -47,6 +47,8 @@ export function useLiveRun(input: {
   const lastCalibrationRef = useRef(0);
   const reloadRef = useRef(reloadDetail);
   reloadRef.current = reloadDetail;
+  const detailRef = useRef(detail);
+  detailRef.current = detail;
 
   const calibrate = useCallback(() => {
     if (calibrationTimerRef.current !== null) return;
@@ -103,9 +105,25 @@ export function useLiveRun(input: {
       readyRef.current = true;
       return;
     }
-    // The server holds no events for this run yet and keeps the stream open
-    // for a segment that continues it: nothing to fold or recalibrate.
-    if (event.kind === "waiting") return;
+    if (event.kind === "waiting") {
+      // The server holds no events for this run and keeps the stream open for a
+      // segment that continues it. Whatever this page folded was another
+      // process's sequence, or a buffer the grace has evicted, and the segment
+      // to come starts a sequence of its own: the cursor starts over with the
+      // live state, or every event of it would be dropped as already seen
+      // (dogfood F-358). The run's record stays, read again from the detail.
+      maxSeqRef.current = 0;
+      verifierIdsRef.current.clear();
+      pendingRef.current = [];
+      setEvents(null);
+      const current = detailRef.current;
+      setProjection((previous) => {
+        let fresh = reduceLiveRunProjection(createLiveRunProjection(runId), { type: "connection", state: previous.connectionState });
+        if (current) fresh = reduceLiveRunProjection(fresh, { type: "detail", detail: current });
+        return fresh;
+      });
+      return;
+    }
     if (event.kind === "unavailable") {
       calibrate();
       return;
