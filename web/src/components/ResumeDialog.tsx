@@ -15,10 +15,11 @@ function CommandLine({ command }: { command: string }) {
 }
 
 function LimitField({ label, hint, value, onChange }: { label: string; hint: string; value: string; onChange: (value: string) => void }) {
+  // A fixed-width column, so the fields sit side by side and a long hint wraps under its own input.
   return (
-    <label style={{ display: "inline-flex", flexDirection: "column", gap: 2 }}>
+    <label style={{ display: "inline-flex", flexDirection: "column", gap: 2, width: 176 }}>
       <span className="pir-muted">{label}</span>
-      <Input aria-label={label} title={hint} value={value} onChange={(event) => onChange(event.target.value)} style={{ width: 140 }} />
+      <Input aria-label={label} title={hint} value={value} onChange={(event) => onChange(event.target.value)} />
       <span className="pir-muted" style={{ fontSize: 12 }}>{hint}</span>
     </label>
   );
