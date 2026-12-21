@@ -122,11 +122,11 @@ Output contract is identical to pir: with `--json`, stdout is pure JSON
 `--fail-on`, `2` usage, `3` runtime. Relay findings to the user, don't
 screen-scrape progress.
 
-A run that ends `incomplete` on a limit (`stopped: max rounds reached`, `token budget exhausted`) is **continued, not rerun** (ADR 0029): the JSON carries `data.resume`, the command that continues it with that limit raised. Run it with the same env prefix, the same `--local` and this worktree's build — a resume keeps the run's own inputs, so only the limit may change:
+A run that ends `incomplete` on a limit (`stopped: max rounds reached`, `token budget exhausted`) is **continued, not rerun** (ADR 0029): the JSON carries `data.resume`, the command that continues it with every limit raised that the resume needs — a `max rounds reached` stop prints `--max-rounds N`, a `token budget exhausted` stop `--max-tokens N`, and the message of a refused resume names the flag to raise. Copy the command as printed and run it with the same env prefix, the same `--local` and this worktree's build — a resume keeps the run's own inputs, so only the limits may change:
 
 ```bash
 PIR_CONFIG_DIR=/tmp/pir-dogfood-config PIR_NO_WIZARD=1 \
-  node dist/cli/cli.js find --local --json --fail-on P2 --resume latest --max-rounds 4
+  node dist/cli/cli.js find --local --json --fail-on P2 --resume <run-id> --max-rounds 4   # what a stop at --max-rounds 2 printed
 ```
 
 

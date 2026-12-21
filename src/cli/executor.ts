@@ -129,9 +129,10 @@ Usage:
                       now (a live-looking run is skipped, and one with nothing
                       left: its reviewer signaled completion, no candidate is
                       queued and the diff is read). Refused (exit 2):
-                      a completed run, a run with nothing left to continue, a
-                      run without a checkpoint, one whose heartbeat looks
-                      live, or one that would stop at once.
+                      a run with nothing left to continue (a complete run
+                      whose diff is read has nothing left), a run without a
+                      checkpoint, one whose heartbeat looks live, or one
+                      that would stop at once.
                       Cannot be combined with --uncommitted, --angles or
                       --slices — round 1 is over. Remote: forwarded as sent;
                       the server continues the run from its own memory and
