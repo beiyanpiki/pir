@@ -295,6 +295,25 @@ test("a failed run that left work is offered Resume… from the stop alert, neve
   await expect(dialog.getByText(`pir find --resume ${runA} --max-rounds 18`, { exact: true })).toBeVisible();
 });
 
+test("a run whose process died is offered Resume…: its row still says running, but its heartbeat is stale and nothing is executing it (ADR 0029, dogfood F-401)", async ({ page }) => {
+  // Killed mid-round: nothing finalized the row and the checkpoint stays resumable. This serve process holds nothing of the run — asked to wait, its stream says so.
+  await page.route("**/api/events?*", (route) => route.fulfill({ status: 200, contentType: "text/event-stream", body: `data: ${JSON.stringify({ kind: "waiting", runId: runA })}\n\n` }));
+  await stoppedRun(page, { ...resumeStanding, stoppedBecause: null }, { status: "running", incomplete: false, stoppedBecause: null, finishedAt: null, durationMs: null });
+  await expect(page.getByRole("heading", { name: "Review incomplete" })).toBeVisible();
+  await expect(page.getByText("Review in progress")).toHaveCount(0);
+  await expect(page.getByText("Live observation is not connected")).toHaveCount(0);
+  await expect(page.getByText("This review stopped before completion")).toBeVisible();
+  await expect(page.getByText(/Stop reason: not recorded\. Confirmed findings remain valid/)).toBeVisible();
+  await expect(page.getByText(/The process running it is gone/)).toBeVisible();
+  // (That the page watches for the resume is live.spec.js's, with a stream that stays open.)
+  await page.getByRole("button", { name: "Resume…" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByText(/This run stopped before completion \(its process died without a verdict\)\. It carries over/)).toBeVisible();
+  // A stale heartbeat is no obstacle to the command: nothing asks for --resume-force.
+  await expect(dialog.getByText("--resume-force")).toHaveCount(0);
+  await expect(dialog.getByText(`pir find --resume ${runA} --max-rounds 18`, { exact: true })).toBeVisible();
+});
+
 test("the dialog opens on the standing the run stopped with last: stopped again after a resumed segment, its draft is the new stop's (dogfood F-329)", async ({ page }) => {
   // The page's first read of the run is the first stop; the stream's `unavailable` calibrates it from REST once, and that read is the second stop's.
   let reads = 0;

@@ -69,16 +69,26 @@ export function RunDetailPage() {
   // would say so, and the page would call a running review one it is
   // watching (dogfood F-330).
   const resumable = detail.data?.resume?.resumable === true;
-  const liveEnabled = restRunning
+  // A run whose row still says running is not always executing: a process
+  // killed mid-round finalizes nothing, and its checkpoint stays resumable.
+  // The server reads its heartbeat — stale, and nothing is running it
+  // (dogfood F-401). The run is one to resume and to watch, not one in
+  // progress — until a stream delivers its events again: those are the
+  // segment that resumes it, whatever a REST snapshot taken before it said.
+  const deadProcess = restRunning && resumable && detail.data?.resume?.looksLive === false;
+  const executing = restRunning && !deadProcess;
+  const liveEnabled = executing
     || Boolean(detail.data?.live !== undefined && detail.data.live !== null && detail.data.live.end === null)
     || resumable;
-  const live = useLiveRun({ projectId, runId, detail: detail.data, enabled: liveEnabled, waitForResume: resumable && !restRunning, reloadDetail: detail.reload });
+  const live = useLiveRun({ projectId, runId, detail: detail.data, enabled: liveEnabled, waitForResume: resumable && !executing, reloadDetail: detail.reload });
   const liveSessions = useLiveSessions(live.events, `${projectId}/${runId}`);
   const workflow = useMemo(() => workflowSessions(live.events, detail.data?.sessions ?? []), [live.events, detail.data?.sessions]);
   const project = overview.data?.projects.find((candidate) => candidate.projectId === projectId);
 
   const projection = live.projection;
-  const execution = projection.executionState !== "unknown" ? projection.executionState : run?.status ?? "unknown";
+  const execution = deadProcess && live.events === null
+    ? "incomplete"
+    : projection.executionState !== "unknown" ? projection.executionState : run?.status ?? "unknown";
   const running = execution === "running";
   const now = useNow(running ? 1_000 : 0);
   const counts = projection.counts ?? detail.data?.live?.end?.counts ?? null;
@@ -252,7 +262,7 @@ export function RunDetailPage() {
       {detail.error && <Alert type="warning" showIcon style={{ marginBottom: 12 }} title="Background refresh failed" description={<span>{detail.error} <button type="button" className="wf-text-action" onClick={detail.reload}>Retry</button></span>} />}
       {!run.transcriptsAvailable && <Alert type="info" showIcon style={{ marginBottom: 12 }} title="Transcripts were not captured for this run" description="Run metadata, findings, and coverage remain available." />}
       {/* A failed run is resumable too when it left work (its checkpoint says so), and is never a complete one with a refused coverage pass: which of the two a resumable run is comes from the server (`resume.complete`, the row's own status), not from the page's `incomplete`, which a failed run without a transcript manifest reads as false (dogfood F-327). */}
-      {!running && (projectedRun.incomplete || execution === "failed") && (
+      {!running && (projectedRun.incomplete || execution === "failed" || deadProcess) && (
         <Alert
           type="warning"
           showIcon
@@ -261,6 +271,7 @@ export function RunDetailPage() {
           description={
             <Space orientation="vertical" size={4}>
               <span>{`Stop reason: ${projectedRun.stoppedBecause || "not recorded"}. Confirmed findings remain valid; pending candidates and unread coverage are not a clean result.`}</span>
+              {deadProcess && <span>The process running it is gone: it stopped without an end, and its heartbeat is stale.</span>}
               {detail.data.resume && (detail.data.resume.resumable ? (
                 <>
                   <Space size={8} wrap>

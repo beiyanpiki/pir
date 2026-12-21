@@ -406,3 +406,27 @@ test("the timeline of a page that folded a run's segment is the resumed segment'
   await expect(page.locator(".wf-session")).toHaveCount(1);
   await expect(page.locator(".wf-thread")).not.toContainText("The ended segment's last words.");
 });
+
+test("a run whose process died is watched like a stopped one, and follows the segment that resumes it (ADR 0029, dogfood F-401)", async ({ page }) => {
+  const phaseRef = { phase: "stopped" };
+  await page.route("**/api/runs/*/*", (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.split("/").length > 5) return route.fallback();
+    // Killed mid-round: nothing finalized the row, and no run-end reached a registry. Its checkpoint says resumable; its heartbeat is stale.
+    const stopped = detailFor("stopped");
+    route.fulfill({ json: phaseRef.phase === "stopped"
+      ? { ...stopped, run: { ...stopped.run, status: "running", incomplete: false, stoppedBecause: null, finishedAt: null, durationMs: null }, resume: { ...stoppedStanding, stoppedBecause: null } }
+      : detailFor(phaseRef.phase) });
+  });
+  const eventRequests = [];
+  page.on("request", (request) => { const url = new URL(request.url()); if (url.pathname === "/api/events") eventRequests.push(url.search); });
+  await page.goto(`runs/${projectA}/${liveRun}?tab=overview`);
+  await expect(page.getByRole("heading", { name: "Review incomplete" })).toBeVisible();
+  await expect(page.getByText("Review in progress")).toHaveCount(0);
+  await expect(page.getByText("This review stopped before completion")).toBeVisible();
+  await expect(page.getByText(/Stop reason: not recorded\. Confirmed findings remain valid/)).toBeVisible();
+  await expect(page.getByText(/The process running it is gone/)).toBeVisible();
+  await expect(page.getByText("Watching for a resume")).toBeVisible();
+  expect(eventRequests.some((search) => search.includes(`runId=${liveRun}`) && search.includes("waitForResume=1"))).toBe(true);
+  await resumeAndFollow(page, phaseRef, 1);
+});
