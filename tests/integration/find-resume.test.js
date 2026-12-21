@@ -608,6 +608,35 @@ test("resume: a run that failed inside a round is resumed at that round, which i
   } finally { f.cleanup(); }
 });
 
+test("resume: a checkpoint a build before the failed-round fix wrote counts the round that failed — the resume reads the rounds that completed and runs that round again (dogfood F-383)", async () => {
+  const f = await fixture();
+  let reviewerRuns = 0;
+  const failing = factory(async (tools) => {
+    reviewerRuns += 1;
+    if (reviewerRuns === 2) throw new Error("session crashed in round 2");
+    await record(tools, 0);
+    await finish(tools, ["the counter's callers"]);
+  }, async (tools) => {
+    await submitVerdictWithEvidence(tools, { verdict: "confirmed", rationale: "The arithmetic is wrong at src/counter.ts:1" }, "src/counter.ts");
+  });
+  try {
+    await assert.rejects(findIssues({ ...f.ctx, factory: failing, options: { maxRounds: 2 } }), /session crashed in round 2/);
+    const failed = f.ctx.memory.findings.latestRun("change");
+    // What an earlier build's failure path wrote: the round it failed in counted, with the one record that completed.
+    const stored = f.ctx.memory.checkpoints.load(failed.id);
+    const old = { ...stored.checkpoint, round: 2, loop: { ...stored.checkpoint.loop, review: { ...stored.checkpoint.loop.review, round: 2 } } };
+    f.ctx.memory.checkpoints.save(failed.id, old, true);
+    assert.equal(f.ctx.memory.checkpoints.load(failed.id).round, 2);
+
+    // The run's own limit is two: read as two rounds run, the resume would be refused for having nothing left to raise past.
+    const after = await findIssues({ ...f.ctx, factory: factory(async (tools) => { await finish(tools); }, reject), options: { maxRounds: 2, resume: { selector: failed.id } } });
+    assert.equal(after.resumed, true);
+    assert.deepEqual(after.rounds.map((round) => round.round), [1, 2], "round 2 ran again under its own number");
+    assert.equal(after.incomplete, false);
+    assert.equal(f.ctx.memory.findings.runById(failed.id).rounds, 2);
+  } finally { f.cleanup(); }
+});
+
 test("resume: a process that died after its last round boundary, before it wrote the run down, has the run written down by the resume — no session, no refusal (dogfood F-343)", async () => {
   const f = await fixture();
   const completing = factory(async (tools) => { await record(tools, 0); await finish(tools); }, async (tools) => {

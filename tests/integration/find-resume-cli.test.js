@@ -114,6 +114,37 @@ test("find --resume: an incomplete result prints the command that continues it, 
   } finally { repo.cleanup(); }
 });
 
+test("find --resume: ambient PIR_VERIFY_CONCURRENCY and PIR_MIN_CONFIDENCE are no request either — the run keeps its limits unless a flag raises them (dogfood F-380)", async () => {
+  const repo = seed();
+  const saved = { concurrency: process.env.PIR_VERIFY_CONCURRENCY, confidence: process.env.PIR_MIN_CONFIDENCE };
+  try {
+    const first = JSON.parse((await run(repo, ["find", "--json", "--max-rounds", "1"], scripted(true))).output);
+    assert.equal(first.data.run.limits.verifyConcurrency, 1);
+    assert.equal(first.data.run.limits.minConfidence, 0);
+
+    // The resuming shell exports other values — one of them not even a number. None of it reaches the run.
+    process.env.PIR_VERIFY_CONCURRENCY = "not-a-number";
+    process.env.PIR_MIN_CONFIDENCE = "0.9";
+    const second = JSON.parse((await run(repo, ["find", "--json", "--resume", first.data.run.id, "--max-rounds", "3"], scripted(false))).output);
+    assert.equal(second.data.run.resumed, true, second.output);
+    assert.equal(second.data.run.limits.verifyConcurrency, 1, "the run's own verifier concurrency is inherited");
+    assert.equal(second.data.run.limits.minConfidence, 0, "as is its own confidence threshold");
+
+    // A flag is what raises a limit. (The shell is clean again for the new run: a value that is not a number is a usage error where it is read.)
+    delete process.env.PIR_VERIFY_CONCURRENCY;
+    delete process.env.PIR_MIN_CONFIDENCE;
+    const third = JSON.parse((await run(repo, ["find", "--json", "--max-rounds", "1"], scripted(true))).output);
+    const fourth = JSON.parse((await run(repo, ["find", "--json", "--resume", third.data.run.id, "--max-rounds", "3", "--verify-concurrency", "4", "--min-confidence", "0.5"], scripted(false))).output);
+    assert.equal(fourth.data.run.limits.verifyConcurrency, 4);
+    assert.equal(fourth.data.run.limits.minConfidence, 0.5);
+  } finally {
+    for (const [name, value] of [["PIR_VERIFY_CONCURRENCY", saved.concurrency], ["PIR_MIN_CONFIDENCE", saved.confidence]]) {
+      if (value === undefined) delete process.env[name]; else process.env[name] = value;
+    }
+    repo.cleanup();
+  }
+});
+
 test("find --resume --json: the envelope says the run was continued and carries the whole run", async () => {
   const repo = seed();
   try {

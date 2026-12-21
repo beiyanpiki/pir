@@ -161,9 +161,14 @@ exists:
   level, the language packs with their activation, the project-rules hash
   and the user background's hash must be the run's own. Any difference
   refuses the resume whole (exit 2), naming each field and both values. Only
-  a flag asks: `PIR_MODEL` and `PIR_VERIFIER_MODEL` in the resuming shell are
-  not read, so the run keeps the models it started with unless `--model` or
-  `--verify-model` names another. The pir build may differ: that is reported
+  a flag asks: `PIR_VERIFIER_MODEL`, `PIR_VERIFY_CONCURRENCY` and
+  `PIR_MIN_CONFIDENCE` in the resuming shell are not read, so the run keeps
+  what it started with unless `--verify-model`, `--verify-concurrency` or
+  `--min-confidence` names another. One run has no reviewer model of its
+  own — it started on the provider's default — and is continued only from a
+  shell that resolves none either: one whose `PIR_MODEL` or pi default names
+  a model is refused, since the run's rounds would change model; unset it
+  there. The pir build may differ: that is reported
   in a progress line, and the resume goes on.
 - **Standing.** The decision the loop would make at the top of its next
   round, made on the restored state. A resume that would stop at once is

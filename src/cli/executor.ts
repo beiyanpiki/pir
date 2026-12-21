@@ -1427,10 +1427,10 @@ async function cmdFind(
       maxRounds: positiveIntFlag(flags, "--max-rounds"),
       maxTokens: maxTokensFlag(flags),
       maxFindings,
-      verifyConcurrency: verifyConcurrencyFlag(flags),
-      minConfidence: minConfidenceFlag(flags),
+      verifyConcurrency: resume !== undefined && !flags.has("--verify-concurrency") ? undefined : verifyConcurrencyFlag(flags),
+      minConfidence: resume !== undefined && !flags.has("--min-confidence") ? undefined : minConfidenceFlag(flags),
       model: flags.get("--model") as string | undefined,
-      // A resumed run takes the verifier model it started with unless the flag names one: an environment variable is no request, any more than PIR_MODEL is for the reviewer's (dogfood F-363).
+      // A resumed run takes the verifier model it started with unless the flag names one: an environment variable is no request (dogfood F-363) — nor for a limit, which a resume inherits unless the flag raises it (dogfood F-380).
       verifierModel: resume !== undefined && !flags.has("--verify-model") ? undefined : verifierModelFlag(flags),
       angles: anglesFlag(flags),
       slices: slicesFlag(flags),

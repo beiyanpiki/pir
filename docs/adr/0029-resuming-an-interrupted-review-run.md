@@ -80,10 +80,17 @@ built. `compareResumeIdentity` then checks what has to be resolved to be
 known — the packs at head, the rules, the background — and this is the last
 check before the run row is touched. A resumed run inherits every input its
 flags do not name, and a flag is what asks for another — an environment
-variable is not one. `PIR_MODEL` and `PIR_VERIFIER_MODEL` are not read on a
-resume: a shell that exports another verifier model continues the run under
-the run's own, and only `--verify-model` is refused as asking for another
-(dogfood F-363). So a resume needs no flags but the ones it raises and the
+variable is not one. `PIR_VERIFIER_MODEL` is not read on a resume: a shell
+that exports another verifier model continues the run under the run's own,
+and only `--verify-model` is refused as asking for another (dogfood
+F-363); the limits' own variables, `PIR_VERIFY_CONCURRENCY` and
+`PIR_MIN_CONFIDENCE`, are not either (dogfood F-380). The reviewer's model
+is the run's own the same way — with one case a resume cannot inherit: a
+run that has no model of its own started on the provider's default, and a
+shell that now resolves one (`PIR_MODEL`, a pi default) would run its
+next rounds on another. That resume is refused, naming the model and the
+way out, which is the shell's: unset it (dogfood F-381). So a resume
+needs no flags but the ones it raises and the
 two it cannot inherit, the project rules and the background, which the
 command it prints repeats (decision 7).
 
@@ -97,7 +104,9 @@ started with `--max-rounds 12` and resumed bare still has twelve rounds, not
 two. A round is spent when it completed: a run that fails inside a round
 keeps that round unspent, and its resume runs it again under its own
 number, as it does for a process that died inside a round — the tokens the
-failed round spent stay spent (dogfood F-331). A round run again starts
+failed round spent stay spent (dogfood F-331); a checkpoint written
+before that fix, by a build that counted the failed round, is read as the
+counter now reads — the rounds that completed (dogfood F-383). A round run again starts
 clean: one resumed from the round-0 checkpoint plans round 1 anew, and the
 slices that failed in the attempt that died inside it are not this
 segment's failures — a review whose every slice then succeeds is not

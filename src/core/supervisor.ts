@@ -1003,6 +1003,8 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
   const state = loop
     ? restoreReviewState(base, head, maxRounds, loop.review, loop.known, loop.pending, loop.verified)
     : createReviewState(base, head, maxRounds);
+  // The counter is the rounds that completed (dogfood F-331). A checkpoint a build before that fix wrote on its failure path counts the round it failed in: taken as it stands, the resume would skip that round, or be refused for having run it (dogfood F-383).
+  if (loop && state.round !== state.rounds.length) state.round = state.rounds.length;
   // A row an earlier segment wrote may have been decided by the user since
   // (`pir feedback` between two segments). The restored verdict takes the
   // row's status, so the counts, the verdict and the cap read what the report

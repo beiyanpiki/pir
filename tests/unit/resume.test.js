@@ -87,6 +87,12 @@ test("compareResumeIdentity: the run's own inputs pass; a different build is rep
   assert.deepEqual(compared.buildChanged, { from: stored.build.digest, to: "f".repeat(64) });
 });
 
+test("compareResumeIdentity: a run that started on the provider's default, resumed from a shell that now resolves a model — the refusal says where the model comes from and the way out (dogfood F-381)", () => {
+  const stored = { ...identity(), model: null };
+  const { mismatches } = compareResumeIdentity(stored, identity({ model: "ambient/model" }));
+  assert.deepEqual(mismatches, ["model: the run started with none (its provider's own default), and this shell resolves ambient/model — from PIR_MODEL or pi's settings, since no --model was given; the run's rounds would run on another model: unset it to continue the run, or start a new run for it"]);
+});
+
 test("compareResumeIdentity: each differing input is named with both values", () => {
   const plugins = [{ name: "typescript", version: "1.2.0", activation: "markers", title: "TypeScript", markerFiles: [], reviewerGuidance: "", verifierGuidance: "" }];
   const storedWithPack = identity({ plugins, projectRulesHash: "ab12cd34ef56", backgroundSha256: "9876fedcba54" });

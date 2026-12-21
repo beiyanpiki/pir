@@ -226,7 +226,10 @@ export function compareResumeIdentity(stored: RunIdentity, current: RunIdentity)
   const mismatches: string[] = [];
   for (const field of ["base", "head", "model", "verifierModel", "thinking"] as const) {
     if (stored[field] !== current[field]) {
-      mismatches.push(`${field}: the run started with ${stored[field] ?? "none"}, this invocation resolves ${current[field] ?? "none"}`);
+      // A run that started on the provider's own default has no model to inherit, and a shell that now resolves one would run its next rounds on another: no flag asked for it, so the way out is the shell's, not a new run's (dogfood F-381).
+      mismatches.push(field === "model" && stored[field] === null
+        ? `model: the run started with none (its provider's own default), and this shell resolves ${current[field]} — from PIR_MODEL or pi's settings, since no --model was given; the run's rounds would run on another model: unset it to continue the run, or start a new run for it`
+        : `${field}: the run started with ${stored[field] ?? "none"}, this invocation resolves ${current[field] ?? "none"}`);
     }
   }
   if (JSON.stringify(stored.plugins) !== JSON.stringify(current.plugins)) {
