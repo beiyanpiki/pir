@@ -186,6 +186,10 @@ test("resolveResume: a run that cannot be continued is refused with the reason",
   // The identity is compared before anything starts, so a payload without one is not a checkpoint this build can read (dogfood F-283).
   assert.equal(isRunCheckpoint({ ...checkpoint(), identity: undefined }), false);
   assert.equal(isRunCheckpoint({ ...checkpoint(), identity: { ...identity(), plugins: "typescript" } }), false);
+  // … as are the parts of it the comparison and the resumed options read (dogfood F-348).
+  assert.equal(isRunCheckpoint({ ...checkpoint(), identity: { ...identity(), build: undefined } }), false);
+  assert.equal(isRunCheckpoint({ ...checkpoint(), identity: { ...identity(), head: undefined } }), false);
+  assert.equal(isRunCheckpoint({ ...checkpoint(), options: undefined }), false);
   await assert.rejects(resolveResume(memoryWith({ stored: { ...checkpoint(), identity: undefined } }), request()), /cannot read \(schema 1/);
   await assert.rejects(resolveResume(memoryWith({ resumable: false, row: runRow({ status: "completed" }) }), request()), /is complete: there is nothing to continue/);
   // Incomplete with nothing a resume can pick up: a run whose reviewer signaled completion with an empty queue, whatever stop reason it carries (the cap is checked before completion).

@@ -214,8 +214,12 @@ export function isRunCheckpoint(value: unknown): value is RunCheckpoint {
     && Array.isArray(checkpoint.resumes)
     && Array.isArray(checkpoint.sessions)
     && checkpoint.loop !== null && typeof checkpoint.loop === "object"
-    // Compared field by field before anything starts (dogfood F-283).
-    && isRecord(checkpoint.identity) && Array.isArray(checkpoint.identity.plugins);
+    // Compared field by field before anything starts: the identity, the build digest and plugins it reads, and the
+    // options the resumed segment inherits (dogfood F-283, F-348).
+    && isRecord(checkpoint.identity) && Array.isArray(checkpoint.identity.plugins)
+    && isRecord(checkpoint.identity.build) && typeof checkpoint.identity.build.digest === "string"
+    && typeof checkpoint.identity.head === "string"
+    && isRecord(checkpoint.options);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
