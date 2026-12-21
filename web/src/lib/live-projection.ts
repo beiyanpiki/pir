@@ -90,7 +90,20 @@ export function reduceLiveRunProjection(state: LiveRunProjection, action: Projec
   const event = action.event;
   if (event.kind === "ready" || event.kind === "unavailable" || event.runId !== state.runId || event.seq <= state.lastSeq) return state;
   const next: LiveRunProjection = { ...state, lastSeq: event.seq, lastEventAt: event.ts };
-  if (event.kind === "run-start" && !terminal(state.executionState)) next.executionState = "running";
+  // A resumed segment (ADR 0029) starts under the same run id: when this
+  // projection folded the segment that ended (an event-carried end), the run
+  // is running again and that ended record is not its state any more. Its
+  // rounds stay — a resumed run's rounds continue, they do not restart. A
+  // terminal state learned from REST alone is never revived by a run-start.
+  const revived = event.kind === "run-start" && state.end !== null;
+  if (revived) {
+    next.executionState = "running";
+    next.end = null;
+    next.phase = null;
+    next.counts = null;
+  } else if (event.kind === "run-start" && !terminal(state.executionState)) {
+    next.executionState = "running";
+  }
   if (event.kind === "progress") {
     next.phase = event.phase;
     if (event.round !== undefined) next.round = Math.max(next.round, event.round);
@@ -126,13 +139,13 @@ export function reduceLiveRunProjection(state: LiveRunProjection, action: Projec
     next.round = event.counts.rounds;
     next.phase = "done";
   }
-  if (state.end !== null && event.kind !== "run-end") {
+  if (state.end !== null && event.kind !== "run-end" && !revived) {
     next.executionState = state.executionState;
     next.end = state.end;
     next.counts = state.end.counts;
     next.round = state.end.counts.rounds;
     next.phase = "done";
-  } else if (terminal(state.executionState) && event.kind !== "run-end") {
+  } else if (terminal(state.executionState) && event.kind !== "run-end" && !revived) {
     next.executionState = state.executionState;
     next.counts = state.counts;
     next.round = state.round;

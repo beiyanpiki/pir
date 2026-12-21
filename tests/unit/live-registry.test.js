@@ -387,3 +387,36 @@ test("a coverage pass session's mark reaches the live session state (ADR 0025)",
     registry.dispose();
   }
 });
+
+// --- ADR 0029: a resumed segment under the run's own id ---
+
+test("a resumed segment resets the run's live state and continues its sequence", () => {
+  const registry = new LiveRegistry({ endedRunGraceMs: 60_000, pruneIntervalMs: 60_000 });
+  const runId = "resumed-run";
+  try {
+    emitRunEventForTest(runStart(runId));
+    emitRunEventForTest(sessionStart(runId, "s1", "prompt"));
+    emitRunEventForTest(runEnd(runId));
+    const first = registry.snapshot(runId);
+    assert.equal(first.end.status, "completed");
+    assert.equal(first.sessions.length, 1);
+    const lastSeq = first.events.at(-1).seq;
+
+    const delivered = [];
+    const { unsubscribe } = registry.subscribe(runId, (event) => delivered.push(event));
+    // The resumed segment starts its own sink: seq begins at 1 again.
+    emitRunEventForTest({ ...runStart(runId), seq: 1 });
+    emitRunEventForTest({ ...sessionStart(runId, "s2", "prompt"), seq: 2 });
+
+    const resumed = registry.snapshot(runId);
+    assert.equal(resumed.end, null, "the run is running again: the ended record is not its state");
+    assert.equal(resumed.sessions.length, 1);
+    assert.equal(resumed.sessions[0].sessionId, "s2", "the previous segment's sessions are not carried into the new one");
+    assert.deepEqual(resumed.events.map((event) => event.seq), [lastSeq + 1, lastSeq + 2], "the new segment's sequence continues past the old one");
+    assert.deepEqual(delivered.map((event) => event.seq), [lastSeq + 1, lastSeq + 2], "live delivery speaks the same shifted sequence as replay");
+    assert.equal(registry.activeRuns().some((run) => run.runId === runId), true, "the run is listed as active again");
+    unsubscribe();
+  } finally {
+    registry.dispose();
+  }
+});

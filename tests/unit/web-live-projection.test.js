@@ -142,3 +142,31 @@ test("stageProgress skips info lines so retries and announcements keep the stage
   assert.equal(stageProgress(null), undefined);
   assert.equal(stageProgress([]), undefined);
 });
+
+// --- ADR 0029: a resumed segment reopens the projection ---
+
+test("a resumed run-start reopens a projection that folded the earlier segment's end", () => {
+  const runStartEvent = (seqNo) => ({ ...base, seq: seqNo, kind: "run-start", mode: "change", base: "b", head: "h", model: null });
+  const roundEnd = (seqNo) => ({ ...base, seq: seqNo, kind: "progress", phase: "round-end", round: 1, message: "round 1", roundInfo: { round: 1, candidates: 1, fresh: 1, confirmed: 0, rejected: 1, uncertain: 0, pending: 0, summary: "s", reviewerRan: true } });
+  const counts = { rounds: 1, candidates: 1, confirmed: 0, rejected: 1, uncertain: 0, pending: 0 };
+  let state = createLiveRunProjection("r1");
+  state = reduceLiveRunProjection(state, { type: "event", event: runStartEvent(1) });
+  state = reduceLiveRunProjection(state, { type: "event", event: roundEnd(2) });
+  state = reduceLiveRunProjection(state, { type: "event", event: { ...base, seq: 3, kind: "run-end", status: "incomplete", stoppedBecause: "max rounds reached (1)", durationMs: 9, counts, findings: [] } });
+  assert.equal(state.executionState, "incomplete");
+  assert.equal(state.end.status, "incomplete");
+  assert.equal(state.rounds.length, 1);
+
+  // The resumed segment's run-start carries a seq past the ended segment (the registry keeps one sequence per run).
+  state = reduceLiveRunProjection(state, { type: "event", event: runStartEvent(4) });
+  assert.equal(state.executionState, "running", "the run is running again");
+  assert.equal(state.end, null, "the ended record is not its state any more");
+  assert.equal(state.counts, null);
+  assert.equal(state.rounds.length, 1, "the run's rounds so far stay; a resumed run's rounds continue");
+  assert.equal(state.lastSeq, 4);
+
+  state = reduceLiveRunProjection(state, { type: "event", event: { ...base, seq: 5, kind: "progress", phase: "round-start", round: 2, message: "review round 2" } });
+  assert.equal(state.executionState, "running", "events of the resumed segment fold instead of being pinned to the ended state");
+  assert.equal(state.phase, "round-start");
+  assert.equal(state.round, 2);
+});

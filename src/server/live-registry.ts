@@ -113,6 +113,13 @@ function eventChars(event: RunEvent): number {
 
 export class LiveRegistry {
   private readonly runs = new Map<string, LiveRunState>();
+  /**
+   * Per-run sequence base for a resumed segment (ADR 0029): the last seq the
+   * segment before it reached. The new segment's events are shifted past it,
+   * so a client that already folded the ended segment keeps accepting events
+   * instead of dropping them as already seen (`seq <= lastSeq`).
+   */
+  private readonly seqOffsets = new Map<string, number>();
   private readonly unsubscribeBus: () => void;
   private readonly sweep: ReturnType<typeof setInterval> | undefined;
   private readonly endedRunGraceMs: number;
@@ -135,74 +142,93 @@ export class LiveRegistry {
     if (this.sweep !== undefined) clearInterval(this.sweep);
     this.unsubscribeBus();
     this.runs.clear();
+    this.seqOffsets.clear();
   }
 
   private run(runId: string): LiveRunState | undefined {
     return this.runs.get(runId);
   }
 
+  private freshRun(event: Extract<RunEvent, { kind: "run-start" }>): LiveRunState {
+    return {
+      runId: event.runId,
+      projectId: event.projectId,
+      mode: event.mode,
+      base: event.base,
+      head: event.head,
+      model: event.model,
+      startedAt: event.ts,
+      lastEventAt: event.ts,
+      sessions: [],
+      events: [],
+      end: null,
+    };
+  }
+
   private handle(event: RunEvent): void {
     let state = this.runs.get(event.runId);
     if (!state) {
       if (event.kind !== "run-start") return;
-      state = {
-        runId: event.runId,
-        projectId: event.projectId,
-        mode: event.mode,
-        base: event.base,
-        head: event.head,
-        model: event.model,
-        startedAt: event.ts,
-        lastEventAt: event.ts,
-        sessions: [],
-        events: [],
-        end: null,
-      };
+      state = this.freshRun(event);
+      this.runs.set(event.runId, state);
+    } else if (event.kind === "run-start") {
+      // A resumed segment (ADR 0029) starts under the run's own id in a new
+      // process: the run is running again, so the ended segment's sessions,
+      // events and end are not its state. Its timeline stays only as the
+      // sequence base the new segment's events are shifted past.
+      const lastSeq = state.events.at(-1)?.seq ?? this.seqOffsets.get(event.runId) ?? 0;
+      this.seqOffsets.set(event.runId, lastSeq);
+      for (const old of state.events) this.bufferedChars -= eventChars(old);
+      state = this.freshRun(event);
       this.runs.set(event.runId, state);
     }
     state.lastEventAt = event.ts;
+    // A resumed segment's sink restarts its seq at 1; shifting it keeps one
+    // sequence space per run id for the replay buffer and live delivery alike.
+    const offset = this.seqOffsets.get(event.runId) ?? 0;
+    const stored: RunEvent = offset === 0 ? event : { ...event, seq: event.seq + offset };
 
-    if (event.kind === "session-start") {
+    if (stored.kind === "session-start") {
       state.sessions.push({
-        sessionId: event.sessionId,
-        sessionKind: event.sessionKind,
-        role: event.role,
-        model: event.model,
-        ...(event.round !== undefined ? { round: event.round } : {}),
-        ...(event.unitId !== undefined ? { unitId: event.unitId } : {}),
-        ...(event.attempt !== undefined ? { attempt: event.attempt } : {}),
-        ...(event.displayId !== undefined ? { displayId: event.displayId } : {}),
-        ...(event.angle !== undefined ? { angle: event.angle } : {}),
-        ...(event.coveragePass !== undefined ? { coveragePass: event.coveragePass } : {}),
-        ...(event.slice !== undefined ? { slice: event.slice } : {}),
-        ...(event.sliceTotal !== undefined ? { sliceTotal: event.sliceTotal } : {}),
-        ...(event.sliceRetry !== undefined ? { sliceRetry: event.sliceRetry } : {}),
-        ...(event.transcriptFile !== undefined ? { transcriptFile: event.transcriptFile } : {}),
-        prompt: event.prompt,
-        startedAt: event.ts,
+        sessionId: stored.sessionId,
+        sessionKind: stored.sessionKind,
+        role: stored.role,
+        model: stored.model,
+        ...(stored.round !== undefined ? { round: stored.round } : {}),
+        ...(stored.unitId !== undefined ? { unitId: stored.unitId } : {}),
+        ...(stored.attempt !== undefined ? { attempt: stored.attempt } : {}),
+        ...(stored.displayId !== undefined ? { displayId: stored.displayId } : {}),
+        ...(stored.angle !== undefined ? { angle: stored.angle } : {}),
+        ...(stored.coveragePass !== undefined ? { coveragePass: stored.coveragePass } : {}),
+        ...(stored.slice !== undefined ? { slice: stored.slice } : {}),
+        ...(stored.sliceTotal !== undefined ? { sliceTotal: stored.sliceTotal } : {}),
+        ...(stored.sliceRetry !== undefined ? { sliceRetry: stored.sliceRetry } : {}),
+        ...(stored.transcriptFile !== undefined ? { transcriptFile: stored.transcriptFile } : {}),
+        prompt: stored.prompt,
+        startedAt: stored.ts,
         endedAt: null,
       });
-    } else if (event.kind === "session-end") {
-      const session = state.sessions.find((candidate) => candidate.sessionId === event.sessionId);
+    } else if (stored.kind === "session-end") {
+      const session = state.sessions.find((candidate) => candidate.sessionId === stored.sessionId);
       if (session) {
-        session.endedAt = event.ts;
-        if (event.error) session.error = event.error;
-        if (event.usage) session.usage = event.usage;
+        session.endedAt = stored.ts;
+        if (stored.error) session.error = stored.error;
+        if (stored.usage) session.usage = stored.usage;
       }
-    } else if (event.kind === "run-end") {
+    } else if (stored.kind === "run-end") {
       state.end = {
-        status: event.status,
-        stoppedBecause: event.stoppedBecause,
-        durationMs: event.durationMs,
-        ...(event.usage ? { usage: event.usage } : {}),
-        counts: event.counts,
-        findings: event.findings,
-        ts: event.ts,
+        status: stored.status,
+        stoppedBecause: stored.stoppedBecause,
+        durationMs: stored.durationMs,
+        ...(stored.usage ? { usage: stored.usage } : {}),
+        counts: stored.counts,
+        findings: stored.findings,
+        ts: stored.ts,
       };
     }
 
-    state.events.push(event);
-    this.bufferedChars += eventChars(event);
+    state.events.push(stored);
+    this.bufferedChars += eventChars(stored);
     this.enforceBudget();
     this.enforceEventCap();
     this.pruneEnded();
@@ -342,6 +368,7 @@ export class LiveRegistry {
   private dropRun(state: LiveRunState): void {
     for (const event of state.events) this.bufferedChars -= eventChars(event);
     this.runs.delete(state.runId);
+    this.seqOffsets.delete(state.runId);
   }
 
   /** Drop oldest events (any kind) until the budget holds again. */
@@ -407,7 +434,10 @@ export class LiveRegistry {
     }
     const wrapped = (event: RunEvent): void => {
       if (runId && event.runId !== runId) return;
-      listener(event);
+      // Live delivery speaks the same shifted sequence as the replay buffer: a
+      // client folds replay and live through one seq cursor per run.
+      const offset = this.seqOffsets.get(event.runId) ?? 0;
+      listener(offset === 0 ? event : { ...event, seq: event.seq + offset });
     };
     const off = onRunEvent(wrapped);
     return { replay, unsubscribe: off };
