@@ -554,6 +554,48 @@ test("resume: a queued candidate the user decided against keeps its id in the tr
   }
 });
 
+test("resume: a candidate the user decided against keeps its id through a second resume too — the decided travel in the checkpoint, or the segment after the one that dropped them remaps the old transcripts without them (dogfood F-469)", async () => {
+  const f = await fixture();
+  // As the F-322 test's run, and then a third segment: the second asks for another round and stops at its cap again.
+  const confirmFirst = async (tools) => {
+    await submitVerdictWithEvidence(tools, { verdict: "confirmed", rationale: "The arithmetic is wrong at src/counter.ts:1" }, "src/counter.ts");
+  };
+  const first = factory(async (tools) => { await record(tools, 0); await record(tools, 1); await finish(tools, ["the counter's callers"]); }, confirmFirst);
+  const second = factory(async (tools) => { await finish(tools, ["the counter's callers"]); }, reject);
+  const third = factory(async (tools) => { await finish(tools); }, reject);
+  const savedTranscripts = process.env.PIR_TRANSCRIPTS;
+  process.env.PIR_TRANSCRIPTS = "1";
+  try {
+    const before = await findIssues({ ...f.ctx, factory: first, options: { maxRounds: 1, maxVerificationsPerRound: 1 } });
+    const confirmedId = before.findings[0].displayId;
+    const queued = f.ctx.memory.findings.list({ status: "candidate" })[0];
+    f.ctx.memory.findings.updateStatus(queued.id, "expected");
+    // The checkpoint keeps the candidate under its runtime id, the collector's; the row has the report's.
+    const carriedState = f.ctx.memory.checkpoints.load(before.runId).checkpoint.loop;
+    const queuedPlace = carriedState.pending.find((ref) => ref.rowId === queued.id);
+    const runtimeId = queuedPlace ? carriedState.known[queuedPlace.index]?.displayId : undefined;
+    assert.ok(runtimeId, "the queued candidate is in the checkpoint, with its row");
+    const mappedTo = (runId) => (f.ctx.memory.checkpoints.load(runId).checkpoint.sessions.find((session) => session.sessionKind === "reviewer" && session.round === 1)?.findingIdMap ?? []).map((entry) => entry.to);
+
+    const middle = await findIssues({ ...f.ctx, factory: second, options: { maxRounds: 2, resume: { selector: before.runId } } });
+    assert.equal(middle.resumed, true);
+    assert.equal(middle.stoppedBecause, "max rounds reached (2)", "the second segment stops at its cap, with discovery still open");
+    assert.equal(middle.incomplete, true);
+    // The queue it hands on has no place for the decided candidate; the checkpoint keeps it beside the queue.
+    const carried = f.ctx.memory.checkpoints.load(before.runId).checkpoint.loop.decided ?? [];
+    assert.deepEqual(carried.map((candidate) => candidate.displayId), [runtimeId]);
+
+    const after = await findIssues({ ...f.ctx, factory: third, options: { maxRounds: 3, resume: { selector: before.runId } } });
+    assert.equal(after.resumed, true);
+    assert.equal(after.incomplete, false);
+    assert.equal(after.findings.some((finding) => finding.id === queued.id), false, "the report still leaves the decided candidate out");
+    assert.deepEqual(new Set(mappedTo(after.runId)), new Set([confirmedId, queued.displayId]), `the first segment's transcript still maps an id to ${queued.displayId} once a third segment has written the run down`);
+  } finally {
+    if (savedTranscripts === undefined) delete process.env.PIR_TRANSCRIPTS; else process.env.PIR_TRANSCRIPTS = savedTranscripts;
+    f.cleanup();
+  }
+});
+
 test("resume: a queued candidate the user confirmed between two segments is the report's as confirmed, and is not verified again (dogfood F-314)", async () => {
   const f = await fixture();
   let verdicts = 0;

@@ -128,6 +128,15 @@ export interface FindLoopState {
   /** The unverified queue, as places in `known`: the same objects, so a restored queue lands by identity as before. */
   pending: PendingRef[];
   verified: StoredVerified[];
+  /**
+   * Queued candidates a user decided against between segments: out of the
+   * queue and of the report, they keep their ids in the transcripts of the
+   * segments that recorded them (dogfood F-322). They travel in the
+   * checkpoint, or a later segment — restoring a queue without them — would
+   * remap those transcripts without them (dogfood F-469). Absent in
+   * checkpoints written before they were recorded.
+   */
+  decided?: StoredCandidate[];
   changeCoverage: ChangeCoverageSnapshot;
 }
 
@@ -274,6 +283,7 @@ export function isFindLoopState(value: unknown): value is FindLoopState {
   // Each entry of the two keyed lists is a `[key, list]` pair the ledger's restore maps over (dogfood F-283).
   if (!keyedLists(changeCoverage.delivered, (interval) => Array.isArray(interval) && interval.length === 2 && interval.every((bound) => typeof bound === "number"))) return false;
   if (!keyedLists(changeCoverage.reads, (range) => isRecord(range) && typeof range.start === "number" && (range.end === null || typeof range.end === "number"))) return false;
+  if (value.decided !== undefined && !(Array.isArray(value.decided) && value.decided.every(isStoredCandidate))) return false;
   return known.every(isStoredCandidate) && value.verified.every(isStoredCandidate);
 }
 

@@ -1137,8 +1137,8 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
   // (`pir feedback` between two segments). The restored verdict takes the
   // row's status, so the counts, the verdict and the cap read what the report
   // shows (dogfood F-275); the row itself is never rewritten.
-  // A queued candidate the user decided against stays out of the report, but a session of an earlier segment recorded it: it and its row travel to the id maps, or that session's transcript loses the id (dogfood F-322).
-  const decided: typeof state.pending = [];
+  // A queued candidate the user decided against stays out of the report, but a session of an earlier segment recorded it: it and its row travel to the id maps, or that session's transcript loses the id (dogfood F-322). They are the checkpoint's too, or a segment resumed after the one that dropped them would remap those transcripts without them (dogfood F-469).
+  const decided: typeof state.pending = loop?.decided ? [...loop.decided] : [];
   if (loop) {
     for (const finding of state.verified) {
       const row = finding.rowId === undefined ? null : deps.memory.findings.get(finding.rowId);
@@ -1346,6 +1346,7 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
         const rowId = rows?.pendingFindings[index]?.id ?? candidate.rowId;
         return { index: state.known.indexOf(candidate), ...(rowId !== undefined ? { rowId } : {}) };
       }),
+      decided,
       verified: state.verified.map((finding, index) => ({ ...finding, ...(rows?.persisted[index] ? { rowId: rows.persisted[index]!.id } : {}) })),
       changeCoverage: changeCoverage.exportState(),
     },
