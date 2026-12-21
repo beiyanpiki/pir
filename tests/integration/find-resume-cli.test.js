@@ -298,11 +298,13 @@ test("find --resume: a forwarded invocation refuses --uncommitted before the bun
     assert.equal(await remoteExec("https://pir.invalid", ["--cwd", repo.dir, "find", "--uncommitted", "--resume", "latest", "--json"], {}), 2);
     assert.equal(await remoteExec("https://pir.invalid", ["--cwd", repo.dir, "find", "--uncommitted", "--resume=latest", "--json"], {}), 2, "the = form as well");
     assert.equal(await remoteExec("https://pir.invalid", ["--cwd", repo.dir, "find", "--uncommitted", "--resume-force", "--resume", "latest"], {}), 2, "and --resume-force, a resume's flag too");
+    // The flag as the token it is, not as an entry of the map a value fills: --resume-force never has one, and alone it reached the snapshot (dogfood F-443).
+    assert.equal(await remoteExec("https://pir.invalid", ["--cwd", repo.dir, "find", "--uncommitted", "--resume-force"], {}), 2, "a bare --resume-force");
   } finally {
     process.stderr.write = write;
     globalThis.fetch = originalFetch;
   }
-  assert.equal(said.filter((line) => /--resume continues the run's own range, and --uncommitted starts a review of the working tree — remove one/.test(line)).length, 3, "each says what the executor would have");
+  assert.equal(said.filter((line) => /--resume continues the run's own range, and --uncommitted starts a review of the working tree — remove one/.test(line)).length, 4, "each says what the executor would have");
   assert.equal(fetches, 0, "no request left the machine");
   assert.equal(objects(), objectsBefore, "and no snapshot commit was written into the repository");
   repo.cleanup();
