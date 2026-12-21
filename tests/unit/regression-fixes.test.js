@@ -115,11 +115,13 @@ test("Default budget: find has no default token ceilings; no code path sets role
   assert.doesNotMatch(source, /gracefulExhausted/, "no stop defers for a graceful ceiling: a stop is a stop");
   assert.doesNotMatch(source, /DEFAULT_MAX_TOKENS/);
   // find and audit build the Budget the same way: only an explicit number sets a token ceiling.
+  // The ceiling is resolved once, per mode, from the option alone — it is also what the run checkpoint records — and the Budget takes that and nothing else.
   const find = source.slice(source.indexOf("export async function findIssues"), source.indexOf("export async function auditIssues"));
   const audit = source.slice(source.indexOf("export async function auditIssues"));
   assert.ok(find.length > 0 && audit.length > 0, "both review modes are present");
   for (const [label, section] of [["find", find], ["audit", audit]]) {
-    assert.match(section, /maxTokens: options\.maxTokens == null \? undefined : positiveInteger\(options\.maxTokens, "maxTokens"\)/, `${label} sets a token ceiling only from an explicit --max-tokens N`);
+    assert.match(section, /const maxTokens = options\.maxTokens == null \? null : positiveInteger\(options\.maxTokens, "maxTokens"\);/, `${label} resolves a token ceiling only from an explicit --max-tokens N`);
+    assert.match(section, /new Budget\(\{[^}]*\bmaxTokens: maxTokens \?\? undefined\b/, `${label} hands the Budget that ceiling and nothing else`);
   }
   const budget = readFileSync(new URL("../../src/core/budget.ts", import.meta.url), "utf8");
   assert.doesNotMatch(budget, /DEFAULT_FIND_|reviewerTokens|verifierTokens|reviewer-tokens|verifier-tokens/, "the role ceilings are gone from the Budget");
