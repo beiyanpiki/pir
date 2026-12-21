@@ -110,7 +110,7 @@ export async function resolveResume<S extends RunCheckpoint>(memory: Memory, req
 
   const row = memory.checkpoints.load(runId);
   if (!row) {
-    throw new ResumeRefusedError(`run ${runId} has no checkpoint to continue from: it was written before runs kept them, so what its next round needed was not kept — start a new run`);
+    throw new ResumeRefusedError(`run ${runId} has no checkpoint to continue from: nothing of its progress was kept — it predates run checkpoints, or its process died before the first one was written — start a new run`);
   }
   if (!isRunCheckpoint(row.checkpoint)) {
     throw new ResumeRefusedError(`run ${runId} has a checkpoint this pir cannot read (schema ${row.schemaVersion}, this pir reads ${row.schemaVersion === 1 ? "nothing else" : "1"})`);
@@ -124,6 +124,10 @@ export async function resolveResume<S extends RunCheckpoint>(memory: Memory, req
       // does. The stop reason may be the findings cap (checked before
       // completion), not the completion string.
       throw new ResumeRefusedError(`run ${runId} has nothing a resume can continue: its reviewer signaled completion, and what it left unfinished — verification errors or a failed slice — is not work a resume picks up; start a new run`);
+    }
+    if (run.status === "failed") {
+      // A failed run is resumable while it has work to pick up; one that failed with none — the reviewer done, the queue empty, the diff read — is written not resumable.
+      throw new ResumeRefusedError(`run ${runId} failed with nothing a resume can continue: its reviewer had signaled completion, no candidate is queued and the diff is read — start a new run`);
     }
     throw new ResumeRefusedError(`run ${runId} is complete: there is nothing to continue, and its findings stand as they are`);
   }
@@ -277,22 +281,25 @@ export interface ResumeStanding {
  * Limits that let the run get past what stopped it — a starting point for
  * the operator, not a recommendation. Only the ceiling that ended the run is
  * raised: halfway again for rounds and tokens, the default cap more for
- * findings. A run that stopped with work queued and no round left to do it
- * in gets rounds too. The wall clock restarts with the new process, so a
+ * findings — and never below what the run already used: coverage passes run
+ * past `--max-rounds` (ADR 0025), and a limit lowered on resume or a
+ * finding re-decided between segments can leave the used above the recorded
+ * (dogfood F-287). A run that stopped with work queued and no round left to
+ * do it in gets rounds too. The wall clock restarts with the new process, so a
  * run it stopped has nothing to raise.
  */
 export function suggestResumeLimits(standing: ResumeStanding): ResumeOverrides {
   const reason = standing.stoppedBecause ?? "";
   const suggested: ResumeOverrides = {};
   if (reason.startsWith("max rounds reached")) {
-    suggested.maxRounds = raiseRounds(standing.limits.maxRounds ?? standing.roundsUsed);
+    suggested.maxRounds = raiseRounds(Math.max(standing.limits.maxRounds ?? 0, standing.roundsUsed));
   } else if (/token budget exhausted/.test(reason)) {
     suggested.maxTokens = standing.limits.maxTokens === null ? null : Math.ceil(Math.max(standing.tokensSpent, standing.limits.maxTokens) * 1.5);
   } else if (reason.startsWith("max findings reached")) {
-    suggested.maxFindings = (standing.limits.maxFindings ?? 10) + 10;
+    suggested.maxFindings = Math.max(standing.limits.maxFindings ?? 10, standing.reported) + 10;
   } else if (reason !== "reviewer signaled completion" && standing.mode === "change" && standing.limits.maxRounds !== null && standing.roundsUsed >= standing.limits.maxRounds) {
     // A reviewer's completion leaves no round to run — what may follow is a coverage pass, which bypasses the round limit.
-    suggested.maxRounds = raiseRounds(standing.limits.maxRounds);
+    suggested.maxRounds = raiseRounds(Math.max(standing.limits.maxRounds, standing.roundsUsed));
   }
   // A run that stopped by its reviewer's completion with its token ceiling spent
   // still owes a coverage pass the ceiling refused (ADR 0025): what lets the

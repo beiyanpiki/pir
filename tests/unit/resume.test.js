@@ -114,7 +114,17 @@ test("compareResumeIdentity: each differing input is named with both values", ()
 test("suggestResumeLimits: the ceiling that stopped the run is raised halfway again", () => {
   const base = { mode: "change", limits: limits(), roundsUsed: 12, tokensSpent: 85_000_000, reported: 4 };
   assert.deepEqual(suggestResumeLimits({ ...base, stoppedBecause: "max rounds reached (12)" }), { maxRounds: 18 });
-  assert.deepEqual(suggestResumeLimits({ ...base, limits: limits({ maxRounds: 2 }), stoppedBecause: "max rounds reached (2)" }), { maxRounds: 4 }, "a floor of two more rounds");
+  assert.deepEqual(suggestResumeLimits({ ...base, roundsUsed: 2, limits: limits({ maxRounds: 2 }), stoppedBecause: "max rounds reached (2)" }), { maxRounds: 4 }, "a floor of two more rounds");
+  // Never below what the run already used (dogfood F-287): coverage passes run past --max-rounds, so more rounds may be used than the ceiling says.
+  assert.deepEqual(suggestResumeLimits({ ...base, roundsUsed: 5, limits: limits({ maxRounds: 2 }), stoppedBecause: "converged: no new information in the last rounds" }), { maxRounds: 8 }, "five rounds used: the raise starts from five");
+  assert.deepEqual(suggestResumeLimits({ ...base, roundsUsed: 5, limits: limits({ maxRounds: 2 }), stoppedBecause: "max rounds reached (2)" }), { maxRounds: 8 });
+  assert.match(
+    wouldStopMessage(RUN, "max rounds reached (2)", { ...base, roundsUsed: 5, limits: limits({ maxRounds: 2 }), stoppedBecause: "max rounds reached (2)" }),
+    /has already run 5 round\(s\), and rounds are cumulative across a resume: --max-rounds must be above 5 \(try --max-rounds 8\)$/,
+    "the refusal's suggestion clears the rounds already run",
+  );
+  // The cap too: findings reported above the cap — a limit lowered on resume, or rows re-decided between segments — are cleared by the raise.
+  assert.deepEqual(suggestResumeLimits({ ...base, reported: 25, stoppedBecause: "max findings reached (10)" }), { maxFindings: 35 });
   assert.deepEqual(suggestResumeLimits({ ...base, limits: limits({ maxTokens: 100_000_000 }), stoppedBecause: "token budget exhausted (100000000 tokens)" }), { maxTokens: 150_000_000 });
   assert.deepEqual(suggestResumeLimits({ ...base, limits: limits({ maxTokens: 170_000_000 }), stoppedBecause: "token budget exhausted (170000000 tokens)", tokensSpent: 85_000_000 }), { maxTokens: 255_000_000 }, "never below the ceiling that already failed");
   assert.deepEqual(suggestResumeLimits({ ...base, stoppedBecause: "max findings reached (10)" }), { maxFindings: 20 });

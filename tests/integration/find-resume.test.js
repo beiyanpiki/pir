@@ -438,6 +438,109 @@ test("resume latest: a run still being executed, and one whose reviewer signaled
     await assert.rejects(findIssues({ ...f.ctx, factory: idle, options: { maxRounds: 3, resume: { selector: "latest" } } }), refused(/no change review can be resumed in this project/));
     await assert.rejects(findIssues({ ...f.ctx, factory: idle, options: { maxRounds: 3, resume: { selector: broken.runId } } }), refused(/its reviewer signaled completion, and what it left unfinished/));
     assert.equal(idle.sessions.length, 0);
+  } finally {
+    try { again.memory.close(); } catch { /* already closed by the test */ }
+    f.cleanup();
+  }
+});
+
+test("resume: a process that died during round 1 continues from the checkpoint written before it (dogfood F-266)", async () => {
+  const f = await fixture();
+  let first = true;
+  const dying = factory(async (tools) => {
+    if (first) {
+      first = false;
+      // Round 1's reviewer: the process dies inside the first round, before any round boundary.
+      f.ctx.memory.close();
+      throw new Error("process died");
+    }
+    await finish(tools);
+  }, reject);
+  await assert.rejects(findIssues({ ...f.ctx, factory: dying, options: { maxRounds: 3 } }));
+  const again = await createAppContext(f.repo.dir, { noSyncIndex: true, dbPath: f.dbPath });
+  try {
+    const runId = again.memory.findings.latestRun("change").id;
+    const stored = again.memory.checkpoints.load(runId);
+    assert.ok(stored, "a checkpoint exists although no round finished");
+    assert.equal(stored.round, 0);
+    assert.equal(stored.resumable, true);
+    assert.equal(stored.checkpoint.stoppedBecause, null);
+    again.memory.store.run("UPDATE review_runs SET updated_at = ? WHERE id = ?", Date.now() - RESUME_HEARTBEAT_STALE_MS, runId);
+    const after = await findIssues({ ...again, factory: factory(async (tools) => { await finish(tools); }, reject), options: { maxRounds: 3, resume: { selector: runId } } });
+    assert.equal(after.runId, runId);
+    assert.equal(after.resumed, true);
+    assert.deepEqual(after.rounds.map((round) => round.round), [1], "round 1 ran again, from the start");
+    assert.equal(after.incomplete, false);
+  } finally {
+    try { again.memory.close(); } catch { /* already closed by the test */ }
+    f.cleanup();
+  }
+});
+
+test("resume: a queued candidate the user decided between two segments is not verified again, and the report does not count it (dogfood F-288)", async () => {
+  const f = await fixture();
+  let verdicts = 0;
+  const first = factory(async (tools) => { await record(tools, 0); await finish(tools, ["the counter's callers"]); }, async (tools) => {
+    verdicts += 1;
+    await submitVerdictWithEvidence(tools, { verdict: "confirmed", rationale: "The arithmetic is wrong at src/counter.ts:1" }, "src/counter.ts");
+  });
+  const second = factory(async (tools) => { await finish(tools); }, async (tools) => {
+    verdicts += 1;
+    await submitVerdictWithEvidence(tools, { verdict: "confirmed", rationale: "The arithmetic is wrong at src/counter.ts:1" }, "src/counter.ts");
+  });
+  try {
+    // The token ceiling lets round 1's reviewer run and refuses the verifier: the candidate stays queued, its row written as a candidate.
+    const before = await findIssues({ ...f.ctx, factory: first, options: { maxTokens: USAGE.totalTokens } });
+    assert.equal(before.stoppedBecause, "token budget exhausted (12 tokens)");
+    assert.equal(before.pendingCandidates, 1);
+    const queued = f.ctx.memory.findings.list({ status: "candidate" })[0];
+    assert.ok(queued, "the queued candidate's row is written as a candidate");
+    // Between the segments the user decides the queued candidate is expected (`pir feedback F-N expected`); its row is the record of that.
+    f.ctx.memory.findings.updateStatus(queued.id, "expected");
+    const decided = f.ctx.memory.findings.get(queued.id);
+
+    const after = await findIssues({ ...f.ctx, factory: second, options: { maxTokens: 100, resume: { selector: before.runId } } });
+
+    assert.equal(after.resumed, true);
+    assert.equal(verdicts, 0, "no verifier was asked about a candidate the user already decided");
+    assert.equal(f.ctx.memory.findings.get(queued.id).status, "expected");
+    assert.equal(f.ctx.memory.findings.get(queued.id).updatedAt, decided.updatedAt, "the resumed run did not so much as touch the row");
+    assert.equal(after.findings.some((finding) => finding.id === queued.id), false, "the report lists neither a verified finding nor a pending candidate for it");
+    assert.equal(after.pendingCandidates, 0);
+    assert.equal(f.ctx.memory.findings.list().length, 1, "and wrote nothing beside it");
+    assert.equal(after.runVerdict, "correct", "the run's verdict reads what its rows show: nothing confirmed, nothing queued");
+    assert.equal(after.incomplete, false);
+  } finally { f.cleanup(); }
+});
+
+test("resume: a run that failed with nothing left to pick up is written not resumable, so latest passes it over (dogfood F-289)", async () => {
+  const f = await fixture();
+  const older = factory(async (tools) => { await record(tools, 0); await finish(tools, ["the counter's callers"]); }, reject);
+  const idle = idleFactory();
+  try {
+    // An older run that can be continued: stopped by its round limit with a candidate queued.
+    const stopped = await findIssues({ ...f.ctx, factory: older, options: { maxRounds: 1 } });
+    assert.equal(f.ctx.memory.checkpoints.load(stopped.runId).resumable, true);
+
+    // A newer run fails inside the coverage pass that was the only work it had left: its reviewer reads nothing of the diff, asks for no more rounds and records nothing; the pass's session then dies on every attempt (a session is retried once, ADR 0028), and the hunks the pass delivered count as read.
+    let reviewerRuns = 0;
+    const failing = factory(async (tools) => {
+      reviewerRuns += 1;
+      if (reviewerRuns >= 2) throw new Error("session crashed in the coverage pass");
+      await finish(tools);
+    }, reject, false);
+    await assert.rejects(findIssues({ ...f.ctx, factory: failing, options: { maxRounds: 5 } }));
+    const failed = f.ctx.memory.findings.latestRun("change");
+    assert.equal(failed.status, "failed");
+    const stored = f.ctx.memory.checkpoints.load(failed.id);
+    assert.equal(stored.resumable, false, "nothing is queued, discovery is done and the diff is read: a resume would stop at once");
+    assert.ok(reviewerRuns >= 2, "round 1, then the coverage pass on each of its attempts");
+
+    // `latest` names the run that can be continued, not the newer one that cannot.
+    assert.equal(f.ctx.memory.checkpoints.latestResumableRunId("change"), stopped.runId);
+    await assert.rejects(findIssues({ ...f.ctx, factory: idle, options: { resume: { selector: failed.id } } }), refused(/failed with nothing a resume can continue: its reviewer had signaled completion, no candidate is queued and the diff is read — start a new run$/));
+    const continued = await findIssues({ ...f.ctx, factory: factory(async (tools) => { await finish(tools); }, reject), options: { maxRounds: 3, resume: { selector: "latest" } } });
+    assert.equal(continued.runId, stopped.runId);
   } finally { f.cleanup(); }
 });
 

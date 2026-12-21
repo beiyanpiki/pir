@@ -40,9 +40,9 @@ both are what #197 put in place.
 ### Decision
 
 **1. The checkpoint is the only thing a resume starts from.** #197 keeps one
-JSON row per run in `run_checkpoints`, rewritten at every round boundary and
-at every terminal path, in the same transaction as the finding rows and the
-run's final status. It carries everything the next round reads that nothing
+JSON row per run in `run_checkpoints`, written before the first session and
+at every round boundary, and at every terminal path in the same transaction
+as the finding rows and the run's final status. It carries everything the next round reads that nothing
 else persists, a change review's candidates in full, each with the row it
 already has. A run without a checkpoint — every run written before #197 —
 cannot be resumed, and nothing reconstructs one from finding rows or
@@ -140,7 +140,8 @@ written twice. A row that already carries a verdict is returned untouched —
 what the user decided about it between two segments, with `pir feedback`, is
 the user's, and this segment's verdict would be the same one. The restored
 verdict takes the row's status, so the run's verdict, its counts and the
-cap read what the report shows. The resumed
+cap read what the report shows; a queued candidate whose row the user
+decided is not verified again. The resumed
 discovery round receives the carry-over the stopped round produced: its
 summary, its focus and the verifier's code-only feedback.
 
@@ -178,9 +179,10 @@ and changes no endpoint.
 - An incomplete run is now a safe place to stop. `--max-rounds` can be a
   first budget rather than a guess that has to be right the first time:
   raise it and continue, and the rounds already paid for are kept.
-- A process that dies mid-round loses that round and nothing else. The next
-  resume continues from the last round boundary once the heartbeat is ten
-  minutes old, or at once with `--resume-force`.
+- A process that dies mid-round loses that round and nothing else — in its
+  first round too, because the checkpoint is written before the first
+  session. The next resume continues from the last round boundary once the
+  heartbeat is ten minutes old, or at once with `--resume-force`.
 - Every run writes one more row per round boundary. It is as large as the
   run's candidate list, which a change review keeps in full; it is local
   state and is not part of memory sync.

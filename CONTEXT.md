@@ -28,8 +28,11 @@ A glossary of the terms this codebase uses. Implementation details live in
 - **Incomplete** — a run that did not finish all of its work (pending
   candidates, verification errors, non-terminal coverage). Incomplete runs
   must surface as such, never as a clean result. One that
-  stopped — on a limit, or because its process died — can be resumed from
-  its checkpoint; an incomplete result says so with the command.
+  stopped — on a limit, or because its process died — with work a resume can
+  pick up (discovery open, a candidate queued, diff still unread) is
+  continued from its checkpoint with `pir find --resume` (an audit's is ADR
+  0029 Part II), and its result says so with the command; one with nothing
+  left is not, and prints none.
 - **Candidate / verified finding** — a reviewer hypothesis vs a finding that
   passed an independent verifier session.
 - **Prior decision (IssueMemory)** — a recorded user verdict over a finding
@@ -49,9 +52,10 @@ A glossary of the terms this codebase uses. Implementation details live in
   from — finding rows and transcripts are records of a run, not checkpoints.
 - **Resume (`--resume`)** — continuing a stopped or dead run under its own
   id from its checkpoint, instead of starting a new run. Explicit, never
-  automatic. The run keeps its inputs — range, model, packs, rules,
-  background — and its limits are cumulative: rounds and tokens already
-  spent count. A candidate is verified where it stood, never discovered
+  automatic. The run keeps its inputs — range, model, packs; a `--rule`
+  or `--background` it started with must be given again, the checkpoint
+  keeps only their hashes — and its limits are cumulative: rounds and
+  tokens already spent count. A candidate is verified where it stood, never discovered
   again; a verified row is never rewritten.
 - **Segment** — one process's share of a run: the first runs from the start,
   each later one is a resume from the last checkpoint. Rounds, usage and
