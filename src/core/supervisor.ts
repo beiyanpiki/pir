@@ -1576,6 +1576,13 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
         for (const read of error.coverageEvidence?.reads ?? []) changeCoverage.recordRead(read.path, read.range);
       }
     }
+    // The round that failed is not a round the run ran: its record was never
+    // written, and a resume re-runs it under its own number — as it does for
+    // a process that died inside a round, whose last checkpoint is the
+    // boundary before it. The counter the checkpoint, the row and the event
+    // carry is the rounds that completed, so a resumed segment finds
+    // `rounds.length === round` as it does everywhere else (dogfood F-331).
+    state.round = state.rounds.length;
     const failureMessage = error instanceof Error ? error.message : String(error);
     // The finding rows, the run row and the checkpoint land in one commit: a
     // resume that found some of them and not the rest would write the

@@ -88,9 +88,12 @@ would be no ceiling. Every other limit — the findings cap, the verifications
 per round, the verifier concurrency, the confidence threshold — is the run's
 own unless the flag raises it. An absent flag is never the default: a run
 started with `--max-rounds 12` and resumed bare still has twelve rounds, not
-two. The wall clock is the exception, because it measures one process and a
-resumed run is a new one: it restarts, under the length the run started
-with.
+two. A round is spent when it completed: a run that fails inside a round
+keeps that round unspent, and its resume runs it again under its own
+number, as it does for a process that died inside a round — the tokens the
+failed round spent stay spent (dogfood F-331). The wall clock is the
+exception, because it measures one process and a resumed run is a new one:
+it restarts, under the length the run started with.
 
 **4. Nothing starts when nothing can be done.** The decision at the top of
 every round — stop, a coverage pass, or another round — is one function, and

@@ -578,6 +578,36 @@ test("resume: a run that failed with nothing left to pick up is written not resu
   } finally { f.cleanup(); }
 });
 
+test("resume: a run that failed inside a round is resumed at that round, which it runs again under its own number — the round that failed is not one the run ran (dogfood F-331)", async () => {
+  const f = await fixture();
+  let reviewerRuns = 0;
+  const failing = factory(async (tools) => {
+    reviewerRuns += 1;
+    // Round 2's reviewer dies: the round has begun and left no record.
+    if (reviewerRuns === 2) throw new Error("session crashed in round 2");
+    await record(tools, 0);
+    await finish(tools, ["the counter's callers"]);
+  }, async (tools) => {
+    await submitVerdictWithEvidence(tools, { verdict: "confirmed", rationale: "The arithmetic is wrong at src/counter.ts:1" }, "src/counter.ts");
+  });
+  try {
+    await assert.rejects(findIssues({ ...f.ctx, factory: failing, options: { maxRounds: 2 } }), /session crashed in round 2/);
+    const failed = f.ctx.memory.findings.latestRun("change");
+    assert.equal(failed.status, "failed");
+    const stored = f.ctx.memory.checkpoints.load(failed.id);
+    assert.equal(stored.resumable, true, "discovery is still open: a resume picks the run up");
+    assert.equal(stored.checkpoint.round, 1, "the checkpoint counts the rounds that completed, as the one at a round boundary does");
+
+    // The run's own limit lets round 2 run again: nothing is raised, and the preflight does not refuse it as a spent round.
+    const again = factory(async (tools) => { await finish(tools); }, reject);
+    const after = await findIssues({ ...f.ctx, factory: again, options: { maxRounds: 2, resume: { selector: failed.id } } });
+    assert.equal(after.resumed, true);
+    assert.deepEqual(after.rounds.map((round) => round.round), [1, 2], "round 2 is the resumed segment's own round, not a round skipped past");
+    assert.equal(after.incomplete, false);
+    assert.equal(f.ctx.memory.findings.runById(failed.id).rounds, 2);
+  } finally { f.cleanup(); }
+});
+
 test("resume: a run that stopped at its findings cap with nothing a resume picks up is not resumable (dogfood F-269)", async () => {
   const f = await fixture();
   let verifiers = 0;
