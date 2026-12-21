@@ -419,9 +419,11 @@ the wall clock that restarts.
 **5. One run id, the whole run's accounting.** The resumed segment reopens the
 run's own row and records itself in the checkpoint's `resumes[]` and the
 manifest; rounds, usage and duration are the whole run's. Only the current
-segment's transcript refs are mapped to finding ids at a terminal path — an
-earlier segment's refs already carry their `findingIdMap`, computed with its
-own runtime ids, which a later segment cannot reproduce. The JSON adds
+segment's transcript refs are mapped to finding ids at a terminal path: an
+earlier segment's refs that reached one carry their `findingIdMap`, computed
+with its own runtime ids, which a later segment cannot reproduce — and the
+refs of a segment whose process was killed carry none, since no terminal path
+wrote it and the runtime ids it would have mapped died with that process. The JSON adds
 `run.resumed`, `run.limits` and `resume` — `pir audit --resume <run-id>` with
 the limit that stopped the audit raised — and the text report prints the same
 command as a `resume:` line; exit codes do not change. An audit has no round
