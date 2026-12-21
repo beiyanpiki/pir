@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { detail, finding, findingDetail, projectA, runA, runB, transcript } from "./fixtures.js";
+import { detail, finding, findingDetail, projectA, run, runA, runB, transcript } from "./fixtures.js";
 
 const auditCoverage = {
   mode: "audit",
@@ -190,4 +190,53 @@ test("a manifest's slice failures are named one line each and the rounds table n
   await page.getByRole("tab", { name: "Details" }).click();
   const roundsCard = page.locator(".ant-card").filter({ hasText: "Rounds" });
   await expect(roundsCard.locator(".ant-table-row").first()).toContainText("13 slices · 2 not reviewed");
+});
+
+const resumeStanding = {
+  resumable: true, mode: "change", reason: null, stoppedBecause: "max rounds reached (12)", roundsUsed: 12, tokensSpent: 85_000_000,
+  usageComplete: true, pendingCandidates: 4,
+  limits: { maxRounds: 12, maxTokens: null, maxWallClockMs: null, maxFindings: 10, maxVerificationsPerRound: 8, verifyConcurrency: 1, minConfidence: 0 },
+  suggested: { maxRounds: 18 }, looksLive: false,
+};
+
+async function stoppedRun(page, resume) {
+  await page.route("**/api/runs/*/*", (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.split("/").length > 5) return route.fallback();
+    route.fulfill({ json: detail(url.pathname.split("/")[4], {
+      run: run({ runId: runA, status: "incomplete", incomplete: true, stoppedBecause: "max rounds reached (12)", finishedAt: 3, lastUpdatedAt: 3 }),
+      resume,
+    }) });
+  });
+  await page.goto(`runs/${projectA}/${runA}`);
+}
+
+test("a stopped run's alert offers Resume… and the dialog builds the command from the checkpoint's standing", async ({ page }) => {
+  await stoppedRun(page, resumeStanding);
+  await expect(page.getByText("This review stopped before completion")).toBeVisible();
+  await expect(page.getByText(/Stop reason: max rounds reached \(12\)\. Confirmed findings remain valid/)).toBeVisible();
+  await page.getByRole("button", { name: "Resume…" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toBeVisible();
+  // The dialog opens on the limit that stopped the run, raised; every other field is the run's own and adds no flag.
+  await expect(dialog.getByLabel("Max rounds")).toHaveValue("18");
+  await expect(dialog.getByLabel("Max tokens")).toHaveValue("unlimited");
+  await expect(dialog.getByText(`pir find --resume ${runA} --max-rounds 18`, { exact: true })).toBeVisible();
+  await expect(dialog.getByText(`pir find --resume ${runA} --max-rounds 18 --server http://127.0.0.1:${process.env.PIR_WEB_E2E_PORT}`, { exact: true })).toBeVisible();
+  await dialog.getByLabel("Max tokens").fill("150000000");
+  await expect(dialog.getByText(`pir find --resume ${runA} --max-rounds 18 --max-tokens 150000000`, { exact: true })).toBeVisible();
+  // A limit the preflight would refuse is an error, and no command is offered.
+  await dialog.getByLabel("Max rounds").fill("12");
+  await expect(dialog.getByText(/max rounds must be above the 12 already run/)).toBeVisible();
+  await expect(dialog.getByText("In this checkout")).toHaveCount(0);
+});
+
+test("a stopped run with nothing to continue says why and offers no Resume… action", async ({ page }) => {
+  await stoppedRun(page, {
+    ...resumeStanding, resumable: false, mode: "change", stoppedBecause: "reviewer signaled completion", pendingCandidates: 0, suggested: {},
+    reason: "its reviewer signaled completion; what it left unfinished is not work a resume picks up",
+  });
+  await expect(page.getByText("This review stopped before completion")).toBeVisible();
+  await expect(page.getByText("This run cannot be resumed: its reviewer signaled completion; what it left unfinished is not work a resume picks up.")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Resume…" })).toHaveCount(0);
 });
