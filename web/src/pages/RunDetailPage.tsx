@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import {
   Alert,
@@ -33,6 +33,7 @@ import { WorkflowPanel } from "../components/WorkflowPanel";
 import { CoveragePanel } from "../components/CoveragePanel";
 import { RunDetailsPanel } from "../components/RunDetailsPanel";
 import { SliceFailuresAlert } from "../components/SliceFailuresAlert";
+import { ResumeDialog } from "../components/ResumeDialog";
 
 const TABS = ["overview", "findings", "workflow", "coverage", "details"] as const;
 type Tab = (typeof TABS)[number];
@@ -45,6 +46,7 @@ interface Overview { projects: ProjectSummary[]; active: ActiveRunView[] }
 
 export function RunDetailPage() {
   const { projectId = "", runId = "" } = useParams();
+  const [resumeOpen, setResumeOpen] = useState(false);
   const { get, update } = useQueryState({ tab: "overview" });
   const tab = pickTab(get("tab"));
   const findingId = get("finding") || null;
@@ -58,16 +60,43 @@ export function RunDetailPage() {
   const coverage = useApi<CoverageView>((signal) => apiGet<CoverageView>(`/api/runs/${projectId}/${runId}/coverage`, signal), [projectId, runId], { identity: [projectId, runId] });
 
   const run = detail.data?.run;
-  const liveEnabled = Boolean(run && run.status === "running" && run.finishedAt === null)
-    || Boolean(detail.data?.live !== undefined && detail.data.live !== null && detail.data.live.end === null);
-  const live = useLiveRun({ projectId, runId, detail: detail.data, enabled: liveEnabled, reloadDetail: detail.reload });
+  const restRunning = Boolean(run && run.status === "running" && run.finishedAt === null);
+  // A stopped run with something to continue is observed too (ADR 0029): its
+  // stream waits for the segment that resumes it — run from the dialog's
+  // `--server` command, it continues in this serve process. A run executing
+  // elsewhere is resumable too by its checkpoint, but there is nothing to
+  // wait for while it runs: asked to wait, a stream the server does not hold
+  // would say so, and the page would call a running review one it is
+  // watching (dogfood F-330).
+  const resumable = detail.data?.resume?.resumable === true;
+  // A run whose row still says running is not always executing: a process
+  // killed mid-round finalizes nothing, and its checkpoint stays resumable.
+  // The server reads its heartbeat — stale, and nothing is running it
+  // (dogfood F-401). The run is one to resume and to watch, not one in
+  // progress — until a stream delivers its events again: those are the
+  // segment that resumes it, whatever a REST snapshot taken before it said.
+  const deadProcess = restRunning && resumable && detail.data?.resume?.looksLive === false;
+  const executing = restRunning && !deadProcess;
+  const liveEnabled = executing
+    || Boolean(detail.data?.live !== undefined && detail.data.live !== null && detail.data.live.end === null)
+    || resumable;
+  const live = useLiveRun({ projectId, runId, detail: detail.data, enabled: liveEnabled, waitForResume: resumable && !executing, reloadDetail: detail.reload });
   const liveSessions = useLiveSessions(live.events, `${projectId}/${runId}`);
   const workflow = useMemo(() => workflowSessions(live.events, detail.data?.sessions ?? []), [live.events, detail.data?.sessions]);
-  const now = useNow(liveEnabled ? 1_000 : 0);
   const project = overview.data?.projects.find((candidate) => candidate.projectId === projectId);
 
   const projection = live.projection;
-  const execution = projection.executionState !== "unknown" ? projection.executionState : run?.status ?? "unknown";
+  // A run whose process died was never written down: nothing finalized its
+  // manifest, so its record says `running` and not incomplete. The page reads
+  // it as the stopped run it is — in the headline and in every part that shows
+  // the record, the overview's outcome and the details' completeness among
+  // them (dogfood F-454) — until a stream delivers its events again.
+  const diedUnwritten = deadProcess && live.events === null;
+  const execution = diedUnwritten
+    ? "incomplete"
+    : projection.executionState !== "unknown" ? projection.executionState : run?.status ?? "unknown";
+  const running = execution === "running";
+  const now = useNow(running ? 1_000 : 0);
   const counts = projection.counts ?? detail.data?.live?.end?.counts ?? null;
   const rounds = Math.max(projection.round, counts?.rounds ?? 0, run?.rounds ?? 0);
   const confirmed = counts?.confirmed ?? run?.confirmed ?? 0;
@@ -76,7 +105,7 @@ export function RunDetailPage() {
   const pending = counts?.pending ?? detail.data?.manifest?.rounds?.at(-1)?.pending ?? null;
   const duration = run
     ? projection.end?.durationMs
-      ?? (liveEnabled ? Math.max(0, now - run.startedAt) : run.durationMs ?? (run.finishedAt ? run.finishedAt - run.startedAt : null))
+      ?? (running ? Math.max(0, now - run.startedAt) : run.durationMs ?? (run.finishedAt ? run.finishedAt - run.startedAt : null))
     : null;
   const projectedRun: RunSummary | null = run
     ? {
@@ -87,7 +116,7 @@ export function RunDetailPage() {
         uncertain,
         rounds,
         candidates: counts?.candidates ?? run.candidates,
-        incomplete: projection.end ? projection.end.status === "incomplete" : run.incomplete,
+        incomplete: projection.end ? projection.end.status === "incomplete" : diedUnwritten ? true : run.incomplete,
         stoppedBecause: projection.end?.stoppedBecause ?? run.stoppedBecause,
         durationMs: projection.end?.durationMs ?? duration,
         totalTokens: projection.end?.usage?.totalTokens ?? run.totalTokens,
@@ -95,6 +124,11 @@ export function RunDetailPage() {
       }
     : null;
   const projectedDetail: RunDetail | null = detail.data && projectedRun ? { ...detail.data, run: projectedRun } : null;
+  // The dialog's draft opens on the standing the run stopped with. A run that stops again after a resumed segment has a new standing — more rounds and tokens spent, another suggestion — and a draft left from the stop before would be refused for it (dogfood F-329): a new standing is a new dialog.
+  const resumeStanding = detail.data?.resume;
+  const resumeStandingKey = resumeStanding
+    ? `${resumeStanding.roundsUsed}:${resumeStanding.tokensSpent}:${resumeStanding.stoppedBecause ?? ""}:${resumeStanding.looksLive ? 1 : 0}`
+    : "";
 
   const selectedSessionKey = useMemo(() => {
     if (!sessionParam) return null;
@@ -131,7 +165,6 @@ export function RunDetailPage() {
   // The headline follows the stage, not the narration: retry lines and
   // announcements ride `phase: "info"` and would otherwise read "In progress · info".
   const latestStage = stageProgress(live.events);
-  const running = execution === "running";
   const title = run.base
     ? `${shortSha(run.base, 8)}…${shortSha(run.head, 8)}`
     : `Snapshot ${shortSha(run.head, 10)}`;
@@ -142,7 +175,13 @@ export function RunDetailPage() {
       ? (coverage.data.summary.hunksTotal > 0 ? Math.round((coverage.data.summary.hunksCovered / coverage.data.summary.hunksTotal) * 100) : null)
       : (coverage.data.summary.filesInScope > 0 ? Math.round((coverage.data.summary.filesReviewed / coverage.data.summary.filesInScope) * 100) : null)
     : null;
-  const connectionNote = running && live.connection !== "open" && live.connection !== "connecting";
+  // What a ceiling kept from every session: a complete run whose coverage pass was refused (ADR 0029).
+  const unreadDiff = coverage.data?.available && coverage.data.mode === "change" && coverage.data.summary.hunksTotal > 0
+    ? `${coverage.data.summary.hunksTotal - coverage.data.summary.hunksCovered} of ${coverage.data.summary.hunksTotal} diff hunks`
+    : null;
+  // A connected stream on a run that is not executing is a watch for its resume, not a live review: the server replays the ended segment and says ready.
+  const connection = live.connection === "open" && !running ? "watching" : live.connection;
+  const connectionNote = running && connection !== "open" && connection !== "connecting";
   const phaseLabel = projection.end
     ? projection.end.status === "completed" ? "Review finished" : `Review ${projection.end.status}`
     : projection.phase === "done" ? "Review finished"
@@ -173,7 +212,7 @@ export function RunDetailPage() {
         }
         actions={
           <Space>
-            {liveEnabled && <ConnectionIndicator status={live.connection} />}
+            {liveEnabled && <ConnectionIndicator status={connection} />}
             <Tooltip title="Refresh run, coverage and project state"><Button icon={<ReloadOutlined />} loading={detail.loading} onClick={refreshAll} aria-label="Refresh run" /></Tooltip>
             <CopyButton text={window.location.href} label="Copy link" icon={<LinkOutlined />} />
           </Space>
@@ -228,8 +267,63 @@ export function RunDetailPage() {
       )}
       {detail.error && <Alert type="warning" showIcon style={{ marginBottom: 12 }} title="Background refresh failed" description={<span>{detail.error} <button type="button" className="wf-text-action" onClick={detail.reload}>Retry</button></span>} />}
       {!run.transcriptsAvailable && <Alert type="info" showIcon style={{ marginBottom: 12 }} title="Transcripts were not captured for this run" description="Run metadata, findings, and coverage remain available." />}
-      {projection.end?.status === "incomplete" && (
-        <Alert type="warning" showIcon style={{ marginBottom: 12 }} title="This review stopped before completion" description={`Stop reason: ${projection.end.stoppedBecause || "not recorded"}. Confirmed findings remain valid; pending candidates and unread coverage are not a clean result.`} />
+      {/* A failed run is resumable too when it left work (its checkpoint says so), and is never a complete one with a refused coverage pass: which of the two a resumable run is comes from the server (`resume.complete`, the row's own status), not from the page's `incomplete`, which a failed run without a transcript manifest reads as false (dogfood F-327). */}
+      {!running && (projectedRun.incomplete || execution === "failed" || deadProcess) && (
+        <Alert
+          type="warning"
+          showIcon
+          style={{ marginBottom: 12 }}
+          title="This review stopped before completion"
+          description={
+            <Space orientation="vertical" size={4}>
+              <span>{`Stop reason: ${projectedRun.stoppedBecause || "not recorded"}. Confirmed findings remain valid; pending candidates and unread coverage are not a clean result.`}</span>
+              {deadProcess && <span>The process running it is gone: it stopped without an end, and its heartbeat is stale.</span>}
+              {detail.data.resume && (detail.data.resume.resumable ? (
+                <>
+                  <Space size={8} wrap>
+                    <Button size="small" type="primary" onClick={() => setResumeOpen(true)}>Resume…</Button>
+                    <span>Continue this run from its checkpoint under its own id — the dialog builds the command to run in a terminal.</span>
+                  </Space>
+                  {connection === "watching" && (
+                    <span className="pir-muted">This page is watching for it: it follows the run as soon as its command continues it on this server.</span>
+                  )}
+                </>
+              ) : (
+                <span>This run cannot be resumed: {detail.data.resume.reason}.</span>
+              ))}
+            </Space>
+          }
+        />
+      )}
+      {!running && detail.data.resume?.complete === true && (
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 12 }}
+          title="Diff of this change reached no session"
+          description={
+            <Space orientation="vertical" size={4}>
+              <span>{`The review is complete and its findings stand, but a ceiling refused the coverage pass for ${unreadDiff ?? "part of the diff"}. A resume reads the rest under the run's own id.`}</span>
+              <Space size={8} wrap>
+                <Button size="small" onClick={() => setResumeOpen(true)}>Resume…</Button>
+                <span>The dialog builds the command with the ceiling raised.</span>
+              </Space>
+              {connection === "watching" && (
+                <span className="pir-muted">This page is watching for it: it follows the run as soon as its command continues it on this server.</span>
+              )}
+            </Space>
+          }
+        />
+      )}
+      {detail.data.resume?.resumable && (
+        <ResumeDialog
+          key={resumeStandingKey}
+          open={resumeOpen}
+          onClose={() => setResumeOpen(false)}
+          runId={runId}
+          resume={detail.data.resume}
+          complete={detail.data.resume.complete === true}
+        />
       )}
       <SliceFailuresAlert detail={projectedDetail} rounds={projection.rounds} />
 
@@ -246,7 +340,7 @@ export function RunDetailPage() {
                 coverage={coverage.data}
                 events={live.events}
                 execution={execution}
-                connection={live.connection}
+                connection={connection}
                 pendingCount={pending}
                 onOpenTab={openTab}
                 onOpenFinding={openFinding}

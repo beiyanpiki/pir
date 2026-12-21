@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { LiveRegistry } from "../../dist/server/live-registry.js";
-import { emitRunEventForTest } from "../../dist/observability/run-events.js";
+import { createRunEventSink, emitRunEventForTest } from "../../dist/observability/run-events.js";
 
 // Budget and grace behavior of the live buffer (F-18 regression): the caps
 // are constructor-configurable so these tests run in kilobytes and
@@ -383,6 +383,203 @@ test("a coverage pass session's mark reaches the live session state (ADR 0025)",
     const sessions = registry.snapshot("S").sessions;
     assert.deepEqual(sessions.map(({ coveragePass }) => coveragePass), [true, undefined]);
     assert.equal("coveragePass" in sessions[1], false, "a discovery session keeps its shape");
+  } finally {
+    registry.dispose();
+  }
+});
+
+// --- ADR 0029: a resumed segment under the run's own id ---
+
+test("a resumed segment resets the run's live state and continues its sequence", () => {
+  const registry = new LiveRegistry({ endedRunGraceMs: 60_000, pruneIntervalMs: 60_000 });
+  const runId = "resumed-run";
+  try {
+    emitRunEventForTest(runStart(runId));
+    emitRunEventForTest(sessionStart(runId, "s1", "prompt"));
+    emitRunEventForTest(runEnd(runId));
+    const first = registry.snapshot(runId);
+    assert.equal(first.end.status, "completed");
+    assert.equal(first.sessions.length, 1);
+    const lastSeq = first.events.at(-1).seq;
+
+    const delivered = [];
+    const { unsubscribe } = registry.subscribe(runId, (event) => delivered.push(event));
+    // The resumed segment starts its own sink: seq begins at 1 again.
+    emitRunEventForTest({ ...runStart(runId), seq: 1 });
+    emitRunEventForTest({ ...sessionStart(runId, "s2", "prompt"), seq: 2 });
+
+    const resumed = registry.snapshot(runId);
+    assert.equal(resumed.end, null, "the run is running again: the ended record is not its state");
+    assert.equal(resumed.sessions.length, 1);
+    assert.equal(resumed.sessions[0].sessionId, "s2", "the previous segment's sessions are not carried into the new one");
+    assert.deepEqual(resumed.events.map((event) => event.seq), [lastSeq + 1, lastSeq + 2], "the new segment's sequence continues past the old one");
+    assert.deepEqual(delivered.map((event) => event.seq), [lastSeq + 1, lastSeq + 2], "live delivery speaks the same shifted sequence as replay");
+    assert.equal(registry.activeRuns().some((run) => run.runId === runId), true, "the run is listed as active again");
+    unsubscribe();
+  } finally {
+    registry.dispose();
+  }
+});
+
+test("a resumed segment continues its sequence past an ended segment the grace has already evicted (ADR 0029, dogfood F-325)", async () => {
+  const registry = new LiveRegistry({ endedRunGraceMs: 20, pruneIntervalMs: 10 });
+  const runId = "resumed-after-eviction";
+  try {
+    // The segment that ended, and a page that folded it and is still open on the run.
+    const delivered = [];
+    const { unsubscribe } = registry.subscribe(runId, (event) => delivered.push(event));
+    emitRunEventForTest(runStart(runId));
+    emitRunEventForTest(sessionStart(runId, "s1", "prompt"));
+    emitRunEventForTest(runEnd(runId));
+    const lastSeq = delivered.at(-1).seq;
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    assert.equal(registry.has(runId), false, "the ended segment's buffer is gone with the grace");
+
+    // The segment that continues the run starts its own sink: seq begins at 1 again.
+    emitRunEventForTest({ ...runStart(runId), seq: 1 });
+    emitRunEventForTest({ ...sessionStart(runId, "s2", "prompt"), seq: 2 });
+
+    assert.deepEqual(delivered.slice(3).map((event) => event.seq), [lastSeq + 1, lastSeq + 2], "it lands past what the page folded — not at 1 and 2, which the page would drop as seen");
+    assert.deepEqual(registry.snapshot(runId).events.map((event) => event.seq), [lastSeq + 1, lastSeq + 2], "and the replay a later connection gets says the same");
+    unsubscribe();
+  } finally {
+    registry.dispose();
+  }
+});
+
+test("a resumed segment continues past the seq its segment reached once the budget has dropped the event that carried it (ADR 0029, dogfood F-399)", () => {
+  const registry = new LiveRegistry({ maxBufferedChars: 500, endedRunGraceMs: 60_000, pruneIntervalMs: 60_000 });
+  const runId = "resumed-after-budget";
+  try {
+    // A page folded the run up to its last delta, and the run is still held:
+    // no run-end reached this process.
+    const delivered = [];
+    const { unsubscribe } = registry.subscribe(runId, (event) => delivered.push(event));
+    const now = Date.now();
+    emitRunEventForTest(runStart(runId, now));
+    emitRunEventForTest(sessionStart(runId, "s1", "x".repeat(300), now));
+    emitRunEventForTest(delta(runId, "s1", "d".repeat(200), now));
+    const lastSeq = delivered.at(-1).seq;
+
+    // Another run overflows the budget: the delta goes first, then the rest
+    // from the front — the buffer no longer reaches the segment's last seq.
+    emitRunEventForTest(runStart("other", now + 100));
+    emitRunEventForTest(sessionStart("other", "s2", "y".repeat(400), now + 100));
+    assert.deepEqual(registry.snapshot(runId).events, [], "nothing left of what the page folded");
+    assert.equal(registry.has(runId), true, "the run itself is still held");
+
+    // The segment that continues the run starts its own sink: seq begins at 1 again.
+    emitRunEventForTest({ ...runStart(runId), seq: 1 });
+    emitRunEventForTest({ ...sessionStart(runId, "s2", "prompt"), seq: 2 });
+
+    assert.deepEqual(delivered.slice(3).map((event) => event.seq), [lastSeq + 1, lastSeq + 2], "it lands past what the page folded — not at 1 and 2, which the page would drop as seen");
+    assert.deepEqual(registry.snapshot(runId).events.map((event) => event.seq), [lastSeq + 1, lastSeq + 2], "and the replay a later connection gets says the same");
+    assert.equal("lastSeq" in registry.snapshot(runId), false, "the base is the server's own bookkeeping: a client's view does not carry it");
+    unsubscribe();
+  } finally {
+    registry.dispose();
+  }
+});
+
+test("the base of a run still held is not the one the cap evicts — a resumed segment goes on landing past what its pages folded (ADR 0029, dogfood F-435)", () => {
+  // A budget one prompt overflows: each ended run is dropped as the next one's prompt arrives, and its base remembered.
+  const registry = new LiveRegistry({ maxBufferedChars: 10, endedRunGraceMs: 60_000, pruneIntervalMs: 60_000 });
+  const runId = "resumed-under-the-cap";
+  try {
+    const delivered = [];
+    const { unsubscribe } = registry.subscribe(runId, (event) => delivered.push(event));
+    emitRunEventForTest(runStart(runId));
+    emitRunEventForTest(sessionStart(runId, "s1", "x".repeat(20)));
+    emitRunEventForTest(runEnd(runId));
+    const endedSeq = delivered.at(-1).seq;
+    // The segment that continues the run is running: its base is seated with its `run-start`.
+    emitRunEventForTest({ ...runStart(runId), seq: 1 });
+    assert.equal(delivered.at(-1).seq, endedSeq + 1);
+
+    // Then as many other runs end as the registry keeps bases for.
+    for (let index = 0; index < 4_100; index += 1) {
+      emitRunEventForTest(runStart(`other-${index}`));
+      emitRunEventForTest(sessionStart(`other-${index}`, "s", "y".repeat(20)));
+      emitRunEventForTest(runEnd(`other-${index}`));
+    }
+    assert.equal(registry.has(runId), true, "the resumed segment is still running, and still held");
+
+    // Its next event still lands past what its pages folded.
+    emitRunEventForTest({ ...delta(runId, "s1", "after"), seq: 2 });
+    assert.equal(delivered.at(-1).seq, endedSeq + 2, "shifted by a base that stayed");
+    unsubscribe();
+  } finally {
+    registry.dispose();
+  }
+});
+
+test("a subscriber hears the event as the buffer stored it when the same emit drops its run — the shift is not read again from the base the drop moved (ADR 0029, dogfood F-463)", () => {
+  const registry = new LiveRegistry({ endedRunGraceMs: 60_000, pruneIntervalMs: 60_000 });
+  const runId = "ended-over-the-cap";
+  try {
+    // As many other runs held as the registry tracks: when this one ends, the prune that follows the end drops it — and writes its highest seq as its base.
+    for (let index = 0; index < 8; index += 1) emitRunEventForTest(runStart(`held-${index}`));
+    const delivered = [];
+    const { unsubscribe } = registry.subscribe(runId, (event) => delivered.push(event));
+    emitRunEventForTest(runStart(runId));
+    emitRunEventForTest(sessionStart(runId, "s1", "x"));
+    const end = runEnd(runId);
+    emitRunEventForTest(end);
+    assert.equal(registry.has(runId), false, "dropped as it ended: nine runs were held, eight are kept");
+    assert.equal(delivered.at(-1).seq, end.seq, "delivered at the seq it was stored with, not shifted again by the base its own drop wrote");
+    // The segment that continues the run lands past it — for the page that heard the end, as for a connection opened after it.
+    emitRunEventForTest({ ...runStart(runId), seq: 1 });
+    assert.equal(delivered.at(-1).seq, end.seq + 1);
+    unsubscribe();
+  } finally {
+    registry.dispose();
+  }
+});
+
+test("a run the registry does not hold: has() says so, and a subscriber hears the segment that starts it", () => {
+  const registry = new LiveRegistry({ endedRunGraceMs: 60_000, pruneIntervalMs: 60_000 });
+  const runId = "stopped-run";
+  try {
+    assert.equal(registry.has(runId), false);
+    const delivered = [];
+    const { replay, unsubscribe } = registry.subscribe(runId, (event) => delivered.push(event));
+    assert.deepEqual(replay, [], "nothing to replay for a run this process never saw");
+    emitRunEventForTest(runStart(runId));
+    assert.equal(registry.has(runId), true);
+    assert.deepEqual(delivered.map((event) => event.kind), ["run-start"], "a subscriber is told of the first event: nothing is lost between subscribing and the start");
+    unsubscribe();
+    emitRunEventForTest(runEnd(runId));
+    assert.equal(registry.has(runId), true, "an ended run stays held — replayable — through its grace");
+  } finally {
+    registry.dispose();
+  }
+});
+
+test("a resumed segment reaches a subscriber past the ended segment's sequence, whatever its sink narrates before the start (ADR 0029)", () => {
+  const registry = new LiveRegistry({ endedRunGraceMs: 60_000, pruneIntervalMs: 60_000 });
+  const runId = "resumed-with-narration";
+  const counts = { rounds: 1, candidates: 1, confirmed: 0, rejected: 0, uncertain: 0, pending: 1 };
+  try {
+    const first = createRunEventSink(runId, "p");
+    first.runStarted({ mode: "change", base: null, head: "h", model: null });
+    first.progress({ phase: "round-end", round: 1, message: "round 1" });
+    first.runEnded({ status: "incomplete", stoppedBecause: "max rounds reached (1)", durationMs: 5, counts, findings: [] });
+    const lastSeq = registry.snapshot(runId).events.at(-1).seq;
+
+    const delivered = [];
+    const { replay, unsubscribe } = registry.subscribe(runId, (event) => delivered.push(event));
+    assert.deepEqual(replay.map((event) => event.seq), [1, 2, 3], "the ended segment is replayed as it happened");
+
+    // The resumed segment's sink, used the way the supervisor uses it: narration first, the start once the run is reopened.
+    const second = createRunEventSink(runId, "p");
+    second.progress({ phase: "info", message: "transcripts: /state/transcripts/" + runId });
+    second.runStarted({ mode: "change", base: null, head: "h", model: null });
+    second.progress({ phase: "round-start", round: 2, message: "review round 2 (pending verification)" });
+
+    assert.deepEqual(delivered.map((event) => `${event.kind}#${event.seq}`), [`run-start#${lastSeq + 1}`, `progress#${lastSeq + 2}`, `progress#${lastSeq + 3}`], "every event of the resumed segment lands past what the subscriber already folded — none is dropped as seen");
+    assert.equal(delivered[1].message, "transcripts: /state/transcripts/" + runId, "the line narrated before the start follows the start");
+    assert.equal(registry.snapshot(runId).end, null, "the run is running again");
+    unsubscribe();
   } finally {
     registry.dispose();
   }

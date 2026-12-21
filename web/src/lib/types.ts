@@ -243,7 +243,49 @@ export interface RunDetail {
   manifest: RunManifest | null;
   sessions: SessionRef[];
   transcriptsAvailable: boolean;
+  /** The run's standing for a resume, from its checkpoint (ADR 0029); null for a run written before checkpoints existed. */
+  resume: RunResumeView | null;
   live?: LiveRunMeta;
+}
+
+/** Mirrors src/core/run-checkpoint.ts's RunLimits: the stop policy a resume inherits. */
+export interface RunResumeLimits {
+  maxRounds: number | null;
+  maxTokens: number | null;
+  maxWallClockMs: number | null;
+  maxFindings: number | null;
+  maxVerificationsPerRound: number;
+  verifyConcurrency: number;
+  minConfidence: number;
+}
+
+/** Mirrors src/core/resume.ts's ResumeOverrides: the limits a resume may raise. */
+export interface RunResumeSuggested {
+  maxRounds?: number;
+  maxTokens?: number | null;
+  maxFindings?: number | null;
+  maxVerificationsPerRound?: number;
+  verifyConcurrency?: number;
+  minConfidence?: number;
+}
+
+/** Mirrors src/server/web-store.ts's RunResumeView: read-only standing the Resume dialog builds a command from. */
+export interface RunResumeView {
+  resumable: boolean;
+  reason: string | null;
+  /** The run stands complete and is resumable all the same — a ceiling refused its coverage pass for diff no session read; the resume reads the rest. */
+  complete: boolean;
+  stoppedBecause: string | null;
+  roundsUsed: number;
+  tokensSpent: number;
+  usageComplete: boolean;
+  pendingCandidates: number;
+  limits: RunResumeLimits | null;
+  suggested: RunResumeSuggested;
+  looksLive: boolean;
+  /** The run started with an explicit `--rule` / a user background: kept as a hash, so the command must repeat the flag. */
+  needsRule: boolean;
+  needsBackground: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -309,6 +351,8 @@ export type RunEvent =
       findings: Array<{ displayId: string | null; title: string; severity: string; status: string }>;
     })
   | { kind: "ready"; runId: string | null }
+  /** The server holds no events for the run and keeps the stream open for a segment that continues it (`waitForResume=1`). */
+  | { kind: "waiting"; runId: string | null }
   | { kind: "unavailable"; runId: string | null };
 
 // ---------------------------------------------------------------------------

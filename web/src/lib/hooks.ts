@@ -95,17 +95,49 @@ export function useApi<T>(fetcher: (signal: AbortSignal) => Promise<T>, deps: un
   return { data, error, errorStatus, loading, stale: settledKey !== resourceKey, reload };
 }
 
-export type SseStatus = "idle" | "connecting" | "open" | "unavailable" | "closed" | "error" | "unauthorized";
+/** `watching`: the server holds no events for the run and keeps the stream open for a segment that continues it. */
+export type SseStatus = "idle" | "connecting" | "open" | "watching" | "unavailable" | "closed" | "error" | "unauthorized";
+
+export interface RunEventContext {
+  /**
+   * True for the frames a connection sends before its `ready` marker: the
+   * run's buffered history, not what happens now — except for the running
+   * segment such a replay can end inside, whose frames are live (see
+   * `useRunEvents`).
+   */
+  replay: boolean;
+}
+
+export interface RunEventOptions {
+  /** Ask the server to keep the stream open for a run it does not hold yet, instead of answering `unavailable`. */
+  waitForResume?: boolean;
+}
 
 /**
  * Server-sent events over fetch-streaming, with reconnect and no 401 retry
- * loop. The callback receives every replayed and live event; ordering and
- * run identity remain the caller's responsibility.
+ * loop. The callback receives every replayed and live event, told apart;
+ * ordering and run identity remain the caller's responsibility.
+ *
+ * `waitForResume` is read when a connection opens and is not a dependency: a
+ * stream asked to wait stays open through the segment it was waiting for —
+ * reopening it the moment the run is running again would trade a live stream
+ * for a replay. One turn does reopen it: a page that asked for no wait, opened
+ * while the run executed elsewhere and answered `unavailable` — which ends a
+ * connection for good — reads that the run stopped and asks to wait (dogfood
+ * F-436, F-437). Every such turn does, not the first alone: a page that
+ * watched a stopped run, then read it executing elsewhere and lost its
+ * stream, is answered `unavailable` on reconnecting and must ask again once
+ * it reads that the run stopped (dogfood F-464). A turn is counted in the
+ * render that makes it, not in an effect after it: a page opened on a stopped
+ * run asks in the render its record arrives, the same render that enables the
+ * stream, and a count taken one render late would reopen the stream that
+ * render had just opened — two connections, one aborted, for every such page.
  */
 export function useRunEvents(
   runId: string | null,
   enabled: boolean,
-  onEvent: (event: RunEvent) => void,
+  onEvent: (event: RunEvent, context: RunEventContext) => void,
+  options: RunEventOptions = {},
 ): SseStatus {
   const [status, setStatus] = useState<SseStatus>("idle");
   const onEventRef = useRef(onEvent);
@@ -114,6 +146,12 @@ export function useRunEvents(
   const location = useLocation();
   const locationRef = useRef(location);
   locationRef.current = location;
+  const waitForResumeRef = useRef(options.waitForResume === true);
+  waitForResumeRef.current = options.waitForResume === true;
+  const askedBefore = useRef(options.waitForResume === true);
+  const [waitTurns, setWaitTurns] = useState(options.waitForResume === true ? 1 : 0);
+  if (options.waitForResume === true && !askedBefore.current) setWaitTurns((turns) => turns + 1);
+  askedBefore.current = options.waitForResume === true;
 
   useEffect(() => {
     if (!enabled || runId === null) {
@@ -137,7 +175,8 @@ export function useRunEvents(
         setStatus("connecting");
         try {
           const token = getToken();
-          const response = await fetch(`/api/events?runId=${encodeURIComponent(runId)}`, {
+          const query = `runId=${encodeURIComponent(runId)}${waitForResumeRef.current ? "&waitForResume=1" : ""}`;
+          const response = await fetch(`/api/events?${query}`, {
             headers: token ? { authorization: `Bearer ${token}` } : {},
             signal: controller.signal,
           });
@@ -158,6 +197,29 @@ export function useRunEvents(
             .pipeThrough(new EventSourceParserStream())
             .getReader();
           attempts = 0;
+          let readySeen = false;
+          let watching = false;
+          // What one run's connection is opened with is held until the frame
+          // that says what it is. The registry replays the segment that ended,
+          // whose `run-start` is history — or, for a connection that opens
+          // after a resume began, the segment that is running now, whose
+          // `run-start` is the live one a page watching the run reopens on
+          // (ADR 0029; dogfood F-324). A trailing `run-start` no `run-end`
+          // follows is that second kind: from it on, the frames are live.
+          const held: RunEvent[] = [];
+          const release = (): void => {
+            let liveFrom = held.length;
+            for (let index = held.length - 1; index >= 0; index -= 1) {
+              const kind = held[index]!.kind;
+              if (kind === "run-end") break;
+              if (kind === "run-start") {
+                liveFrom = index;
+                break;
+              }
+            }
+            for (const [index, event] of held.entries()) onEventRef.current(event, { replay: index < liveFrom });
+            held.length = 0;
+          };
           for (;;) {
             const { done, value } = await reader.read();
             if (done) break;
@@ -168,15 +230,34 @@ export function useRunEvents(
             try {
               const event = JSON.parse(frame.data) as RunEvent;
               if (event.kind === "ready") {
+                readySeen = true;
+                watching = false;
                 setStatus("open");
-                onEventRef.current(event);
+                release();
+                onEventRef.current(event, { replay: false });
+              } else if (event.kind === "waiting") {
+                readySeen = true;
+                watching = true;
+                setStatus("watching");
+                release();
+                onEventRef.current(event, { replay: false });
               } else if (event.kind === "unavailable") {
                 setStatus("unavailable");
-                onEventRef.current(event);
+                release();
+                onEventRef.current(event, { replay: false });
                 await reader.cancel();
                 return;
+              } else if (!readySeen && runId !== null) {
+                held.push(event);
               } else {
-                onEventRef.current(event);
+                // A segment that began before the server could say it was
+                // waiting is already live.
+                if (watching) {
+                  watching = false;
+                  readySeen = true;
+                  setStatus("open");
+                }
+                onEventRef.current(event, { replay: !readySeen });
               }
             } catch {
               // Ignore malformed frames; the next event resynchronizes.
@@ -200,7 +281,7 @@ export function useRunEvents(
       active = false;
       controller.abort();
     };
-  }, [runId, enabled, navigate]);
+  }, [runId, enabled, navigate, waitTurns]);
 
   return status;
 }

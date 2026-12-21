@@ -1164,7 +1164,8 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
   // path, so a process that dies loses at most the round it was in.
   const identity = captureRunIdentity({
     mode: "change", base, head, model: options.model, verifierModel: options.verifierModel, plugins: languagePacks.active,
-    projectRulesHash: manifestProjectRules?.hash ?? null, backgroundSha256: background?.sha256 ?? null,
+    projectRulesHash: manifestProjectRules?.hash ?? null, ruleFlag: manifestProjectRules?.layers.some((layer) => layer.layer === "flag") ?? false,
+    backgroundSha256: background?.sha256 ?? null,
   });
   const limits: RunLimits = {
     maxRounds, maxTokens, maxWallClockMs: maxWallClockMs ?? null, maxFindings,
@@ -1620,8 +1621,10 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
       // A failed run can be resumed when there is work to pick up — a session that failed is no verdict on the change, and the checkpoint holds what the next round needs — and is written not resumable when there is none, so `latest` passes it over to a run it can continue (dogfood F-289).
       saveCheckpoint(resumableNow(), failureMessage, failureRows);
     }, { immediate: true });
+    // The event says what the manifest beside it says: the run's duration and
+    // spend, segments together (dogfood F-296).
     sink.runEnded({
-      status: "failed", stoppedBecause: failureMessage, durationMs: budget.elapsedMs,
+      status: "failed", stoppedBecause: failureMessage, durationMs: budget.totalDurationMs,
       ...(budget.usage ? { usage: budget.usage } : {}),
       counts: runCounts(state), findings: summarizeFindings([...state.verified, ...state.pending]),
     });
@@ -1688,7 +1691,9 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
   sink.runEnded({
     status: incomplete ? "incomplete" : "completed",
     stoppedBecause: state.stoppedBecause ?? "completed",
-    durationMs: budget.elapsedMs,
+    // The run's duration, segments together — the number the manifest and the
+    // outcome carry, beside a usage and counts that are cumulative too.
+    durationMs: budget.totalDurationMs,
     ...(budget.usage ? { usage: budget.usage } : {}),
     counts: runCounts(state),
     findings: summarizeFindings([...persisted, ...pendingFindings]),

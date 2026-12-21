@@ -15,6 +15,8 @@ const liveDetail = {
 
 let streams;
 let sseServer;
+/** Frames a connection is opened with, when a test sets them; else the server's own answer. */
+let opening;
 let sseOrigin;
 
 function frame(payload) {
@@ -28,12 +30,19 @@ function send(index, payload) {
 
 test.beforeEach(async ({ page }) => {
   streams = [];
+  opening = null;
   sseServer = createServer((request, response) => {
     response.setHeader("access-control-allow-origin", "*");
     response.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
     response.flushHeaders();
     streams.push(response);
-    response.write(frame({ kind: "ready", runId: liveRun }));
+    if (opening) {
+      for (const payload of opening) response.write(frame(payload));
+      return;
+    }
+    // As pir serve answers: a stream asked to wait for a run it does not hold hears `waiting`, any other `ready`.
+    const waiting = new URL(request.url, "http://fixture").searchParams.get("waitForResume") === "1";
+    response.write(frame({ kind: waiting ? "waiting" : "ready", runId: liveRun }));
   });
   await new Promise((resolve) => sseServer.listen(0, "127.0.0.1", resolve));
   sseOrigin = `http://127.0.0.1:${sseServer.address().port}`;
@@ -192,4 +201,363 @@ test("an info progress line does not replace the stage headline", async ({ page 
   // The retry line is narration: it shows in the summary and Recent activity, never the headline.
   await expect(page.getByText("retry 1 of 5 in 10s").first()).toBeVisible();
   await expect(page.getByRole("heading", { name: "In progress · info" })).toHaveCount(0);
+});
+
+// --- ADR 0029: a page opened on a stopped run follows the segment that continues it ---
+
+const stoppedStanding = {
+  resumable: true, mode: "change", reason: null, complete: false, stoppedBecause: "max rounds reached (1)", roundsUsed: 1, tokensSpent: 5000,
+  usageComplete: true, pendingCandidates: 1, looksLive: false, needsRule: false, needsBackground: false,
+  limits: { maxRounds: 1, maxTokens: null, maxWallClockMs: null, maxFindings: 10, maxVerificationsPerRound: 8, verifyConcurrency: 1, minConfidence: 0 },
+  suggested: { maxRounds: 2 },
+};
+const roundOne = { round: 1, candidates: 1, fresh: 1, confirmed: 0, rejected: 0, uncertain: 0, pending: 1, summary: "round 1", reviewerRan: true };
+const liveRunStart = (seq) => ({ kind: "run-start", seq, ts: Date.now(), runId: liveRun, projectId: projectA, mode: "change", base: "c".repeat(40), head: "d".repeat(40), model: "fixture/model" });
+const liveRunEnd = (seq) => ({ kind: "run-end", seq, ts: Date.now(), runId: liveRun, projectId: projectA, status: "completed", stoppedBecause: "reviewer signaled completion", durationMs: 12000, counts: { rounds: 2, candidates: 1, confirmed: 1, rejected: 0, uncertain: 0, pending: 0 }, findings: [] });
+
+/** What the server answers as the run goes: stopped, then reopened while the resumed segment runs, then complete. */
+function detailFor(phase) {
+  const base = {
+    findings: { items: [], total: 0 }, sessions: [], transcriptsAvailable: true, manifest: { rounds: [roundOne] },
+    run: run({ runId: liveRun, status: "incomplete", incomplete: true, stoppedBecause: "max rounds reached (1)", finishedAt: 9001, lastUpdatedAt: 9001, durationMs: 9000, runVerdict: null, confirmed: 0, rejected: 0, uncertain: 0 }),
+    resume: stoppedStanding, live: null,
+  };
+  if (phase === "running") {
+    return { ...base, run: { ...base.run, status: "running", finishedAt: null, durationMs: null, lastUpdatedAt: 20000 }, resume: { ...stoppedStanding, resumable: false, looksLive: true }, live: { runId: liveRun, projectId: projectA, mode: "change", base: "c".repeat(40), head: "d".repeat(40), model: null, startedAt: 1, lastEventAt: 20000, sessions: [], events: [], end: null } };
+  }
+  if (phase === "completed") {
+    return { ...base, run: { ...base.run, status: "completed", incomplete: false, stoppedBecause: "reviewer signaled completion", finishedAt: 21000, lastUpdatedAt: 21000, durationMs: 12000, runVerdict: "correct", rounds: 2, confirmed: 1 }, resume: { ...stoppedStanding, resumable: false, reason: "the run is complete — there is nothing to continue", stoppedBecause: "reviewer signaled completion", pendingCandidates: 0, suggested: {} } };
+  }
+  return base;
+}
+
+/** The run's REST answers follow `phase`; the event requests the page makes are collected. */
+async function stoppedRunPage(page, phaseRef) {
+  await page.route("**/api/runs/*/*", (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.split("/").length > 5) return route.fallback();
+    route.fulfill({ json: detailFor(phaseRef.phase) });
+  });
+  const eventRequests = [];
+  page.on("request", (request) => { const url = new URL(request.url()); if (url.pathname === "/api/events") eventRequests.push(url.search); });
+  await page.goto(`runs/${projectA}/${liveRun}?tab=overview`);
+  await expect(page.getByText("This review stopped before completion")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Review incomplete" })).toBeVisible();
+  await expect(page.getByText("Watching for a resume")).toBeVisible();
+  await expect(page.getByText("This page is watching for it")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Resume…" })).toBeVisible();
+  // A stopped run's duration is its recorded one, not a clock ticking from its start.
+  await expect(page.locator(".ant-descriptions-item").filter({ hasText: "Duration" }).first()).toContainText("9.0s");
+  return eventRequests;
+}
+
+/** The dialog's command runs on the server: the run reopens there, and the page follows it to its end. */
+async function resumeAndFollow(page, phaseRef, firstSeq) {
+  phaseRef.phase = "running";
+  send(0, liveRunStart(firstSeq));
+  send(0, { kind: "progress", seq: firstSeq + 1, ts: Date.now(), runId: liveRun, projectId: projectA, phase: "verify", round: 2, message: "Verifying F-102", roundInfo: { round: 2, candidates: 0, fresh: 0, confirmed: 0, rejected: 0, uncertain: 1, pending: 0, summary: "Verifying", reviewerRan: false } });
+  await expect(page.getByRole("heading", { name: "In progress · verify" })).toBeVisible();
+  await expect(page.getByText("Live", { exact: true }).first()).toBeVisible();
+  await expect(page.getByText("Watching for a resume")).toHaveCount(0);
+  await expect(page.getByText("This review stopped before completion")).toHaveCount(0);
+  await expect(page.locator(".ant-statistic").filter({ hasText: "Rounds" }).first()).toContainText("2");
+
+  phaseRef.phase = "completed";
+  send(0, liveRunEnd(firstSeq + 2));
+  await expect(page.getByRole("heading", { name: "Review finished" })).toBeVisible();
+  await expect(page.locator(".ant-statistic").filter({ hasText: "Confirmed" }).first()).toContainText("1");
+  await expect(page.locator(".ant-descriptions-item").filter({ hasText: "Duration" }).first()).toContainText("12.0s");
+  // The page stays usable as the record of the whole run, and no longer waits for anything.
+  await expect(page.getByText("Watching for a resume")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Resume…" })).toHaveCount(0);
+}
+
+test("a page opened on a stopped, resumable run watches for the segment that continues it, then follows it to its end", async ({ page }) => {
+  const phaseRef = { phase: "stopped" };
+  const eventRequests = await stoppedRunPage(page, phaseRef);
+  expect(eventRequests.some((search) => search.includes(`runId=${liveRun}`) && search.includes("waitForResume=1"))).toBe(true);
+  // One stream: the page reads the run's standing in the render that opens it.
+  await expect.poll(() => streams.length).toBe(1);
+  // The server holds no events for the run: the stream says it is waiting, and the resumed segment starts a sequence of its own.
+  await expect(page.getByText("Watching for a resume")).toBeVisible();
+  await resumeAndFollow(page, phaseRef, 1);
+});
+
+test("a stopped run whose ended segment is still replayed is watched the same way, and the resume lands past the replay", async ({ page }) => {
+  // Inside the registry's grace the server answers the waiting request with the ended segment and `ready`, not `waiting`.
+  opening = [
+    liveRunStart(1),
+    { kind: "progress", seq: 2, ts: 1, runId: liveRun, projectId: projectA, phase: "round-end", round: 1, message: "round 1", roundInfo: roundOne },
+    { kind: "run-end", seq: 3, ts: 2, runId: liveRun, projectId: projectA, status: "incomplete", stoppedBecause: "max rounds reached (1)", durationMs: 9000, counts: { rounds: 1, candidates: 1, confirmed: 0, rejected: 0, uncertain: 0, pending: 1 }, findings: [] },
+    { kind: "ready", runId: liveRun },
+  ];
+  const phaseRef = { phase: "stopped" };
+  await stoppedRunPage(page, phaseRef);
+  // A replayed start is history: the page still reads incomplete, and says it is watching, not live.
+  await expect(page.getByRole("heading", { name: "Review incomplete" })).toBeVisible();
+  await expect(page.getByText("Live", { exact: true })).toHaveCount(0);
+  // The resumed segment's sequence continues past the replay's last seq 3.
+  await resumeAndFollow(page, phaseRef, 4);
+});
+
+test("a page watching a stopped run whose stream drops before the resume began follows it all the same: the reconnection's replay of the running segment reopens the run (ADR 0029, dogfood F-324)", async ({ page }) => {
+  const phaseRef = { phase: "stopped" };
+  await stoppedRunPage(page, phaseRef);
+  // The stream drops while the run is still stopped, and the resume begins before the page reconnects: the server then answers the waiting request with the segment that is running and `ready`, not `waiting`.
+  opening = [
+    liveRunStart(1),
+    { kind: "progress", seq: 2, ts: Date.now(), runId: liveRun, projectId: projectA, phase: "verify", round: 2, message: "Verifying F-102", roundInfo: { round: 2, candidates: 0, fresh: 0, confirmed: 0, rejected: 0, uncertain: 1, pending: 0, summary: "Verifying", reviewerRan: false } },
+    { kind: "ready", runId: liveRun },
+  ];
+  phaseRef.phase = "running";
+  streams.filter((stream) => !stream.destroyed && !stream.writableEnded)[0].destroy();
+  // Replayed for what it is — the live segment's beginning — its start reopens the run; taken for history, the page would have stayed incomplete until the run's end.
+  await expect(page.getByRole("heading", { name: "In progress · verify" })).toBeVisible();
+  await expect(page.getByText("Live", { exact: true }).first()).toBeVisible();
+  await expect(page.getByText("Review incomplete")).toHaveCount(0);
+
+  phaseRef.phase = "completed";
+  send(0, liveRunEnd(3));
+  await expect(page.getByRole("heading", { name: "Review finished" })).toBeVisible();
+  await expect(page.locator(".ant-statistic").filter({ hasText: "Confirmed" }).first()).toContainText("1");
+  await expect(page.getByText("Watching for a resume")).toHaveCount(0);
+});
+
+test("a run still executing elsewhere is not said to be watched: its stream is not asked to wait for a resume (dogfood F-330)", async ({ page }) => {
+  // A run in flight writes a resumable checkpoint before its first round; one running in a terminal is not in this serve process's registry.
+  await page.route("**/api/runs/*/*", (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.split("/").length > 5) return route.fallback();
+    route.fulfill({ json: { ...liveDetail, resume: { ...stoppedStanding, looksLive: true } } });
+  });
+  const eventRequests = [];
+  page.on("request", (request) => { const url = new URL(request.url()); if (url.pathname === "/api/events") eventRequests.push(url.search); });
+  await page.goto(`runs/${projectA}/${liveRun}?tab=overview`);
+  await expect(page.getByRole("heading", { name: "Review in progress" })).toBeVisible();
+  await expect(page.getByText("Live", { exact: true }).first()).toBeVisible();
+  expect(eventRequests.some((search) => search.includes("waitForResume=1"))).toBe(false);
+  await expect(page.getByText("Watching for a resume")).toHaveCount(0);
+});
+
+test("a page that folded a run's segment, back on a serve process that has since restarted, follows the segment that continues the run: the waiting stream starts the sequence over (ADR 0029, dogfood F-358)", async ({ page }) => {
+  // The first process holds the ended segment: the page folds it, past seq 3.
+  opening = [
+    liveRunStart(1),
+    { kind: "progress", seq: 2, ts: 1, runId: liveRun, projectId: projectA, phase: "round-end", round: 1, message: "round 1", roundInfo: roundOne },
+    { kind: "run-end", seq: 3, ts: 2, runId: liveRun, projectId: projectA, status: "incomplete", stoppedBecause: "max rounds reached (1)", durationMs: 9000, counts: { rounds: 1, candidates: 1, confirmed: 0, rejected: 0, uncertain: 0, pending: 1 }, findings: [] },
+    { kind: "ready", runId: liveRun },
+  ];
+  const phaseRef = { phase: "stopped" };
+  await stoppedRunPage(page, phaseRef);
+  // The stream drops and comes back to a restarted process, which holds nothing for the run: it answers `waiting`.
+  opening = null;
+  streams.filter((stream) => !stream.destroyed && !stream.writableEnded)[0].destroy();
+  await expect.poll(() => streams.filter((stream) => !stream.destroyed && !stream.writableEnded).length).toBe(1);
+  await expect.poll(() => streams.length).toBe(2);
+  phaseRef.phase = "running";
+  // The resumed segment starts its own sequence in the new process — seq 1 and 2, numbers the page folded before the restart.
+  send(0, liveRunStart(1));
+  send(0, { kind: "progress", seq: 2, ts: Date.now(), runId: liveRun, projectId: projectA, phase: "verify", round: 2, message: "Verifying F-102", roundInfo: { round: 2, candidates: 0, fresh: 0, confirmed: 0, rejected: 0, uncertain: 1, pending: 0, summary: "Verifying", reviewerRan: false } });
+  await expect(page.getByRole("heading", { name: "In progress · verify" })).toBeVisible();
+  phaseRef.phase = "completed";
+  send(0, liveRunEnd(3));
+  await expect(page.getByRole("heading", { name: "Review finished" })).toBeVisible();
+});
+
+const endedSegment = (sessionId) => [
+  liveRunStart(1),
+  { kind: "session-start", seq: 2, ts: 1, runId: liveRun, projectId: projectA, sessionId, sessionKind: "reviewer", role: "code reviewer", model: "fixture/model", round: 1, prompt: "The ended segment's reviewer." },
+  { kind: "session-block", seq: 3, ts: 1, runId: liveRun, projectId: projectA, sessionId, block: { type: "text", text: "The ended segment's last words." } },
+  { kind: "run-end", seq: 4, ts: 2, runId: liveRun, projectId: projectA, status: "incomplete", stoppedBecause: "max rounds reached (1)", durationMs: 9000, counts: { rounds: 1, candidates: 1, confirmed: 0, rejected: 0, uncertain: 0, pending: 1 }, findings: [] },
+  { kind: "ready", runId: liveRun },
+];
+
+test("the timeline of a page that folded a run's segment is the resumed segment's own once the waiting stream starts the sequence over (ADR 0029, dogfood F-400)", async ({ page }) => {
+  // The first process holds the ended segment, with a session the page folds — its transcript too — past seq 4.
+  opening = endedSegment("old-reviewer");
+  const phaseRef = { phase: "stopped" };
+  await page.route("**/api/runs/*/*", (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.split("/").length > 5) return route.fallback();
+    route.fulfill({ json: detailFor(phaseRef.phase) });
+  });
+  await page.goto(`runs/${projectA}/${liveRun}?tab=workflow`);
+  await expect(page.locator(".wf-session")).toHaveCount(1);
+  await expect(page.locator(".wf-prompt")).toContainText("The ended segment's reviewer.");
+  await expect(page.locator(".wf-thread")).toContainText("The ended segment's last words.");
+
+  // The stream drops and comes back to a restarted process, which holds nothing for the run: it answers `waiting`.
+  opening = null;
+  streams.filter((stream) => !stream.destroyed && !stream.writableEnded)[0].destroy();
+  await expect.poll(() => streams.filter((stream) => !stream.destroyed && !stream.writableEnded).length).toBe(1);
+  await expect.poll(() => streams.length).toBe(2);
+  await expect(page.getByText("No review sessions recorded for this run")).toBeVisible();
+  phaseRef.phase = "running";
+  // The resumed segment starts its own sequence — seq 1 to 5, numbers the page folded before the restart.
+  send(0, liveRunStart(1));
+  send(0, { kind: "session-start", seq: 2, ts: Date.now(), runId: liveRun, projectId: projectA, sessionId: "new-reviewer", sessionKind: "reviewer", role: "code reviewer", model: "fixture/model", round: 2, prompt: "The resumed segment's reviewer." });
+  send(0, { kind: "session-block", seq: 3, ts: Date.now(), runId: liveRun, projectId: projectA, sessionId: "new-reviewer", block: { type: "toolCall", id: "new-call", name: "read_file", arguments: { path: "web/src/App.tsx" } } });
+  send(0, { kind: "session-tool-result", seq: 4, ts: Date.now(), runId: liveRun, projectId: projectA, sessionId: "new-reviewer", toolCallId: "new-call", name: "read_file", isError: false, result: "export const app = true", truncated: false });
+  // The rail lists the session either way — a recompute over the events. Its transcript comes from the fold, which started over with the segment.
+  await expect(page.locator(".wf-prompt")).toContainText("The resumed segment's reviewer.");
+  await expect(page.locator(".wf-prompt")).not.toContainText("The ended segment's reviewer.");
+  await expect(page.locator(".wf-tool-name")).toContainText("read_file");
+  // Past the cursor the page had before, the ended segment's session does not come back either.
+  send(0, { kind: "session-end", seq: 5, ts: Date.now(), runId: liveRun, projectId: projectA, sessionId: "new-reviewer", usage: { totalTokens: 100, cost: 0.01 } });
+  await expect(page.locator(".wf-end")).toContainText("Session complete");
+  await expect(page.locator(".wf-session")).toHaveCount(1);
+  await expect(page.locator(".wf-thread")).not.toContainText("The ended segment's last words.");
+});
+
+test("a run whose process died is watched like a stopped one, and follows the segment that resumes it (ADR 0029, dogfood F-401)", async ({ page }) => {
+  const phaseRef = { phase: "stopped" };
+  await page.route("**/api/runs/*/*", (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.split("/").length > 5) return route.fallback();
+    // Killed mid-round: nothing finalized the row, and no run-end reached a registry. Its checkpoint says resumable; its heartbeat is stale.
+    const stopped = detailFor("stopped");
+    route.fulfill({ json: phaseRef.phase === "stopped"
+      ? { ...stopped, run: { ...stopped.run, status: "running", incomplete: false, stoppedBecause: null, finishedAt: null, durationMs: null }, resume: { ...stoppedStanding, stoppedBecause: null } }
+      : detailFor(phaseRef.phase) });
+  });
+  const eventRequests = [];
+  page.on("request", (request) => { const url = new URL(request.url()); if (url.pathname === "/api/events") eventRequests.push(url.search); });
+  await page.goto(`runs/${projectA}/${liveRun}?tab=overview`);
+  await expect(page.getByRole("heading", { name: "Review incomplete" })).toBeVisible();
+  await expect(page.getByText("Review in progress")).toHaveCount(0);
+  await expect(page.getByText("This review stopped before completion")).toBeVisible();
+  await expect(page.getByText(/Stop reason: not recorded\. Confirmed findings remain valid/)).toBeVisible();
+  await expect(page.getByText(/The process running it is gone/)).toBeVisible();
+  await expect(page.getByText("Watching for a resume")).toBeVisible();
+  expect(eventRequests.some((search) => search.includes(`runId=${liveRun}`) && search.includes("waitForResume=1"))).toBe(true);
+  await resumeAndFollow(page, phaseRef, 1);
+});
+
+test("a page opened while the run executed elsewhere — answered `unavailable`, having asked to wait for nothing — watches once it reads that the run stopped: its stream is opened again for the wait (dogfood F-436, F-437)", async ({ page }) => {
+  // As pir serve answers a stream that asks for no wait on a run it does not hold: `unavailable`, and the stream ends.
+  await page.route("**/api/events?*", (route) => {
+    if (new URL(route.request().url()).searchParams.get("waitForResume") === "1") return route.fallback();
+    route.fulfill({ status: 200, contentType: "text/event-stream", body: frame({ kind: "unavailable", runId: liveRun }) });
+  });
+  const phaseRef = { phase: "running" };
+  await page.route("**/api/runs/*/*", (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.split("/").length > 5) return route.fallback();
+    // Executing in a terminal, its heartbeat fresh; then stopped, with work to continue.
+    route.fulfill({ json: phaseRef.phase === "running" ? { ...liveDetail, resume: { ...stoppedStanding, looksLive: true } } : detailFor("stopped") });
+  });
+  await page.goto(`runs/${projectA}/${liveRun}?tab=overview`);
+  await expect(page.getByRole("heading", { name: "Review in progress" })).toBeVisible();
+  await expect(page.getByText("Live unavailable")).toBeVisible();
+  await expect(page.getByText("Watching for a resume")).toHaveCount(0);
+
+  // The run stops in the terminal; the page reads its record again.
+  phaseRef.phase = "stopped";
+  await page.getByRole("button", { name: "Refresh run" }).click();
+  await expect(page.getByRole("heading", { name: "Review incomplete" })).toBeVisible();
+  await expect(page.getByText("Watching for a resume")).toBeVisible();
+  await expect(page.getByText("This page is watching for it")).toBeVisible();
+});
+
+test("a page that watched a stopped run, then read it executing elsewhere and lost its stream, watches again once it reads that the run stopped: every turn to waiting reopens the stream, not the first alone (dogfood F-464)", async ({ page }) => {
+  // As pir serve answers a stream that asks for no wait on a run it does not hold: `unavailable`, and the stream ends.
+  await page.route("**/api/events?*", (route) => {
+    if (new URL(route.request().url()).searchParams.get("waitForResume") === "1") return route.fallback();
+    route.fulfill({ status: 200, contentType: "text/event-stream", body: frame({ kind: "unavailable", runId: liveRun }) });
+  });
+  const phaseRef = { phase: "stopped" };
+  await page.route("**/api/runs/*/*", (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.split("/").length > 5) return route.fallback();
+    // Stopped, with work to continue; then executing in a terminal, its heartbeat fresh; then stopped again.
+    route.fulfill({ json: phaseRef.phase === "running" ? { ...liveDetail, resume: { ...stoppedStanding, looksLive: true } } : detailFor("stopped") });
+  });
+  const eventRequests = [];
+  page.on("request", (request) => { const url = new URL(request.url()); if (url.pathname === "/api/events") eventRequests.push(url.search); });
+  const refresh = async () => {
+    const read = page.waitForResponse((response) => new URL(response.url()).pathname === `/api/runs/${projectA}/${liveRun}`);
+    await page.getByRole("button", { name: "Refresh run" }).click();
+    await read;
+  };
+  await page.goto(`runs/${projectA}/${liveRun}?tab=overview`);
+  await expect(page.getByText("This page is watching for it")).toBeVisible();
+
+  // The run is continued from a terminal: the page reads it executing elsewhere, and its wait is over.
+  phaseRef.phase = "running";
+  await refresh();
+  // The stream drops; the reconnection asks for no wait now, and is answered `unavailable`, which ends it for good.
+  streams.filter((stream) => !stream.destroyed && !stream.writableEnded)[0].destroy();
+  await expect.poll(() => eventRequests.some((search) => !search.includes("waitForResume=1"))).toBe(true);
+  await expect(page.getByText("Live unavailable")).toBeVisible();
+
+  // The run stops again: the page reads it, and asks to wait — a second time.
+  phaseRef.phase = "stopped";
+  await refresh();
+  await expect(page.getByText("This page is watching for it")).toBeVisible();
+  await expect(page.getByText("Live unavailable")).toHaveCount(0);
+  expect(eventRequests.filter((search) => search.includes("waitForResume=1")).length).toBe(2);
+});
+
+test("a page that folded a run's segment, back on a serve process that has since restarted and already runs the segment that continues the run, follows it: a run-start newer than the folded end starts the sequence over (ADR 0029, dogfood F-466)", async ({ page }) => {
+  // The first process holds the ended segment: the page folds it, past seq 3.
+  opening = [
+    liveRunStart(1),
+    { kind: "progress", seq: 2, ts: 1, runId: liveRun, projectId: projectA, phase: "round-end", round: 1, message: "round 1", roundInfo: roundOne },
+    { kind: "run-end", seq: 3, ts: 2, runId: liveRun, projectId: projectA, status: "incomplete", stoppedBecause: "max rounds reached (1)", durationMs: 9000, counts: { rounds: 1, candidates: 1, confirmed: 0, rejected: 0, uncertain: 0, pending: 1 }, findings: [] },
+    { kind: "ready", runId: liveRun },
+  ];
+  const phaseRef = { phase: "stopped" };
+  await stoppedRunPage(page, phaseRef);
+  // The stream drops and comes back to a restarted process in which the resume has already begun: it holds the running segment — numbered from its own 1, having never seen the segment before — and answers with its replay and `ready`, not with `waiting`.
+  opening = [
+    liveRunStart(1),
+    { kind: "progress", seq: 2, ts: Date.now(), runId: liveRun, projectId: projectA, phase: "verify", round: 2, message: "Verifying F-102", roundInfo: { round: 2, candidates: 0, fresh: 0, confirmed: 0, rejected: 0, uncertain: 1, pending: 0, summary: "Verifying", reviewerRan: false } },
+    { kind: "ready", runId: liveRun },
+  ];
+  phaseRef.phase = "running";
+  streams.filter((stream) => !stream.destroyed && !stream.writableEnded)[0].destroy();
+  // Taken for a sequence the page had already passed, the segment would have stayed invisible: the page would have gone on showing the segment that ended.
+  await expect(page.getByRole("heading", { name: "In progress · verify" })).toBeVisible();
+  await expect(page.getByText("Review incomplete")).toHaveCount(0);
+  phaseRef.phase = "completed";
+  send(0, liveRunEnd(3));
+  await expect(page.getByRole("heading", { name: "Review finished" })).toBeVisible();
+});
+
+test("a page that folded a run's segment follows the segment that continues it in the same serve process: its sessions are its own, though the sink numbers them as the segment before did (ADR 0029, dogfood F-479)", async ({ page }) => {
+  // The process holds the ended segment, with a session the page folds — completed — past seq 5.
+  const shared = "reviewer-1-abcdef01";
+  opening = [
+    liveRunStart(1),
+    { kind: "session-start", seq: 2, ts: 1, runId: liveRun, projectId: projectA, sessionId: shared, sessionKind: "reviewer", role: "code reviewer", model: "fixture/model", round: 1, prompt: "The ended segment's reviewer." },
+    { kind: "session-block", seq: 3, ts: 1, runId: liveRun, projectId: projectA, sessionId: shared, block: { type: "text", text: "The ended segment's last words." } },
+    { kind: "session-end", seq: 4, ts: 1, runId: liveRun, projectId: projectA, sessionId: shared, usage: { totalTokens: 100, cost: 0.01 } },
+    { kind: "run-end", seq: 5, ts: 2, runId: liveRun, projectId: projectA, status: "incomplete", stoppedBecause: "max rounds reached (1)", durationMs: 9000, counts: { rounds: 1, candidates: 1, confirmed: 0, rejected: 0, uncertain: 0, pending: 1 }, findings: [] },
+    { kind: "ready", runId: liveRun },
+  ];
+  const phaseRef = { phase: "stopped" };
+  await page.route("**/api/runs/*/*", (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.split("/").length > 5) return route.fallback();
+    route.fulfill({ json: detailFor(phaseRef.phase) });
+  });
+  await page.goto(`runs/${projectA}/${liveRun}?tab=workflow`);
+  await expect(page.locator(".wf-session")).toHaveCount(1);
+  await expect(page.locator(".wf-prompt")).toContainText("The ended segment's reviewer.");
+  await expect(page.locator(".wf-end")).toContainText("Session complete");
+  // The resume runs in this process: its segment lands past the folded seq on the open stream, and its sink numbers its first reviewer as the segment before numbered its.
+  phaseRef.phase = "running";
+  send(0, liveRunStart(6));
+  send(0, { kind: "session-start", seq: 7, ts: Date.now(), runId: liveRun, projectId: projectA, sessionId: shared, sessionKind: "reviewer", role: "code reviewer", model: "fixture/model", round: 2, prompt: "The resumed segment's reviewer." });
+  send(0, { kind: "session-block", seq: 8, ts: Date.now(), runId: liveRun, projectId: projectA, sessionId: shared, block: { type: "text", text: "The resumed segment's first words." } });
+  // One session, the resumed segment's own: the ended segment's — completed, with its own prompt — is neither merged into it nor left beside it.
+  await expect(page.locator(".wf-session")).toHaveCount(1);
+  await expect(page.locator(".wf-prompt")).toContainText("The resumed segment's reviewer.");
+  await expect(page.locator(".wf-prompt")).not.toContainText("The ended segment's reviewer.");
+  await expect(page.locator(".wf-thread")).toContainText("The resumed segment's first words.");
+  await expect(page.locator(".wf-thread")).not.toContainText("The ended segment's last words.");
+  // Running, not completed: the ended segment's end is not this session's.
+  await expect(page.locator(".wf-end")).toContainText("Session running");
+  send(0, { kind: "session-end", seq: 9, ts: Date.now(), runId: liveRun, projectId: projectA, sessionId: shared, usage: { totalTokens: 100, cost: 0.01 } });
+  await expect(page.locator(".wf-end")).toContainText("Session complete");
 });

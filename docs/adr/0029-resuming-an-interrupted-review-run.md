@@ -62,7 +62,7 @@ which part came from which.
 | model, verifier model | the spec after the flag > `PIR_MODEL` > pi settings precedence | refused |
 | thinking level | pi's startup setting | refused |
 | language packs | `name@version:activation` | refused |
-| project rules | the canonical hash of what applied | refused |
+| project rules | the canonical hash of what applied, and whether an explicit `--rule` was among it | refused |
 | user background | the sha256 of the sanitised text | refused |
 | pir build | the version and a digest of `dist/**/*.js` | reported, never refused |
 
@@ -92,7 +92,11 @@ next rounds on another. That resume is refused, naming the model and the
 way out, which is the shell's: unset it (dogfood F-381). So a resume
 needs no flags but the ones it raises and the
 two it cannot inherit, the project rules and the background, which the
-command it prints repeats (decision 7).
+command it prints repeats (decision 7). An explicit `--rule` is the one
+input a resume cannot resolve again by itself — the repository's and the
+user's own rule files are found again where they were — so the identity
+records that the run was given one (`ruleFlag`), and only then does a
+resume ask for the same file again.
 
 **3. Limits are cumulative, and what a resume does not raise it inherits.**
 The rounds and tokens a run already spent count against the `--max-rounds`
@@ -221,8 +225,63 @@ the run, and needs the same pir version to read the checkpoint.
 **9. The web tier stays read-only.** It is GET-only by construction — every
 `/api` route is a read, so the web tier can never start a review
 (`src/server/web.ts`). Its part in a resume is to show a stopped run's
-standing and offer the command that continues it; that entry is its own PR
-and changes no endpoint.
+standing and offer the command that continues it: the run detail's `resume`
+field reads the checkpoint (`resumable`, why not, what the run carries
+over, the limits it ran under and the limits suggested), and the Run detail
+page's Resume… dialog builds `pir find --resume` from it — asking for an
+explicit `--rule` or `--background` the run started with, which decision 2
+keeps as a hash — for this checkout or for this server, without changing an
+endpoint's method or starting anything. Not for this server where the draft
+names a file on the operator's machine (`--rule`, `--background-file`), which
+the CLI will not forward: there the dialog offers the local command and says
+why. `resume.complete` says of a
+resumable run that it stands complete with diff no session read, read from
+the row's own status: a failed run without a transcript manifest reads as
+not incomplete from a page's side, and is neither complete nor a refused
+coverage pass.
+
+The live view follows. A resumed segment's `run-start` resets the live
+registry's state for the run and shifts the segment's events past the previous
+sequence, and a page open on the run reopens it in its projection — rounds
+kept, the ended record cleared. A page opened while the run lay stopped would
+learn nothing from a stream that closes at once: its request asks the events
+stream to wait (`waitForResume=1`), the server answers `waiting` instead of
+`unavailable` and holds the stream for the segment that continues the run in
+its process, and the page goes live from that segment's first event — its
+timeline too: the sessions fold starts over with the cursor, or it would drop
+the segment's `session-start` frames as already seen and show the sessions of
+the segment before (dogfood F-400). The page asks to wait for a run that
+stopped, not one executing elsewhere — a checkpoint says resumable from the
+moment it is first written — so a review running in a terminal is still
+reported as not connected, not as watched. Liveness is the heartbeat's to say,
+not the row's alone: a `running` row over a stale heartbeat is a process that
+died mid-round, which finalizes nothing, and the page reads that run as
+stopped — incomplete, Resume… offered, watched for its resume — until a stream
+delivers its events again, which are the segment that resumes it whatever the
+snapshot taken before it said (dogfood F-401). A page opened while the run
+executed elsewhere asks for no wait, and is answered `unavailable`, which
+ends its stream for good; when it reads that the run stopped it asks to
+wait, and the stream is opened again for that — the one turn that reopens
+a stream, the other, the wait ending because the segment it waited for
+began, being the live one (dogfood F-436, F-437). A `run-start` that is a
+connection's replay of the segment that ended is history and reopens nothing;
+a connection that opens, or reopens, after a resume began is answered with the
+segment that is running now, and from its `run-start` on those frames are
+live: the page reopens on them and follows the run across a dropped
+connection. A segment's first event is its `run-start` — the sink holds what
+is narrated before it — so a resumed segment's events are shifted past the
+segment before them whole, and a refused resume emits nothing. The shift
+outlives the registry's buffer: a run's sequence base is kept past the grace
+that evicts the segment's events, so a segment that continues a run long after
+it ended still lands past what a page folded. The base is the segment's
+highest seq, kept beside the buffer rather than read off its last event: the
+budget's passes thin that buffer — deltas first, then its front — and a run
+still held without its end can have lost the event that carried the seq
+(dogfood F-399). The bases are kept for a bounded number of runs, and a run
+still held is not the one that goes when the store is full: its base is
+shifting that run's segment now (dogfood F-435). The segment's `run-end`
+carries the run's duration and spend,
+segments together, as the manifest written beside it does.
 
 ### Consequences
 

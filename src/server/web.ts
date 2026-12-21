@@ -204,6 +204,7 @@ function startSse(
   res: http.ServerResponse,
   registry: LiveRegistry,
   runId: string | null,
+  waitForResume: boolean,
 ): void {
   res.writeHead(200, {
     "content-type": "text/event-stream; charset=utf-8",
@@ -215,18 +216,25 @@ function startSse(
     res.write(`data: ${JSON.stringify(payload)}\n\n`);
   };
   res.write("retry: 3000\n\n");
-  if (runId) {
-    const known = registry.snapshot(runId);
-    if (!known) {
+  // Subscribed before the run is looked for: a segment that starts in between
+  // is delivered live rather than lost between the two.
+  const { replay, unsubscribe } = registry.subscribe(runId, send);
+  let waiting = false;
+  if (runId && !registry.has(runId)) {
+    if (!waitForResume) {
       // Unknown/stale run: tell the client to fall back to the REST detail.
       send({ kind: "unavailable", runId });
+      unsubscribe();
       res.end();
       return;
     }
+    // A run that stopped with something to continue (ADR 0029) may be resumed
+    // into this process later: the stream stays open for that segment's first
+    // event instead of closing, and says so.
+    waiting = true;
   }
-  const { replay, unsubscribe } = registry.subscribe(runId, send);
   for (const event of replay) send(event);
-  send({ kind: "ready", runId });
+  send({ kind: waiting ? "waiting" : "ready", runId });
   const heartbeat = setInterval((): void => {
     res.write(": ping\n\n");
   }, 15_000);
@@ -269,7 +277,11 @@ export function createWebUi(config: WebUiConfig): WebUi {
         json(req, res, 400, { error: "invalid runId" });
         return true;
       }
-      startSse(req, res, config.registry, runId);
+      // `waitForResume=1`: a run this process does not hold is not refused
+      // with `unavailable` — the stream stays open for a segment that
+      // continues it (ADR 0029). GET-only either way.
+      const waitForResume = url.searchParams.get("waitForResume") === "1";
+      startSse(req, res, config.registry, runId, waitForResume);
       return true;
     }
 

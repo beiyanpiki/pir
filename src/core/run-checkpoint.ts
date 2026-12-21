@@ -46,6 +46,12 @@ export interface RunIdentity {
   plugins: string[];
   /** Canonical hash of the applied project rules; change mode only. */
   projectRulesHash: string | null;
+  /**
+   * The rules came from an explicit `--rule` flag, which a resume has to
+   * repeat; the repository's and the user's own rule files resolve again by
+   * themselves. Absent in checkpoints written before it was recorded.
+   */
+  ruleFlag?: boolean;
   /** Canonical sha256 of the user background; change mode only — never its text. */
   backgroundSha256: string | null;
   build: BuildIdentity;
@@ -173,6 +179,7 @@ export function captureRunIdentity(input: {
   verifierModel: string | undefined;
   plugins: ActivePack[];
   projectRulesHash?: string | null;
+  ruleFlag?: boolean;
   backgroundSha256?: string | null;
 }): RunIdentity {
   return {
@@ -184,6 +191,7 @@ export function captureRunIdentity(input: {
     thinking: readPiStartupModel().thinking ?? null,
     plugins: input.plugins.map((pack) => `${pack.name}@${pack.version}${input.mode === "change" ? `:${pack.activation}` : ""}`),
     projectRulesHash: input.projectRulesHash ?? null,
+    ...(input.ruleFlag === undefined ? {} : { ruleFlag: input.ruleFlag }),
     backgroundSha256: input.backgroundSha256 ?? null,
     build: buildIdentity(),
   };

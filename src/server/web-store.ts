@@ -4,6 +4,8 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { listRepos, type RepoEntry } from "../app/repos.js";
+import { isRunCheckpoint, type RunCheckpoint, type RunLimits } from "../core/run-checkpoint.js";
+import { RESUME_HEARTBEAT_STALE_MS, suggestResumeLimits, type ResumeOverrides } from "../core/resume.js";
 import type { RunManifest, RunSessionRef } from "../observability/run-events.js";
 
 /**
@@ -122,6 +124,58 @@ export interface RunDetail {
   sessions: SessionRef[];
   /** False when the run predates transcripts (nothing to replay). */
   transcriptsAvailable: boolean;
+  /** The run's standing for a resume, from its checkpoint (ADR 0029); null for a run written before checkpoints existed. */
+  resume: RunResumeView | null;
+}
+
+/**
+ * What the run's checkpoint says about continuing it (ADR 0029) — the
+ * read-only standing the Run detail page builds a resume command from. The
+ * web tier never starts a run; this only says whether one can be continued
+ * and what to type. An audit's checkpoint reports why it cannot be.
+ */
+export interface RunResumeView {
+  /** The run stopped with work a resume can pick up; false otherwise, with `reason` saying why. */
+  resumable: boolean;
+  /** Why the run cannot be continued; null when it can. */
+  reason: string | null;
+  /**
+   * The run stands complete and is resumable all the same: its reviewer
+   * finished and nothing is queued, but a ceiling refused the coverage pass
+   * for diff no session read (ADR 0029 decision 4), and the resume reads the
+   * rest. Read from the row's status, which no page-side `incomplete` stands
+   * in for: a failed run without a transcript manifest reads as not
+   * incomplete (dogfood F-327).
+   */
+  complete: boolean;
+  /** The stop reason the checkpoint recorded: null while the run was still going when it was written, and when its process died without a verdict. */
+  stoppedBecause: string | null;
+  /** Rounds the run had run in total when the checkpoint was written. */
+  roundsUsed: number;
+  /** Tokens spent in total so far — an estimate where a session reported no usage. */
+  tokensSpent: number;
+  /** False when a session reported no usage, so `tokensSpent` is partly an estimate. */
+  usageComplete: boolean;
+  /** Candidates still queued for verification. */
+  pendingCandidates: number;
+  /** The stop policy the run ran under — what a resume inherits. */
+  limits: RunLimits | null;
+  /** Limits that let the run get past what stopped it: what a resume starts from. */
+  suggested: ResumeOverrides;
+  /**
+   * The row is `running` with a heartbeat under ten minutes old — the process
+   * that wrote the checkpoint may still be alive. The command needs
+   * `--resume-force` to continue such a run; without it, a resume is refused.
+   */
+  looksLive: boolean;
+  /**
+   * The run started with a project rule file, or with a user background. The
+   * checkpoint keeps each only as a hash (ADR 0029 decision 2), so a resume
+   * cannot inherit it: the command has to repeat the flag, and the dialog
+   * asks for it (dogfood F-274).
+   */
+  needsRule: boolean;
+  needsBackground: boolean;
 }
 
 export interface ChangeCoverageFileView { path: string; covered: number; total: number }
@@ -558,6 +612,74 @@ function sessionsFor(stateRoot: string, projectId: string, runId: string, manife
   });
 }
 
+/**
+ * The resume standing of one run, read from its checkpoint row (ADR 0029).
+ * Null when the run has none — a run from before checkpoints existed, or an
+ * archive whose database predates the table. Nothing here writes: the view
+ * is what a resume *would* run under, computed by the same helpers the CLI
+ * uses, and `resumable` follows the same rules `resolveResume` does.
+ */
+function resumeFor(db: DatabaseSync, row: RawRunRow, runId: string, now: number): RunResumeView | null {
+  let stored: { resumable: number; checkpoint: string } | undefined;
+  try {
+    stored = db.prepare("SELECT resumable, checkpoint FROM run_checkpoints WHERE run_id = ?").get(runId) as { resumable: number; checkpoint: string } | undefined;
+  } catch {
+    return null; // an archive from before the table existed: nothing to resume from
+  }
+  if (!stored) return null;
+  const looksLive = row.status === "running" && row.updated_at != null && now - row.updated_at < RESUME_HEARTBEAT_STALE_MS;
+  let parsed: unknown = null;
+  try { parsed = JSON.parse(stored.checkpoint); } catch { parsed = null; }
+  if (!isRunCheckpoint(parsed)) {
+    return {
+      resumable: false, reason: "the run's checkpoint cannot be read by this pir", stoppedBecause: null, complete: false,
+      roundsUsed: 0, tokensSpent: 0, usageComplete: false, pendingCandidates: 0, limits: null, suggested: {}, looksLive,
+      needsRule: false, needsBackground: false,
+    };
+  }
+  const checkpoint: RunCheckpoint = parsed;
+  const loop = checkpoint.loop;
+  const pendingCandidates = "pending" in loop && Array.isArray(loop.pending) ? loop.pending.length : 0;
+  const reported = "verified" in loop && Array.isArray(loop.verified)
+    ? loop.verified.filter((finding) => finding.status === "confirmed" || finding.status === "uncertain").length
+    : 0;
+  const tokensSpent = checkpoint.budget.spentTokens;
+  const usageComplete = !checkpoint.budget.missingUsage;
+  const suggested = suggestResumeLimits({
+    mode: checkpoint.mode, stoppedBecause: checkpoint.stoppedBecause, roundsUsed: checkpoint.round,
+    limits: checkpoint.limits, tokensSpent, usageComplete, reported,
+  });
+  let reason: string | null = null;
+  if (Number(stored.resumable) !== 1) {
+    // Worded as `resolveResume` refuses it: an incomplete run with nothing to
+    // continue had its reviewer signal completion — the stop reason may still
+    // be the findings cap, which the loop checks before completion.
+    reason = row.status === "completed"
+      ? "the run is complete — there is nothing to continue"
+      : row.status === "incomplete"
+        ? "its reviewer signaled completion; what it left unfinished is not work a resume picks up"
+        : "the run has nothing a resume can continue";
+  } else if (checkpoint.mode === "audit") {
+    reason = "audit resume is not built yet — start a new audit";
+  }
+  return {
+    resumable: reason === null,
+    reason,
+    complete: row.status === "completed" && reason === null,
+    stoppedBecause: checkpoint.stoppedBecause,
+    roundsUsed: checkpoint.round,
+    tokensSpent,
+    usageComplete,
+    pendingCandidates,
+    limits: checkpoint.limits,
+    suggested,
+    looksLive,
+    // Only an explicit `--rule` is the run's own to repeat: the repository's and the user's rule files resolve again by themselves, and giving one as `--rule` would be refused for differing (dogfood F-326). A checkpoint from before the fact was recorded is asked, as before.
+    needsRule: checkpoint.identity.ruleFlag ?? checkpoint.identity.projectRulesHash !== null,
+    needsBackground: checkpoint.identity.backgroundSha256 !== null,
+  };
+}
+
 export function runDetail(projectId: string, runId: string, stateRoot = pirStateBase()): RunDetail | null {
   if (!isValidProjectId(projectId) || !/^[\w-]+$/.test(runId)) return null;
   const dbPath = path.join(stateRoot, projectId, "memory.sqlite");
@@ -571,6 +693,7 @@ export function runDetail(projectId: string, runId: string, stateRoot = pirState
       manifest,
       sessions: sessionsFor(stateRoot, projectId, runId, manifest),
       transcriptsAvailable: existsSync(path.join(stateRoot, projectId, "transcripts", runId)),
+      resume: resumeFor(db, row, runId, Date.now()),
     };
   });
 }
