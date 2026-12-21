@@ -31,7 +31,7 @@ import {
   type RuleLayerCheck,
 } from "../rules/project-rules.js";
 import { UserBackgroundError, resolveUserBackground, type UserBackground } from "../core/user-background.js";
-import { runAudit } from "../app/audit.js";
+import { auditResumeHint, runAudit } from "../app/audit.js";
 import { MAX_VERIFY_CONCURRENCY } from "../core/supervisor.js";
 import { ResumeRefusedError } from "../core/resume.js";
 import { FINDER_ANGLES } from "../agents/prompts.js";
@@ -252,6 +252,29 @@ ${MODEL_TIMEOUT_HELP}
                       (rounds and findings still cap); "unlimited" removes it
   --max-findings <n>  whole-run cap on reported findings (default 10);
                       "unlimited" removes it (#57)
+  --resume <id|latest>
+                      continue a stopped or interrupted audit under its own
+                      run id instead of starting over (ADR 0029 Part II).
+                      The audit keeps the snapshot, scope, model, language
+                      packs and limits it started with — a flag that names
+                      another is a usage error, so \`--path\`/\`--skip\` given
+                      must name the run's own scope — and the tokens already
+                      spent count against --max-tokens: raise the limit that
+                      stopped the run; every other limit is inherited. Units
+                      already reviewed are not run again; a unit interrupted
+                      mid-run, or failed with attempts left under the cap, is
+                      scheduled; a blocked unit stays blocked; pending
+                      candidates are verified, not discovered again.
+                      \`latest\` is the project's most recent audit that can be
+                      continued now. Refused (exit 2): a completed audit, one
+                      with nothing left to run or verify, one whose heartbeat
+                      looks live, or one that would stop at once. Cannot be
+                      combined with --dry-run. Remote: forwarded as sent; the
+                      server needs the same pir version
+  --resume-force      continue an audit whose heartbeat still looks live —
+                      only when the process that started it is known to be
+                      gone. Skips that one check and nothing else; needs
+                      --resume
 ${MODEL_TIMEOUT_HELP}
   --verify-concurrency <n>
                       parallel verifier sessions during each verification
@@ -843,9 +866,6 @@ export async function executePirCommand(argv: string[], opts: ExecOptions = {}):
     if (flags.has("--rule")) throw new UsageError("--rule applies to find only (audit has no change-mode prompt)");
     if (flags.has("--background") || flags.has("--background-file")) {
       throw new UsageError("audit has no reviewer background; --background/--background-file are find-only flags (ADR 0016 Part I)");
-    }
-    if (flags.has("--resume") || flags.has("--resume-force")) {
-      throw new UsageError("--resume continues a change review; an audit that stopped cannot be resumed yet — start a new audit (ADR 0029 Part I)");
     }
   }
 
@@ -1671,7 +1691,7 @@ async function cmdAudit(
   // no model, no writes. Run-shaping flags cannot affect a preview, so they
   // are rejected instead of silently ignored.
   if (flags.get("--dry-run") === true) {
-    for (const shaping of ["--max-tokens", "--max-findings", "--verify-concurrency", "--min-confidence", "--fail-on"]) {
+    for (const shaping of ["--max-tokens", "--max-findings", "--verify-concurrency", "--min-confidence", "--fail-on", "--resume", "--resume-force"]) {
       if (flags.has(shaping)) {
         throw new UsageError(`audit --dry-run previews the scope only; ${shaping} shapes a real run`);
       }
@@ -1689,6 +1709,7 @@ async function cmdAudit(
     });
   }
   const { AuditScopeError } = await import("../core/supervisor.js");
+  const resume = resumeFlag(flags);
   const result = await runAudit(ctx, {
     head: flags.get("--head") as string | undefined,
     includePaths,
@@ -1700,13 +1721,16 @@ async function cmdAudit(
     model: flags.get("--model") as string | undefined,
     verifierModel: verifierModelFlag(flags),
     ...(await parsePluginsFlag(flags)),
+    ...(resume ? { resume } : {}),
     onProgress: (event) => log(`• ${event.message}`),
   }).catch((error: unknown) => {
     if (error instanceof AuditScopeError) throw new UsageError(error.message);
+    if (error instanceof ResumeRefusedError) throw new UsageError(error.message);
     throw error;
   });
   const findings = result.findings.map((row) => toFindingView(ctx, row));
   const lowConfidenceFindings = result.lowConfidenceFindings.map((row) => toFindingView(ctx, row));
+  const auditResumeLine = auditResumeHint(result);
 
   if (format === "sarif") {
     emit(
@@ -1739,11 +1763,16 @@ async function cmdAudit(
             maxFindings: result.maxFindings,
             maxFindingsMode: result.maxFindings === null ? "unlimited" : "capped",
             transcriptDir: result.transcriptDir ?? null,
+            // ADR 0029 Part II: `resumed` says this output continues an earlier segment, and `limits` is the stop policy every segment of the run ran under — tokens are cumulative across them.
+            resumed: result.resumed,
+            limits: result.limits,
           },
           coverage: { ...result.coverage, units: result.units },
           degraded: result.degraded,
           plugins: result.plugins,
           stoppedBecause: result.stoppedBecause,
+          // ADR 0029 Part II: the command that continues this run with the limit that stopped it raised; null when nothing is left to continue.
+          resume: auditResumeLine,
           estimatedTokens: result.estimatedTokens,
           usage: result.usage ?? null,
           usageComplete: result.usageComplete,
@@ -1779,6 +1808,8 @@ async function cmdAudit(
         transcriptDir: result.transcriptDir,
         suspectedDuplicates: result.suspectedDuplicates,
         runId: result.runId,
+        resumed: result.resumed,
+        resume: auditResumeLine,
         runVerdict: result.runVerdict,
         minConfidence: result.minConfidence,
         lowConfidenceFindings,

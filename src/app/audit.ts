@@ -1,4 +1,5 @@
-import { auditIssues, type AuditOutcome, type AuditOptions, type FindEvent } from "../core/supervisor.js";
+import { auditIssues, DEFAULT_MAX_UNIT_ATTEMPTS, type AuditOutcome, type AuditOptions, type FindEvent } from "../core/supervisor.js";
+import { resumeCommand, suggestResumeLimits } from "../core/resume.js";
 import { isDirty } from "../changes/git.js";
 import type { AppContext } from "./context.js";
 
@@ -33,4 +34,30 @@ export async function runAudit(
     degraded: ctx.codeMapDegraded,
     dirtyWorktree,
   };
+}
+
+/**
+ * The command that continues an incomplete audit (ADR 0029 Part II), for the
+ * text report and the JSON envelope: the run's id and only the limit that
+ * stopped it, raised. Null when nothing a resume picks up is left — a complete
+ * audit, or one whose units all finished, blocked or failed past the retry
+ * cap with no candidate waiting.
+ */
+export function auditResumeHint(
+  result: Pick<AuditServiceResult, "runId" | "incomplete" | "stoppedBecause" | "rounds" | "limits" | "estimatedTokens" | "usageComplete" | "findings" | "pendingCandidates" | "units">,
+): string | null {
+  if (!result.incomplete) return null;
+  const hasWork = result.pendingCandidates > 0 || result.units.some((unit) =>
+    unit.state === "pending" || unit.state === "in-progress"
+    || (unit.state === "failed" && unit.attempts < DEFAULT_MAX_UNIT_ATTEMPTS));
+  if (!hasWork) return null;
+  return resumeCommand(result.runId, suggestResumeLimits({
+    mode: "audit",
+    stoppedBecause: result.stoppedBecause,
+    roundsUsed: result.rounds.length,
+    limits: result.limits,
+    tokensSpent: result.estimatedTokens,
+    usageComplete: result.usageComplete,
+    reported: result.findings.filter((row) => row.status === "confirmed" || row.status === "uncertain").length,
+  }), "audit");
 }
