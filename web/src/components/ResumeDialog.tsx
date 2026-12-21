@@ -14,12 +14,15 @@ function CommandLine({ command }: { command: string }) {
   );
 }
 
-function LimitField({ label, hint, value, onChange }: { label: string; hint: string; value: string; onChange: (value: string) => void }) {
+function LimitField({ label, hint, value, onChange, width = 176, multiline = false }: { label: string; hint: string; value: string; onChange: (value: string) => void; width?: number; multiline?: boolean }) {
   // A fixed-width column, so the fields sit side by side and a long hint wraps under its own input.
+  const input = multiline
+    ? <Input.TextArea aria-label={label} title={hint} value={value} onChange={(event) => onChange(event.target.value)} autoSize={{ minRows: 1, maxRows: 6 }} />
+    : <Input aria-label={label} title={hint} value={value} onChange={(event) => onChange(event.target.value)} />;
   return (
-    <label style={{ display: "inline-flex", flexDirection: "column", gap: 2, width: 176 }}>
+    <label style={{ display: "inline-flex", flexDirection: "column", gap: 2, width }}>
       <span className="pir-muted">{label}</span>
-      <Input aria-label={label} title={hint} value={value} onChange={(event) => onChange(event.target.value)} />
+      {input}
       <span className="pir-muted" style={{ fontSize: 12 }}>{hint}</span>
     </label>
   );
@@ -30,8 +33,9 @@ function LimitField({ label, hint, value, onChange }: { label: string; hint: str
  * — it never starts a review — so its whole part in a resume is this: say
  * what the run's checkpoint says about continuing it, build the
  * `pir find --resume` command prefilled with the limits that get the run
- * past what stopped it, and copy it for a terminal — for this checkout or
- * for this server.
+ * past what stopped it — and with a rule file or a user background the run
+ * started with, which a resume cannot inherit — and copy it for a terminal —
+ * for this checkout or for this server.
  */
 export function ResumeDialog({ open, onClose, runId, resume }: { open: boolean; onClose: () => void; runId: string; resume: RunResumeView }) {
   const [draft, setDraft] = useState<ResumeDraft>(() => initialResumeDraft(resume));
@@ -67,6 +71,26 @@ export function ResumeDialog({ open, onClose, runId, resume }: { open: boolean; 
             <LimitField label="Max findings" hint="whole number, or unlimited" value={draft.maxFindings} onChange={(value) => update({ maxFindings: value })} />
           </Space>
         </div>
+        {(resume.needsRule || resume.needsBackground) && (
+          <div>
+            <Typography.Text strong>Give again what a resume cannot inherit</Typography.Text>
+            <Typography.Paragraph type="secondary" style={{ marginBottom: 8 }}>
+              The checkpoint keeps the rule file and the user background this run started with only as hashes, so the command has to carry the same{" "}
+              <code>--rule</code> and <code>--background</code> again — another one is refused.
+            </Typography.Paragraph>
+            <Space wrap size={16} align="start">
+              {resume.needsRule && (
+                <LimitField label="Rule file" hint="the run's own --rule path" value={draft.rule} onChange={(value) => update({ rule: value })} width={240} />
+              )}
+              {resume.needsBackground && (
+                <LimitField label="Background file" hint="the run's own --background-file path, or leave empty and give the text" value={draft.backgroundFile} onChange={(value) => update({ backgroundFile: value })} width={240} />
+              )}
+              {resume.needsBackground && (
+                <LimitField label="Background text" hint="the run's own --background text, when it gave no file" value={draft.background} onChange={(value) => update({ background: value })} width={240} multiline />
+              )}
+            </Space>
+          </div>
+        )}
         {resume.looksLive && (
           <div>
             <Space size={8} align="start">
@@ -79,7 +103,7 @@ export function ResumeDialog({ open, onClose, runId, resume }: { open: boolean; 
           </div>
         )}
         {errors.length > 0 && (
-          <Alert type="error" showIcon title="Fix the limits to build the command" description={errors.join("; ")} />
+          <Alert type="error" showIcon title="Fix the fields to build the command" description={errors.join("; ")} />
         )}
         {errors.length === 0 && (
           <>

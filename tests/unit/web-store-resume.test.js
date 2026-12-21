@@ -75,6 +75,8 @@ test("web-store resume: a run stopped at its round limit reports what it carries
       limits: LIMITS,
       suggested: { maxRounds: 18 },
       looksLive: false,
+      needsRule: false,
+      needsBackground: false,
     });
   } finally {
     f.cleanup();
@@ -125,6 +127,21 @@ test("web-store resume: a completed run, a completion-stopped one, a capped one 
     f.memory.checkpoints.save(audit.id, checkpoint({ mode: "audit", stoppedBecause: "token budget exhausted (12 tokens)", limits: { ...LIMITS, maxRounds: null, maxTokens: 100 }, loop: { review: { round: 1, dryRounds: 0, focus: [], investigationFeedback: [], rounds: [], stoppedBecause: "token budget exhausted (12 tokens)" }, errors: { verificationErrors: 0, uncertaintyReasons: {} }, unitSummaries: {} } }), true);
     assert.equal(f.detail(audit.id).resumable, false);
     assert.equal(f.detail(audit.id).reason, "audit resume is not built yet — start a new audit");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("web-store resume: a run that started with a rule file or a user background says the command must repeat it", async () => {
+  const f = await fixture();
+  try {
+    const run = f.memory.findings.createRun({ base: "b".repeat(40), head: "h".repeat(40) });
+    f.memory.checkpoints.save(run.id, checkpoint({ identity: { ...checkpoint().identity, projectRulesHash: "ab12cd34ef56", backgroundSha256: "9876fedcba54" } }), true);
+    const view = f.detail(run.id);
+    // The checkpoint keeps both only as hashes (ADR 0029 decision 2): the dialog asks for the same --rule and --background again (dogfood F-274).
+    assert.equal(view.needsRule, true);
+    assert.equal(view.needsBackground, true);
+    assert.equal(view.resumable, true, "nothing about the standing changes: only the command grows");
   } finally {
     f.cleanup();
   }

@@ -5,7 +5,9 @@ import {
   remoteResumeCommand,
   resumeCommandFor,
   resumeFlags,
+  shellQuote,
 } from "../../web/src/lib/resume-command.ts";
+import { shellQuote as cliShellQuote } from "../../dist/core/resume.js";
 
 // ADR 0029: the web tier only builds the command; these pin the draft the
 // dialog opens with, the flags it composes and the limits it refuses.
@@ -15,14 +17,14 @@ const LIMITS = { maxRounds: 12, maxTokens: null, maxWallClockMs: null, maxFindin
 
 const resume = (over = {}) => ({
   resumable: true, reason: null, stoppedBecause: "max rounds reached (12)", roundsUsed: 12, tokensSpent: 29_467,
-  usageComplete: true, pendingCandidates: 2, limits: LIMITS, suggested: { maxRounds: 18 }, looksLive: false, ...over,
+  usageComplete: true, pendingCandidates: 2, limits: LIMITS, suggested: { maxRounds: 18 }, looksLive: false, needsRule: false, needsBackground: false, ...over,
 });
 
 const command = (view, draft = initialResumeDraft(view)) => resumeCommandFor(RUN_ID, resumeFlags(view, draft).flags);
 
 test("resume command: the dialog opens on the raised limit and adds only what the draft changes", () => {
   const view = resume();
-  assert.deepEqual(initialResumeDraft(view), { maxRounds: "18", maxTokens: "unlimited", maxFindings: "10", force: false });
+  assert.deepEqual(initialResumeDraft(view), { maxRounds: "18", maxTokens: "unlimited", maxFindings: "10", rule: "", backgroundFile: "", background: "", force: false });
   assert.deepEqual(resumeFlags(view, initialResumeDraft(view)), { flags: ["--max-rounds", "18"], errors: [] });
   assert.equal(command(view), `pir find --resume ${RUN_ID} --max-rounds 18`);
 
@@ -71,6 +73,30 @@ test("resume command: a limit the preflight would refuse is an error, and no com
   assert.deepEqual(resumeFlags(view, { ...initialResumeDraft(view), maxFindings: "unlimited" }).flags, ["--max-rounds", "18", "--max-findings", "unlimited"]);
   // An empty field adds no flag at all — the run's own value is inherited.
   assert.deepEqual(resumeFlags(view, { ...initialResumeDraft(view), maxRounds: "", maxTokens: "" }), { flags: [], errors: [] });
+});
+
+test("resume command: a rule file or a background the run started with is asked for again, quoted for a shell (dogfood F-274)", () => {
+  const withInputs = resume({ needsRule: true, needsBackground: true });
+  // Nothing given: no command, and the error says what the run needs — the checkpoint keeps these as hashes only.
+  assert.deepEqual(resumeFlags(withInputs, initialResumeDraft(withInputs)), {
+    flags: ["--max-rounds", "18"],
+    errors: ["this run started with a project rule file — give its --rule path again; a resume cannot inherit it", "this run started with a user background — give the same text or file again; a resume cannot inherit it"],
+  });
+  // Given as the run started: the path, and the text with its quotes escaped the way the CLI prints it.
+  const asText = { ...initialResumeDraft(withInputs), rule: "docs/review-rules.md", background: "Focus on the payment flow's error paths" };
+  assert.deepEqual(resumeFlags(withInputs, asText), {
+    flags: ["--max-rounds", "18", "--rule", "'docs/review-rules.md'", "--background", "'Focus on the payment flow'\\''s error paths'"],
+    errors: [],
+  });
+  assert.equal(command(withInputs, asText), `pir find --resume ${RUN_ID} --max-rounds 18 --rule 'docs/review-rules.md' --background 'Focus on the payment flow'\\''s error paths'`);
+  // A file instead of the text; both at once is refused by neither flag's meaning.
+  const asFile = { ...initialResumeDraft(withInputs), rule: "docs/review-rules.md", backgroundFile: "context/billing.md" };
+  assert.deepEqual(resumeFlags(withInputs, asFile).flags, ["--max-rounds", "18", "--rule", "'docs/review-rules.md'", "--background-file", "'context/billing.md'"]);
+  assert.deepEqual(resumeFlags(withInputs, { ...asFile, background: "and text too" }).errors, ["pass the background as a file or as text, not both"]);
+  // A run that started with neither asks for nothing, whatever the draft holds.
+  assert.deepEqual(resumeFlags(resume(), { ...initialResumeDraft(resume()), rule: "ignored.md", background: "ignored" }).flags, ["--max-rounds", "18"]);
+  // The quoting is the CLI's own, so the command the dialog builds runs as the one it prints does.
+  for (const value of ["plain path.md", "it's", "multi\nline", "both ' and \" and $HOME && ;"]) assert.equal(shellQuote(value), cliShellQuote(value));
 });
 
 test("resume command: the remote form appends --server with the page's origin", () => {

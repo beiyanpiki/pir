@@ -159,6 +159,14 @@ export interface RunResumeView {
    * `--resume-force` to continue such a run; without it, a resume is refused.
    */
   looksLive: boolean;
+  /**
+   * The run started with a project rule file, or with a user background. The
+   * checkpoint keeps each only as a hash (ADR 0029 decision 2), so a resume
+   * cannot inherit it: the command has to repeat the flag, and the dialog
+   * asks for it (dogfood F-274).
+   */
+  needsRule: boolean;
+  needsBackground: boolean;
 }
 
 export interface ChangeCoverageFileView { path: string; covered: number; total: number }
@@ -617,6 +625,7 @@ function resumeFor(db: DatabaseSync, row: RawRunRow, runId: string, now: number)
     return {
       resumable: false, reason: "the run's checkpoint cannot be read by this pir", stoppedBecause: null,
       roundsUsed: 0, tokensSpent: 0, usageComplete: false, pendingCandidates: 0, limits: null, suggested: {}, looksLive,
+      needsRule: false, needsBackground: false,
     };
   }
   const checkpoint: RunCheckpoint = parsed;
@@ -655,6 +664,8 @@ function resumeFor(db: DatabaseSync, row: RawRunRow, runId: string, now: number)
     limits: checkpoint.limits,
     suggested,
     looksLive,
+    needsRule: checkpoint.identity.projectRulesHash !== null,
+    needsBackground: checkpoint.identity.backgroundSha256 !== null,
   };
 }
 

@@ -281,6 +281,9 @@ export interface RunResumeView {
   limits: RunResumeLimits | null;
   suggested: RunResumeSuggested;
   looksLive: boolean;
+  /** The run started with a project rule file / a user background: kept as a hash, so the command must repeat the flag. */
+  needsRule: boolean;
+  needsBackground: boolean;
 }
 
 // ---------------------------------------------------------------------------

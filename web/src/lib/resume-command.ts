@@ -8,11 +8,19 @@ import type { RunResumeView } from "./types";
  * dialog copies is tested without a browser.
  */
 
-/** The stop-policy fields the dialog lets the operator raise; a limit it does not raise is inherited. */
+/**
+ * The stop-policy fields the dialog lets the operator raise; a limit it does
+ * not raise is inherited. And what a resume cannot inherit (ADR 0029 decision
+ * 2): the `--rule` path and the user background the run started with, which
+ * the checkpoint keeps only as hashes — asked for when the run had them.
+ */
 export interface ResumeDraft {
   maxRounds: string;
   maxTokens: string;
   maxFindings: string;
+  rule: string;
+  backgroundFile: string;
+  background: string;
   force: boolean;
 }
 
@@ -33,6 +41,9 @@ export function initialResumeDraft(resume: RunResumeView): ResumeDraft {
     maxRounds: rounds === null ? "" : text(rounds),
     maxTokens: text(tokens),
     maxFindings: text(findings),
+    rule: "",
+    backgroundFile: "",
+    background: "",
     force: resume.looksLive,
   };
 }
@@ -50,6 +61,8 @@ function parseLimit(raw: string): number | null | undefined {
  * The flags for a draft: each limit the draft changes from the run's own
  * stop policy, in a stable order, and `--resume-force` when the switch is on.
  * A limit left at the run's own value adds no flag — a resume inherits it.
+ * A rule file or a background the run started with is never inherited: the
+ * draft has to give it again, as the same path or the same text.
  * `errors` is non-empty when a field is not a value the flag accepts; the
  * dialog shows them and offers no command until they are fixed.
  */
@@ -59,6 +72,9 @@ export function resumeFlags(resume: RunResumeView, draft: ResumeDraft): { flags:
   const limits = resume.limits;
   const changed = (value: number | null, inherited: number | null | undefined): boolean =>
     limits === null || value !== inherited;
+  const rule = draft.rule.trim();
+  const backgroundFile = draft.backgroundFile.trim();
+  const background = draft.background;
   if (draft.maxRounds.trim() !== "") {
     const rounds = parseLimit(draft.maxRounds);
     if (rounds === undefined || rounds === null) errors.push("max rounds must be a positive whole number");
@@ -76,8 +92,24 @@ export function resumeFlags(resume: RunResumeView, draft: ResumeDraft): { flags:
     if (findings === undefined) errors.push("max findings must be a positive whole number or unlimited");
     else if (changed(findings, limits?.maxFindings)) flags.push("--max-findings", findings === null ? "unlimited" : String(findings));
   }
+  // What the checkpoint keeps as a hash cannot be inherited: the run's own rule file and background are given again.
+  if (resume.needsRule) {
+    if (rule === "") errors.push("this run started with a project rule file — give its --rule path again; a resume cannot inherit it");
+    else flags.push("--rule", shellQuote(rule));
+  }
+  if (resume.needsBackground) {
+    if (backgroundFile !== "" && background.trim() !== "") errors.push("pass the background as a file or as text, not both");
+    else if (backgroundFile !== "") flags.push("--background-file", shellQuote(backgroundFile));
+    else if (background.trim() !== "") flags.push("--background", shellQuote(background));
+    else errors.push("this run started with a user background — give the same text or file again; a resume cannot inherit it");
+  }
   if (draft.force) flags.push("--resume-force");
   return { flags, errors };
+}
+
+/** A value the way a POSIX shell reads it literally — the quoting the CLI's printed `resume:` command uses (`shellQuote` in src/core/resume.ts). */
+export function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
 /** The local command the dialog shows: `pir find --resume <run id> <flags>`. */

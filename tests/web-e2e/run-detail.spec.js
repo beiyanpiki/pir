@@ -240,3 +240,14 @@ test("a stopped run with nothing to continue says why and offers no Resume… ac
   await expect(page.getByText("This run cannot be resumed: its reviewer signaled completion; what it left unfinished is not work a resume picks up.")).toBeVisible();
   await expect(page.getByRole("button", { name: "Resume…" })).toHaveCount(0);
 });
+
+test("a run that started with a user background asks for it again before any command is offered", async ({ page }) => {
+  await stoppedRun(page, { ...resumeStanding, needsBackground: true });
+  await page.getByRole("button", { name: "Resume…" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByText("Give again what a resume cannot inherit")).toBeVisible();
+  await expect(dialog.getByText(/this run started with a user background/)).toBeVisible();
+  await expect(dialog.getByText("In this checkout")).toHaveCount(0);
+  await dialog.getByLabel("Background text").fill("This change is one step of the billing rollout.");
+  await expect(dialog.getByText(`pir find --resume ${runA} --max-rounds 18 --background 'This change is one step of the billing rollout.'`, { exact: true })).toBeVisible();
+});
