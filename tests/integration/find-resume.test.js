@@ -359,32 +359,32 @@ test("resume: a process that died mid-round is told from a live one by the heart
 
     // A new process opens the same project memory.
     again = await createAppContext(f.repo.dir, { noSyncIndex: true, dbPath: f.dbPath });
-      const runId = again.memory.findings.latestRun("change").id;
-      assert.equal(again.memory.findings.runById(runId).status, "running", "the row never learned that its process was gone");
-      const stored = again.memory.checkpoints.load(runId);
-      assert.equal(stored.round, 1, "the last round boundary is all that survived");
-      assert.equal(stored.checkpoint.stoppedBecause, null);
-      assert.equal(stored.resumable, true);
-      assert.equal(stored.checkpoint.loop.verified.length, 1, "round 1's verdict is in it");
+    const runId = again.memory.findings.latestRun("change").id;
+    assert.equal(again.memory.findings.runById(runId).status, "running", "the row never learned that its process was gone");
+    const stored = again.memory.checkpoints.load(runId);
+    assert.equal(stored.round, 1, "the last round boundary is all that survived");
+    assert.equal(stored.checkpoint.stoppedBecause, null);
+    assert.equal(stored.resumable, true);
+    assert.equal(stored.checkpoint.loop.verified.length, 1, "round 1's verdict is in it");
 
-      // Its heartbeat is minutes old at most — as a process killed a moment ago leaves it — so it looks live.
-      const idle = idleFactory();
-      again.memory.store.run("UPDATE review_runs SET updated_at = ? WHERE id = ?", Date.now(), runId);
-      await assert.rejects(findIssues({ ...again, factory: idle, options: { maxRounds: 4, resume: { selector: runId } } }), refused(/looks live — its heartbeat is \d+s old\. Two processes cannot continue one run; .* pass --resume-force$/));
-      assert.equal(idle.sessions.length, 0);
+    // Its heartbeat is minutes old at most — as a process killed a moment ago leaves it — so it looks live.
+    const idle = idleFactory();
+    again.memory.store.run("UPDATE review_runs SET updated_at = ? WHERE id = ?", Date.now(), runId);
+    await assert.rejects(findIssues({ ...again, factory: idle, options: { maxRounds: 4, resume: { selector: runId } } }), refused(/looks live — its heartbeat is \d+s old\. Two processes cannot continue one run; .* pass --resume-force$/));
+    assert.equal(idle.sessions.length, 0);
 
-      // Stale: dead. The run goes on from the boundary, and round 1's work is still the run's.
-      again.memory.store.run("UPDATE review_runs SET updated_at = ? WHERE id = ?", Date.now() - RESUME_HEARTBEAT_STALE_MS, runId);
-      const revived = factory(async (tools) => { await finish(tools); }, reject);
-      const after = await findIssues({ ...again, factory: revived, options: { maxRounds: 4, resume: { selector: runId } } });
-      assert.equal(after.runId, runId);
-      assert.equal(after.resumed, true);
-      assert.deepEqual(after.rounds.map((round) => round.round), [1, 2], "the round that died is the one that ran again");
-      assert.equal(after.incomplete, false);
-      assert.equal(after.findings.length, 1);
-      assert.equal(after.findings[0].status, "rejected");
-      assert.equal(after.estimatedTokens, 3 * USAGE.totalTokens, "the two sessions the boundary recorded, and the one session after it");
-      assert.equal(again.memory.findings.runById(runId).status, "completed");
+    // Stale: dead. The run goes on from the boundary, and round 1's work is still the run's.
+    again.memory.store.run("UPDATE review_runs SET updated_at = ? WHERE id = ?", Date.now() - RESUME_HEARTBEAT_STALE_MS, runId);
+    const revived = factory(async (tools) => { await finish(tools); }, reject);
+    const after = await findIssues({ ...again, factory: revived, options: { maxRounds: 4, resume: { selector: runId } } });
+    assert.equal(after.runId, runId);
+    assert.equal(after.resumed, true);
+    assert.deepEqual(after.rounds.map((round) => round.round), [1, 2], "the round that died is the one that ran again");
+    assert.equal(after.incomplete, false);
+    assert.equal(after.findings.length, 1);
+    assert.equal(after.findings[0].status, "rejected");
+    assert.equal(after.estimatedTokens, 3 * USAGE.totalTokens, "the two sessions the boundary recorded, and the one session after it");
+    assert.equal(again.memory.findings.runById(runId).status, "completed");
   } finally {
     try { again?.memory.close(); } catch { /* already closed by the test */ }
     f.cleanup();
@@ -448,6 +448,7 @@ test("resume latest: a run still being executed, and one whose reviewer signaled
 });
 
 test("resume: a process that died during round 1 continues from the checkpoint written before it (dogfood F-266)", async () => {
+  // The fixture and the second context are cleaned up from the first await on, as the mid-round test's are (dogfood F-446).
   const f = await fixture();
   let first = true;
   const dying = factory(async (tools) => {
@@ -459,9 +460,10 @@ test("resume: a process that died during round 1 continues from the checkpoint w
     }
     await finish(tools);
   }, reject);
-  await assert.rejects(findIssues({ ...f.ctx, factory: dying, options: { maxRounds: 3 } }));
-  const again = await createAppContext(f.repo.dir, { noSyncIndex: true, dbPath: f.dbPath });
+  let again = null;
   try {
+    await assert.rejects(findIssues({ ...f.ctx, factory: dying, options: { maxRounds: 3 } }));
+    again = await createAppContext(f.repo.dir, { noSyncIndex: true, dbPath: f.dbPath });
     const runId = again.memory.findings.latestRun("change").id;
     const stored = again.memory.checkpoints.load(runId);
     assert.ok(stored, "a checkpoint exists although no round finished");
@@ -475,7 +477,7 @@ test("resume: a process that died during round 1 continues from the checkpoint w
     assert.deepEqual(after.rounds.map((round) => round.round), [1], "round 1 ran again, from the start");
     assert.equal(after.incomplete, false);
   } finally {
-    try { again.memory.close(); } catch { /* already closed by the test */ }
+    try { again?.memory.close(); } catch { /* already closed by the test */ }
     f.cleanup();
   }
 });

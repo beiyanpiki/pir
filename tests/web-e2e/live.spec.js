@@ -587,8 +587,14 @@ test("a page that watches a stopped run through the replay of its ended segment 
   const phaseRef = { phase: "stopped" };
   await stoppedRunPage(page, phaseRef);
   await expect(page.getByText("Live", { exact: true })).toHaveCount(0);
+  // The replay scheduled one read of the record — a `run-end` does. It fires within the first second and lands here,
+  // before the run moves on: left pending, it would reload the record inside the half minute below, and the page
+  // could read the end from it with the poll never run (dogfood F-449).
+  await page.clock.runFor(2_000);
+  await page.waitForTimeout(300);
   phaseRef.phase = "completed";
   await page.clock.runFor(31_000);
   await expect(page.getByRole("heading", { name: "Review finished" })).toBeVisible();
   await expect(page.getByText("Watching for a resume")).toHaveCount(0);
 });
+

@@ -16,6 +16,11 @@ import { resumeHint } from "../../dist/app/find.js";
 
 const USAGE = { inputTokens: 10, outputTokens: 2, totalTokens: 12 };
 
+// A fresh run's limits are the flags' defaults whatever the shell running the suite exports: a `PIR_VERIFY_CONCURRENCY`
+// or `PIR_MIN_CONFIDENCE` in it would fail the assertions on those defaults for reasons of their own (dogfood F-431).
+// The tests that need a variable set it themselves, and put the shell back.
+for (const name of ["PIR_VERIFY_CONCURRENCY", "PIR_MIN_CONFIDENCE", "PIR_VERIFIER_MODEL"]) delete process.env[name];
+
 function seed() {
   const repo = createTempGitRepo("pir-resume-cli-");
   repo.write("src/counter.ts", "export const next = (n: number) => n + 1;\n");

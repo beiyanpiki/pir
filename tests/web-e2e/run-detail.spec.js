@@ -28,6 +28,14 @@ test.beforeEach(async ({ page }) => {
     route.fulfill({ json: transcript(id === runA ? "RUN A" : "RUN B") });
   });
   await page.route("**/api/runs/*/*/findings/*", (route) => route.fulfill({ json: findingDetail() }));
+  // As pir serve answers a stream on a run it does not hold: `waiting` when asked to wait, `unavailable` when not
+  // (live.spec.js's mock). A resumable run's page opens one; unrouted, it went through the dev proxy to a port
+  // nothing listens on (dogfood F-403).
+  await page.route("**/api/events?*", (route) => {
+    const url = new URL(route.request().url());
+    const waiting = url.searchParams.get("waitForResume") === "1";
+    route.fulfill({ status: 200, contentType: "text/event-stream", body: `data: ${JSON.stringify({ kind: waiting ? "waiting" : "unavailable", runId: url.searchParams.get("runId") })}\n\n` });
+  });
 });
 
 test("the same session file under a different run never reuses the previous transcript", async ({ page }) => {
