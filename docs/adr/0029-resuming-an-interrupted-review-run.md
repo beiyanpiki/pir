@@ -238,7 +238,10 @@ keeps as a hash — for this checkout or for this server, without changing an
 endpoint's method or starting anything. Not for this server where the draft
 names a file on the operator's machine (`--rule`, `--background-file`), which
 the CLI will not forward: there the dialog offers the local command and says
-why. `resume.complete` says of a
+why. A page waiting for the resume reads the record again from time to
+time, and ignores an end older than the start the stream showed it: a run
+continued elsewhere is not watched forever, nor ended twice on the page.
+`resume.complete` says of a
 resumable run that it stands complete with diff no session read, read from
 the row's own status: a failed run without a transcript manifest reads as
 not incomplete from a page's side, and is neither complete nor a refused

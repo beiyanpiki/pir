@@ -8,6 +8,9 @@ import {
 } from "./live-projection";
 import type { RunDetail, RunEvent } from "./types";
 
+/** How often a page waiting for a resume reads the run's record again. */
+const WATCHING_POLL_MS = 30_000;
+
 export interface LiveRunState {
   events: RunEvent[] | null;
   projection: LiveRunProjection;
@@ -178,6 +181,16 @@ export function useLiveRun(input: {
   useEffect(() => {
     setProjection((previous) => reduceLiveRunProjection(previous, { type: "connection", state: connection }));
   }, [connection]);
+
+  // A waiting stream is quiet by design: a resume started elsewhere — the
+  // dialog's "In this checkout" command — never reaches it, and the page would
+  // go on saying it watches a run that has already finished (dogfood F-361).
+  // While it waits, the record is read again from time to time.
+  useEffect(() => {
+    if (connection !== "watching") return;
+    const timer = setInterval(() => calibrate(), WATCHING_POLL_MS);
+    return () => clearInterval(timer);
+  }, [connection, calibrate]);
 
   return { events, projection, connection, calibrating };
 }

@@ -378,7 +378,7 @@ then carries the first event of the segment that resumes the run in this
 process (ADR 0029). `waiting` starts the page's cursor over: the segment to
 come is numbered in a sequence of its own, and whatever the page folded
 before was another process's, or a buffer the grace has evicted — kept,
-every event of it would be dropped as already seen — the sessions fold of the timeline starts over with the cursor, for the same reason (dogfood F-400). A run still executing elsewhere is not waited for — its
+every event of it would be dropped as already seen — the sessions fold of the timeline starts over with the cursor, for the same reason (dogfood F-400). A waiting page reads the run's record again every thirty seconds, since a resume started elsewhere never reaches the stream; and a record fetched before a restart carries the ended segment's end, which the page ignores once the stream has shown it the run starting again. A run still executing elsewhere is not waited for — its
 checkpoint says resumable from its first write, and the page asks only for a
 run that is not running — by its heartbeat, not its row alone: a row that
 says `running` over a stale heartbeat is a process that died mid-round, and

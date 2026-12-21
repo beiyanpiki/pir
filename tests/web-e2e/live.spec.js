@@ -561,3 +561,16 @@ test("a page that folded a run's segment follows the segment that continues it i
   send(0, { kind: "session-end", seq: 9, ts: Date.now(), runId: liveRun, projectId: projectA, sessionId: shared, usage: { totalTokens: 100, cost: 0.01 } });
   await expect(page.locator(".wf-end")).toContainText("Session complete");
 });
+
+test("a page waiting for a resume reads the run's record again while it waits, so a run continued elsewhere is not watched forever (dogfood F-361)", async ({ page }) => {
+  await page.clock.install();
+  const phaseRef = { phase: "stopped" };
+  await stoppedRunPage(page, phaseRef);
+  // The run is continued from a terminal — the dialog's "In this checkout" command — and finishes there: nothing reaches the waiting stream.
+  phaseRef.phase = "completed";
+  // Half a minute of the page's time passes: the poll fires, and the reload it schedules lands.
+  await page.clock.runFor(31_000);
+  await expect(page.getByRole("heading", { name: "Review finished" })).toBeVisible();
+  await expect(page.getByText("Watching for a resume")).toHaveCount(0);
+  await expect(page.getByText("This page is watching for it")).toHaveCount(0);
+});

@@ -180,7 +180,8 @@ export function RunDetailPage() {
     ? `${coverage.data.summary.hunksTotal - coverage.data.summary.hunksCovered} of ${coverage.data.summary.hunksTotal} diff hunks`
     : null;
   // A connected stream on a run that is not executing is a watch for its resume, not a live review: the server replays the ended segment and says ready.
-  const connection = live.connection === "open" && !running ? "watching" : live.connection;
+  // A waiting stream under a run that is executing elsewhere is no observation of it (dogfood F-330, F-361): it reads as not connected, as the stream of a run this server does not hold always did.
+  const connection = live.connection === "watching" && running ? "unavailable" : live.connection === "open" && !running ? "watching" : live.connection;
   const connectionNote = running && connection !== "open" && connection !== "connecting";
   const phaseLabel = projection.end
     ? projection.end.status === "completed" ? "Review finished" : `Review ${projection.end.status}`

@@ -18,6 +18,8 @@ export interface LiveRunProjection {
   end: LiveRunEnd | null;
   /** The run stopped with work a resume picks up (the detail's `resume.resumable`): a live `run-start` reopens it. */
   resumable: boolean;
+  /** When the stream last saw the run start; an end the detail carries from before it belongs to the segment that ended (dogfood F-362). */
+  runStartedAt: number | null;
   sessions: Array<{
     sessionId: string;
     transcriptFile?: string;
@@ -35,7 +37,7 @@ export type ProjectionAction =
 export function createLiveRunProjection(runId: string): LiveRunProjection {
   return {
     runId, executionState: "unknown", connectionState: "idle", lastSeq: 0,
-    lastEventAt: null, phase: null, round: 0, rounds: [], counts: null, end: null, resumable: false, sessions: [],
+    lastEventAt: null, phase: null, round: 0, rounds: [], counts: null, end: null, resumable: false, runStartedAt: null, sessions: [],
   };
 }
 
@@ -67,12 +69,19 @@ export function reduceLiveRunProjection(state: LiveRunProjection, action: Projec
   if (action.type === "detail") {
     const { run, live, manifest, resume } = action.detail;
     if (run.runId !== state.runId) return state;
-    const end = state.end ?? runEnd(live?.end ?? null);
+    // A snapshot taken before the resume carries the ended segment's end, and arrives after the stream saw the run start again: an end older than that start is not the run's state (dogfood F-362).
+    const liveEnd = runEnd(live?.end ?? null);
+    const staleEnd = liveEnd !== null && state.runStartedAt !== null && liveEnd.ts <= state.runStartedAt;
+    const end = state.end ?? (staleEnd ? null : liveEnd);
     // A run the stream has already seen restart is running while the registry
-    // holds it without an end, whatever a row fetched a moment earlier says.
-    const restarted = state.executionState === "running" && live !== null && live !== undefined && live.end === null;
+    // holds it without an end, whatever a row fetched a moment earlier says —
+    // an end older than that start is the same row's.
+    const restarted = state.executionState === "running" && live !== null && live !== undefined && (live.end === null || staleEnd);
+    // A stopped run's row that says it stopped again is the newest fact about it — continued elsewhere and finished there, which no
+    // stream of this server told (dogfood F-361); a row that says it runs is not, for a snapshot fetched before a restart says so too.
+    const rowStatus = run.status as ExecutionState;
     const executionState: ExecutionState = end?.status as ExecutionState
-      ?? (terminal(state.executionState) ? state.executionState : restarted ? "running" : run.status as ExecutionState);
+      ?? (terminal(state.executionState) ? (terminal(rowStatus) ? rowStatus : state.executionState) : restarted ? "running" : rowStatus);
     const rounds = [...new Map([...(manifest?.rounds ?? []), ...state.rounds].map((round) => [round.round, round])).values()]
       .sort((a, b) => a.round - b.round);
     const sessions = state.sessions.slice();
@@ -95,7 +104,7 @@ export function reduceLiveRunProjection(state: LiveRunProjection, action: Projec
 
   const event = action.event;
   if (event.kind === "ready" || event.kind === "waiting" || event.kind === "unavailable" || event.runId !== state.runId || event.seq <= state.lastSeq) return state;
-  const next: LiveRunProjection = { ...state, lastSeq: event.seq, lastEventAt: event.ts };
+  const next: LiveRunProjection = { ...state, lastSeq: event.seq, lastEventAt: event.ts, ...(event.kind === "run-start" && action.replay !== true ? { runStartedAt: event.ts } : {}) };
   // A resumed segment (ADR 0029) starts under the same run id: when this
   // projection folded the segment that ended (an event-carried end), or knows
   // from the detail that the run stopped — with something to continue, or

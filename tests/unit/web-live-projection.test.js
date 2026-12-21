@@ -230,6 +230,23 @@ test("a connection's replay of the segment that ended never reopens a projection
   assert.equal(state.end, null);
 });
 
+test("a detail fetched before the resume, carrying the ended segment's end, does not end a run the stream saw start again (dogfood F-362)", () => {
+  let state = createLiveRunProjection("r1");
+  state = reduceLiveRunProjection(state, { type: "detail", detail: stoppedDetail(true) });
+  // The resumed segment's start, live on the waiting stream, at ts 500.
+  state = reduceLiveRunProjection(state, { type: "event", event: { ...base, seq: 1, ts: 500, kind: "run-start", mode: "change", base: "b", head: "h", model: null } });
+  assert.equal(state.executionState, "running");
+  // A REST snapshot taken at ts 400 — the registry still held the segment that ended — lands now.
+  const stale = { ...stoppedDetail(true), live: { end: { status: "incomplete", stoppedBecause: "max rounds reached (1)", durationMs: 9, ts: 400, counts: { rounds: 1, candidates: 1, confirmed: 0, rejected: 0, uncertain: 0, pending: 1 }, findings: [] }, lastEventAt: 400, sessions: [] } };
+  state = reduceLiveRunProjection(state, { type: "detail", detail: stale });
+  assert.equal(state.executionState, "running", "an end older than the start the stream saw is the segment that ended, not this run's state");
+  assert.equal(state.end, null);
+  // The segment's own end, newer than its start, is the run's.
+  const fresh = { ...stoppedDetail(false), run: { ...stoppedDetail(false).run, status: "completed", finishedAt: 900 }, live: { end: { status: "completed", stoppedBecause: "reviewer signaled completion", durationMs: 400, ts: 900, counts: { rounds: 2, candidates: 1, confirmed: 1, rejected: 0, uncertain: 0, pending: 0 }, findings: [] }, lastEventAt: 900, sessions: [] } };
+  state = reduceLiveRunProjection(state, { type: "detail", detail: fresh });
+  assert.equal(state.executionState, "completed");
+});
+
 test("control frames change nothing in the projection", () => {
   const state = createLiveRunProjection("r1");
   assert.equal(reduceLiveRunProjection(state, { type: "event", event: { kind: "waiting", runId: "r1" } }), state);
