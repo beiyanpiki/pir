@@ -1,0 +1,100 @@
+import type { SqliteStore } from "./sqlite-store.js";
+
+/**
+ * Run checkpoints: the continuation state of a review run, one row per run.
+ * The supervisor rewrites the row at every round boundary and at every
+ * terminal path, so the row is always the latest safe point a `--resume` may
+ * continue from. The payload is core's (`run-checkpoint.ts`); this store
+ * persists it whole and keeps only what is selected on — whether a resume may
+ * continue from it at all — in a column of its own.
+ *
+ * An execution artifact like `review_runs` and the audit ledgers: it never
+ * enters memory sync.
+ */
+
+/** The envelope of a payload as the store reads it; the rest of the payload is core's. */
+export interface RunCheckpointRecord {
+  schemaVersion: number;
+  round: number;
+}
+
+export interface RunCheckpointRow {
+  runId: string;
+  schemaVersion: number;
+  /** Rounds the run had consumed when the checkpoint was written. */
+  round: number;
+  /** Whether a resume may continue from this checkpoint at all. */
+  resumable: boolean;
+  /** The parsed checkpoint payload — untyped here; core validates its shape. */
+  checkpoint: unknown;
+  updatedAt: number;
+}
+
+export class RunCheckpointStore {
+  constructor(
+    private readonly store: SqliteStore,
+    private readonly projectId: string,
+  ) {}
+
+  /** Rewrite the run's checkpoint. Joins an open transaction when there is one. */
+  save(runId: string, checkpoint: RunCheckpointRecord, resumable: boolean): void {
+    this.store.run(
+      `INSERT INTO run_checkpoints (run_id, project_id, schema_version, round, resumable, checkpoint, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(run_id) DO UPDATE SET
+         schema_version = excluded.schema_version,
+         round = excluded.round,
+         resumable = excluded.resumable,
+         checkpoint = excluded.checkpoint,
+         updated_at = excluded.updated_at
+       WHERE run_checkpoints.project_id = excluded.project_id`,
+      runId,
+      this.projectId,
+      checkpoint.schemaVersion,
+      checkpoint.round,
+      resumable ? 1 : 0,
+      JSON.stringify(checkpoint),
+      Date.now(),
+    );
+  }
+
+  load(runId: string): RunCheckpointRow | null {
+    const rows = this.store.all<Record<string, unknown>>(
+      "SELECT * FROM run_checkpoints WHERE run_id = ? AND project_id = ? LIMIT 1",
+      runId,
+      this.projectId,
+    );
+    if (rows.length === 0) return null;
+    const row = rows[0]!;
+    let checkpoint: unknown = null;
+    try {
+      checkpoint = JSON.parse(String(row.checkpoint)) as unknown;
+    } catch {
+      checkpoint = null;
+    }
+    return {
+      runId: String(row.run_id),
+      schemaVersion: Number(row.schema_version),
+      round: Number(row.round),
+      resumable: Number(row.resumable) === 1,
+      checkpoint,
+      updatedAt: Number(row.updated_at),
+    };
+  }
+
+  /**
+   * The most recent run of a mode whose newest checkpoint may still be
+   * resumed — what `--resume latest` names. Null when none is.
+   */
+  latestResumableRunId(mode: "change" | "audit"): string | null {
+    const row = this.store.get<{ id: string }>(
+      `SELECT r.id AS id FROM review_runs r
+       JOIN run_checkpoints c ON c.run_id = r.id AND c.project_id = r.project_id
+       WHERE r.project_id = ? AND r.mode = ? AND c.resumable = 1
+       ORDER BY r.started_at DESC LIMIT 1`,
+      this.projectId,
+      mode,
+    );
+    return row?.id ?? null;
+  }
+}

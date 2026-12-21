@@ -339,7 +339,18 @@ export function describeSessionRetry(event: unknown, sessionKind: SessionMeta["s
  */
 export interface RunEventSinkHooks {
   onInfo?: (message: string) => void;
+  /**
+   * Progress heartbeat: called while run events flow, at most once a minute.
+   * The supervisor advances the run's `updated_at` with it, so a single long
+   * session keeps the heartbeat alive between round boundaries — which is
+   * what tells a live run from a dead process's `running` row. Must not
+   * throw; a throw is ignored, like one from `onInfo`.
+   */
+  onHeartbeat?: () => void;
 }
+
+/** Longest gap between two heartbeats while events keep flowing. */
+export const RUN_HEARTBEAT_INTERVAL_MS = 60_000;
 
 /** Per-session handle handed to reviewer/verifier rounds by the supervisor. */
 export interface SessionEventEmitter {
@@ -390,6 +401,18 @@ export function createRunEventSink(
     seq += 1;
     return seq;
   };
+  let lastBeat = 0;
+  const beat = (): void => {
+    const now = Date.now();
+    if (now - lastBeat < RUN_HEARTBEAT_INTERVAL_MS) return;
+    lastBeat = now;
+    if (!hooks.onHeartbeat) return;
+    try {
+      hooks.onHeartbeat();
+    } catch {
+      // An observer must never fail the review it observes.
+    }
+  };
 
   return {
     runId,
@@ -400,6 +423,7 @@ export function createRunEventSink(
       });
     },
     progress(meta) {
+      beat();
       emitRunEvent({
         kind: "progress", runId, projectId, seq: next(), ts: Date.now(),
         phase: meta.phase, message: meta.message,
@@ -414,6 +438,7 @@ export function createRunEventSink(
       return {
         sessionStarted(prompt) {
           started = true;
+          beat();
           emitRunEvent({
             kind: "session-start", runId, projectId, seq: next(), ts: Date.now(),
             sessionId, sessionKind: meta.sessionKind, role: meta.role, model: meta.model ?? null,
@@ -431,6 +456,7 @@ export function createRunEventSink(
           });
         },
         sdkEvent(event) {
+          beat();
           // Retries are reported to the caller even when nobody watches live:
           // the progress line is the only place a local run shows them.
           const retryLine = describeSessionRetry(event, meta.sessionKind);
@@ -524,6 +550,7 @@ export function createRunEventSink(
           });
         },
         sessionEnded(error, usage) {
+          beat();
           // A session that never started (factory failure) still deserves a
           // tombstone so live viewers are not left with an open node.
           if (!started) {

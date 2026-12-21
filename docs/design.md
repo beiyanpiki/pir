@@ -170,6 +170,8 @@ unit/file coverage transitions during execution. This makes progress visible
 during long audits. Reading stored candidates does not resume them in a later
 run.
 
+A run also keeps a **checkpoint**: one JSON row per run in `run_checkpoints`, rewritten at every round boundary and at every terminal path, in the same transaction as the finding rows and the run's final status. It carries what the next round reads and nothing else persists — the reviewer's carry-over (last summary, focus, verifier feedback), the loop's counters, the coverage ledger, the budget spent, the candidate lists with their row ids, and the limits and identity the run started under. A process that dies therefore loses at most the round it was in; the checkpoint is the only thing a later continuation of the run may start from, and nothing reads it before then.
+
 A run is persisted as `completed`, `incomplete`, or `failed`. Pending
 verification, verification execution errors, unfinished discovery, or unfinished
 audit coverage prevent a clean completion. The public result also includes

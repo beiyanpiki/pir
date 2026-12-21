@@ -7,6 +7,7 @@ import {
   createRunEventSink,
   hasRunEventListeners,
   onRunEvent,
+  RUN_HEARTBEAT_INTERVAL_MS,
   writeRunManifest,
 } from "../../dist/observability/run-events.js";
 
@@ -270,4 +271,45 @@ test("session events carry the coverage pass mark (ADR 0025)", () => {
   } finally {
     unsubscribe();
   }
+});
+
+test("sink heartbeat: onHeartbeat beats at most once per interval while events flow, and a throwing hook never fails the review", (t) => {
+  const realNow = Date.now;
+  let now = 1_000_000;
+  Date.now = () => now;
+  t.after(() => { Date.now = realNow; });
+
+  let beats = 0;
+  const sink = createRunEventSink("run-heartbeat", "proj-1", { onHeartbeat: () => { beats += 1; } });
+  const counts = { rounds: 0, candidates: 0, confirmed: 0, rejected: 0, uncertain: 0, pending: 0 };
+  sink.runStarted({ mode: "change", base: "b", head: "h", model: null });
+  assert.equal(beats, 0, "the run row is written when the run starts; there is nothing to keep alive yet");
+
+  // Any event beats, none more often than the interval: a long session streaming deltas is exactly the case the round-end heartbeat misses.
+  sink.progress({ phase: "info", message: "one" });
+  const session = sink.session({ sessionKind: "reviewer", role: "code reviewer", model: null, round: 1 });
+  session.sessionStarted("prompt");
+  session.sdkEvent({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "x" } });
+  session.sdkEvent({ type: "tool_execution_end", toolCallId: "c1", toolName: "read", result: "ok" });
+  session.lineCorrected({ displayId: "F-101", path: "src/a.ts", originalStartLine: 3, startLine: 4 });
+  assert.equal(beats, 1);
+
+  now += RUN_HEARTBEAT_INTERVAL_MS - 1;
+  session.sdkEvent({ type: "tool_execution_end", toolCallId: "c2", toolName: "read", result: "ok" });
+  assert.equal(beats, 1, "inside the interval nothing beats");
+  now += 1;
+  session.sdkEvent({ type: "tool_execution_end", toolCallId: "c3", toolName: "read", result: "ok" });
+  assert.equal(beats, 2, "the first event after the interval does");
+
+  now += RUN_HEARTBEAT_INTERVAL_MS;
+  session.sessionEnded();
+  assert.equal(beats, 3, "a session ending counts as progress");
+  now += RUN_HEARTBEAT_INTERVAL_MS;
+  sink.runEnded({ status: "completed", stoppedBecause: "done", durationMs: 5, counts, findings: [] });
+  assert.equal(beats, 3, "the run's end is the terminal path's own write of the run row; the sink adds no beat for it");
+
+  // An observer must never fail the review it observes — here too.
+  const throwing = createRunEventSink("run-heartbeat-2", "proj-1", { onHeartbeat: () => { throw new Error("observer broke"); } });
+  assert.doesNotThrow(() => throwing.progress({ phase: "info", message: "still observed" }));
+  assert.doesNotThrow(() => createRunEventSink("run-heartbeat-3", "proj-1").progress({ phase: "info", message: "no hook, no heartbeat" }));
 });

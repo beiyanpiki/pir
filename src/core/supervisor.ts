@@ -38,6 +38,7 @@ import {
   type RunFindingSummary,
   type RunSessionRef,
 } from "../observability/run-events.js";
+import { captureRunIdentity, RUN_CHECKPOINT_SCHEMA_VERSION, type AuditLoopState, type FindLoopState, type RunCheckpoint, type RunLimits } from "./run-checkpoint.js";
 import path from "node:path";
 
 export interface FindOptions {
@@ -792,11 +793,9 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
   // "unlimited" (null) both build an unbounded budget, and only a positive
   // integer sets the hard, whole-run --max-tokens ceiling. Rounds, the
   // findings cap and the wall clock still bound the run.
-  const budget = new Budget({
-    maxRounds,
-    maxTokens: options.maxTokens == null ? undefined : positiveInteger(options.maxTokens, "maxTokens"),
-    maxWallClockMs: options.maxWallClockMs === undefined ? undefined : positiveInteger(options.maxWallClockMs, "maxWallClockMs"),
-  });
+  const maxTokens = options.maxTokens == null ? null : positiveInteger(options.maxTokens, "maxTokens");
+  const maxWallClockMs = options.maxWallClockMs === undefined ? undefined : positiveInteger(options.maxWallClockMs, "maxWallClockMs");
+  const budget = new Budget({ maxRounds, maxTokens: maxTokens ?? undefined, maxWallClockMs });
 
   const requestedHead = options.head ?? (await getHeadCommit(deps.repoRoot));
   // File filter: the change-mode gate runs once, before any session exists — binary,
@@ -829,7 +828,11 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
   const transcriptDir = transcriptsEnabled() ? runTranscriptDir(deps.memory.store.dbPath, run.id) : undefined;
   const startedAtMs = Date.now();
   // Retry lines from sessions (ADR 0028) go straight to the caller; the local onProgress below would re-emit their run event.
-  const sink = createRunEventSink(run.id, deps.memory.identity.projectId, { onInfo: (message) => deps.onProgress?.({ type: "info", message }) });
+  // The heartbeat beats inside a long session too, not only at round ends: it is what tells a live run from a dead process's `running` row.
+  const sink = createRunEventSink(run.id, deps.memory.identity.projectId, {
+    onInfo: (message) => deps.onProgress?.({ type: "info", message }),
+    onHeartbeat: () => deps.memory.findings.touchRun(run.id),
+  });
   const sessionFiles: RunSessionRef[] = [];
   sink.runStarted({ mode: "change", base, head, model: options.model ?? null });
   // Progress fans out to the caller AND the observability sink; round-end
@@ -940,6 +943,57 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
   // Every hunk of a diff delivered in parts is covered by delivery alone (ADR 0004 Part I as amended, dogfood F-258, F-259): a part's session reads its own part, and that must not pass for a review of a failed part's lines — its own sessions' read no more than a sibling's — nor of a remainder no slice was spare for.
   for (const { path, hunkIndex } of sliceFanout?.deliveryOnlyHunks ?? []) changeCoverage.markDeliveryOnly(path, hunkIndex);
   const sliceFailures: SliceFailure[] = [];
+  // Run checkpoint (run-checkpoint.ts): the latest safe point a `--resume` may
+  // continue from. Rewritten at every round boundary and at every terminal
+  // path, so a process that dies loses at most the round it was in.
+  const identity = captureRunIdentity({
+    mode: "change", base, head, model: options.model, verifierModel: options.verifierModel, plugins: languagePacks.active,
+    projectRulesHash: manifestProjectRules?.hash ?? null, backgroundSha256: background?.sha256 ?? null,
+  });
+  const limits: RunLimits = {
+    maxRounds, maxTokens, maxWallClockMs: maxWallClockMs ?? null, maxFindings,
+    maxVerificationsPerRound: maxVerifications, verifyConcurrency, minConfidence,
+  };
+  /**
+   * The checkpoint as the run stands. `rows` are the finding rows a terminal
+   * path has just written — the verified ones, then the pending ones, each in
+   * its state list's order — the only moment a candidate's row id is known.
+   */
+  const checkpointOf = (stoppedBecause: string | null, rows?: { verified: FindingRow[]; pending: FindingRow[] }): RunCheckpoint<FindLoopState> => ({
+    schemaVersion: RUN_CHECKPOINT_SCHEMA_VERSION,
+    mode: "change",
+    identity,
+    startedAt: run.startedAt,
+    round: state.round,
+    stoppedBecause,
+    limits,
+    options: {
+      angles: angles.map((angle) => angle.id), slices: options.slices ?? "auto",
+      pluginMode: options.pluginMode ?? "auto", manualPlugins: options.manualPlugins ?? [],
+    },
+    resumes: [],
+    budget: budget.snapshot(),
+    sessions: sessionFiles,
+    loop: {
+      needsReview, coveragePasses, sliceFailures,
+      review: {
+        round: state.round, dryRounds: state.dryRounds, focus: state.focus, priorSummary: state.priorSummary,
+        investigationFeedback: state.investigationFeedback, rounds: state.rounds, stoppedBecause: state.stoppedBecause,
+      },
+      errors,
+      known: state.known,
+      pending: state.pending.map((candidate, index) => ({
+        index: state.known.indexOf(candidate),
+        ...(rows?.pending[index] ? { rowId: rows.pending[index]!.id } : {}),
+      })),
+      verified: state.verified.map((finding, index) => ({ ...finding, ...(rows?.verified[index] ? { rowId: rows.verified[index]!.id } : {}) })),
+      changeCoverage: changeCoverage.exportState(),
+    },
+  });
+  /** `resumable` is the store's own column: whether a resume may continue from this checkpoint at all. */
+  const saveCheckpoint = (resumable: boolean, stoppedBecause: string | null, rows?: { verified: FindingRow[]; pending: FindingRow[] }): void => {
+    deps.memory.checkpoints.save(run.id, checkpointOf(stoppedBecause, rows), resumable);
+  };
   /**
    * What became of a failed slice's diff is known only once the run is over: a coverage pass may have delivered it, or a budget or the cap may have ended the run first. The ledger's count is taken when the slice fails and again wherever the run ends (dogfood F-241).
    */
@@ -1266,6 +1320,8 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
       // Information gain counts non-rejected verdicts; drained.verified
       // includes rejections, which are dry by definition.
       calculateInformationGain(state, freshCount, drained.confirmed + drained.uncertain + drained.suppressed);
+      // The round boundary is a safe point: everything the next round reads is settled by now.
+      saveCheckpoint(true, null);
       onProgress({ type: "round-end", round: state.round, message: `round ${state.round}: ${freshCount} new, ${drained.confirmed} confirmed, ${drained.rejected} rejected, ${drained.uncertain} uncertain, ${state.pending.length} pending` });
     }
   } catch (error) {
@@ -1281,17 +1337,25 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
         for (const read of error.coverageEvidence?.reads ?? []) changeCoverage.recordRead(read.path, read.range);
       }
     }
-    const failureRows = [
-      ...state.verified.map((finding) => deps.memory.findings.insert(finding, run.id)),
-      ...state.pending.map((candidate) => deps.memory.findings.insert({ ...candidate, status: "candidate", memoryMatches: [] }, run.id)),
-    ];
-    mapSessionFindingIds(sessionFiles, failureRows, [...state.verified, ...state.pending]);
-    deps.memory.findings.finishRun(run.id, {
-      rounds: state.round, candidates: state.known.length, confirmed: state.verified.filter((f) => f.status === "confirmed").length,
-      rejected: state.verified.filter((f) => f.status === "rejected").length, uncertain: state.verified.filter((f) => f.status === "uncertain").length,
-      status: "failed", notes: error instanceof Error ? error.message : String(error),
-    });
     const failureMessage = error instanceof Error ? error.message : String(error);
+    // The finding rows, the run row and the checkpoint land in one commit: a
+    // resume that found some of them and not the rest would write the
+    // findings twice.
+    deps.memory.store.transaction(() => {
+      const verifiedCount = state.verified.length;
+      const failureRows = [
+        ...state.verified.map((finding) => deps.memory.findings.insert(finding, run.id)),
+        ...state.pending.map((candidate) => deps.memory.findings.insert({ ...candidate, status: "candidate", memoryMatches: [] }, run.id)),
+      ];
+      mapSessionFindingIds(sessionFiles, failureRows, [...state.verified, ...state.pending]);
+      deps.memory.findings.finishRun(run.id, {
+        rounds: state.round, candidates: state.known.length, confirmed: state.verified.filter((f) => f.status === "confirmed").length,
+        rejected: state.verified.filter((f) => f.status === "rejected").length, uncertain: state.verified.filter((f) => f.status === "uncertain").length,
+        status: "failed", notes: failureMessage,
+      });
+      // A failed run can be resumed: a session that failed is no verdict on the change, and the checkpoint holds what the next round needs.
+      saveCheckpoint(true, failureMessage, { verified: failureRows.slice(0, verifiedCount), pending: failureRows.slice(verifiedCount) });
+    }, { immediate: true });
     sink.runEnded({
       status: "failed", stoppedBecause: failureMessage, durationMs: budget.elapsedMs,
       ...(budget.usage ? { usage: budget.usage } : {}),
@@ -1325,19 +1389,27 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
   accountSliceFailures();
   const incomplete = state.pending.length > 0 || errors.verificationErrors > 0 ||
     (needsReview && state.stoppedBecause !== "reviewer signaled completion") || sliceFailures.length > 0;
-  const persisted = state.verified.map((f) => deps.memory.findings.insert(f, run.id));
-  const pendingFindings = state.pending.map((candidate) => deps.memory.findings.insert({ ...candidate, status: "candidate", memoryMatches: [] }, run.id));
-  mapSessionFindingIds(sessionFiles, [...persisted, ...pendingFindings], [...state.verified, ...state.pending]);
+  // The finding rows, the run row and the checkpoint land in one commit: a
+  // resume that found the rows without the checkpoint that names them would
+  // write the findings twice.
+  const { persisted, pendingFindings } = deps.memory.store.transaction(() => {
+    const persisted = state.verified.map((f) => deps.memory.findings.insert(f, run.id));
+    const pendingFindings = state.pending.map((candidate) => deps.memory.findings.insert({ ...candidate, status: "candidate", memoryMatches: [] }, run.id));
+    mapSessionFindingIds(sessionFiles, [...persisted, ...pendingFindings], [...state.verified, ...state.pending]);
+    deps.memory.findings.finishRun(run.id, {
+      rounds: state.round, candidates: state.known.length,
+      confirmed: state.verified.filter((f) => f.status === "confirmed").length,
+      rejected: state.verified.filter((f) => f.status === "rejected").length,
+      uncertain: state.verified.filter((f) => f.status === "uncertain").length,
+      status: incomplete ? "incomplete" : "completed",
+      notes: `${state.stoppedBecause ?? "completed"}; ${state.pending.length} pending${sliceFailures.length > 0 ? `; ${sliceFailures.length} slice(s) failed: ${sliceFailures.map((failure) => failure.slice).join(", ")}` : ""}`,
+    });
+    // An incomplete run can be resumed from here; a completed one has nothing left to continue.
+    saveCheckpoint(incomplete, state.stoppedBecause ?? "completed", { verified: persisted, pending: pendingFindings });
+    return { persisted, pendingFindings };
+  }, { immediate: true });
   const runVerdict = computeRunVerdict(state);
   const lowConfidenceFindings = lowConfidenceRows(persisted, minConfidence);
-  deps.memory.findings.finishRun(run.id, {
-    rounds: state.round, candidates: state.known.length,
-    confirmed: state.verified.filter((f) => f.status === "confirmed").length,
-    rejected: state.verified.filter((f) => f.status === "rejected").length,
-    uncertain: state.verified.filter((f) => f.status === "uncertain").length,
-    status: incomplete ? "incomplete" : "completed",
-    notes: `${state.stoppedBecause ?? "completed"}; ${state.pending.length} pending${sliceFailures.length > 0 ? `; ${sliceFailures.length} slice(s) failed: ${sliceFailures.map((failure) => failure.slice).join(", ")}` : ""}`,
-  });
   onProgress({ type: "done", message: `stopped: ${state.stoppedBecause ?? "completed"}; ${state.pending.length} pending` });
   sink.runEnded({
     status: incomplete ? "incomplete" : "completed",
@@ -1500,11 +1572,9 @@ export async function auditIssues(deps: AuditDeps): Promise<AuditOutcome> {
   const maxUnitAttempts = DEFAULT_MAX_UNIT_ATTEMPTS;
   // Budget scope: audit keeps the pre-budget semantics — no default ceiling, only an
   // explicit --max-tokens ("unlimited"/null removes it like an absent flag).
-  const budget = new Budget({
-    maxRounds: Number.MAX_SAFE_INTEGER,
-    maxTokens: options.maxTokens == null ? undefined : positiveInteger(options.maxTokens, "maxTokens"),
-    maxWallClockMs: options.maxWallClockMs === undefined ? undefined : positiveInteger(options.maxWallClockMs, "maxWallClockMs"),
-  });
+  const maxTokens = options.maxTokens == null ? null : positiveInteger(options.maxTokens, "maxTokens");
+  const maxWallClockMs = options.maxWallClockMs === undefined ? undefined : positiveInteger(options.maxWallClockMs, "maxWallClockMs");
+  const budget = new Budget({ maxRounds: Number.MAX_SAFE_INTEGER, maxTokens: maxTokens ?? undefined, maxWallClockMs });
 
   const head = options.head ?? (await getHeadCommit(deps.repoRoot));
   const snapshot = await buildRepoSnapshot(deps.repoRoot, head, {
@@ -1536,7 +1606,11 @@ export async function auditIssues(deps: AuditDeps): Promise<AuditOutcome> {
   const transcriptDir = transcriptsEnabled() ? runTranscriptDir(deps.memory.store.dbPath, run.id) : undefined;
   const startedAtMs = Date.now();
   // Retry lines from sessions (ADR 0028) go straight to the caller; the local onProgress below would re-emit their run event.
-  const sink = createRunEventSink(run.id, deps.memory.identity.projectId, { onInfo: (message) => deps.onProgress?.({ type: "info", message }) });
+  // The heartbeat beats inside a long session too, not only between units: it is what tells a live run from a dead process's `running` row.
+  const sink = createRunEventSink(run.id, deps.memory.identity.projectId, {
+    onInfo: (message) => deps.onProgress?.({ type: "info", message }),
+    onHeartbeat: () => deps.memory.findings.touchRun(run.id),
+  });
   const sessionFiles: RunSessionRef[] = [];
   sink.runStarted({ mode: "audit", base: null, head, model: options.model ?? null });
   const onProgress = (event: FindEvent): void => {
@@ -1623,6 +1697,42 @@ export async function auditIssues(deps: AuditDeps): Promise<AuditOutcome> {
     ledger.markUnit(unitId, state, reason);
     persistUnit(unitId);
   };
+  // Run checkpoint (run-checkpoint.ts): the latest safe point a `--resume` may
+  // continue from, rewritten at every round boundary and at every terminal
+  // path. An audit's findings and its ledger are rows already; what only the
+  // checkpoint keeps is the loop's own carry-over.
+  const identity = captureRunIdentity({
+    mode: "audit", base: null, head: snapshot.commit, model: options.model, verifierModel: options.verifierModel, plugins: languagePacks.active,
+  });
+  const limits: RunLimits = {
+    maxRounds: null, maxTokens, maxWallClockMs: maxWallClockMs ?? null, maxFindings,
+    maxVerificationsPerRound: maxVerifications, verifyConcurrency, minConfidence,
+  };
+  const checkpointOf = (stoppedBecause: string | null): RunCheckpoint<AuditLoopState> => ({
+    schemaVersion: RUN_CHECKPOINT_SCHEMA_VERSION,
+    mode: "audit",
+    identity,
+    startedAt: run.startedAt,
+    round: state.round,
+    stoppedBecause,
+    limits,
+    options: { pluginMode: options.pluginMode ?? "auto", manualPlugins: options.manualPlugins ?? [] },
+    resumes: [],
+    budget: budget.snapshot(),
+    sessions: sessionFiles,
+    loop: {
+      review: {
+        round: state.round, dryRounds: state.dryRounds, focus: state.focus, priorSummary: state.priorSummary,
+        investigationFeedback: state.investigationFeedback, rounds: state.rounds, stoppedBecause: state.stoppedBecause,
+      },
+      errors,
+      unitSummaries: Object.fromEntries(unitSummaries),
+    },
+  });
+  /** `resumable` is the store's own column: whether a resume may continue from this checkpoint at all. */
+  const saveCheckpoint = (resumable: boolean, stoppedBecause: string | null): void => {
+    deps.memory.checkpoints.save(run.id, checkpointOf(stoppedBecause), resumable);
+  };
 
   try {
     while (true) {
@@ -1653,6 +1763,7 @@ export async function auditIssues(deps: AuditDeps): Promise<AuditOutcome> {
           pending: state.pending.length, reviewerRan: false, summary: "Verified queued candidates",
         });
         deps.memory.findings.touchRun(run.id);
+        saveCheckpoint(true, null);
         onProgress({ type: "round-end", round: state.round, message: `verification drain: ${drained.confirmed} confirmed, ${drained.rejected} rejected, ${drained.uncertain} uncertain, ${state.pending.length} pending` });
         continue;
       }
@@ -1705,6 +1816,7 @@ export async function auditIssues(deps: AuditDeps): Promise<AuditOutcome> {
             confirmed: 0, rejected: 0, uncertain: 0, suppressed: 0, pending: state.pending.length,
             reviewerRan: true, summary: `reviewer failed on unit ${unit.id}: ${error.message}`,
           });
+          saveCheckpoint(true, null);
           onProgress({ type: "round-end", round: state.round, message: `unit ${unit.id} failed: ${error.message}` });
           continue;
         }
@@ -1748,22 +1860,29 @@ export async function auditIssues(deps: AuditDeps): Promise<AuditOutcome> {
         reviewerRan: true, summary: `unit ${unit.id} (${unit.module}): ${result.summary}`,
       });
       expandFrontier(state, result, []);
+      saveCheckpoint(true, null);
       onProgress({ type: "round-end", round: state.round, message: `unit ${unit.id}: ${dedup.fresh.length} new candidates, ${state.pending.length} pending verification` });
     }
   } catch (error) {
-    const failureRows = state.verified.map((finding) => persistVerified(finding));
-    const pendingRows = state.pending
-      .map((candidate) => candidate.displayId ? rowByCandidate.get(candidate.displayId) : undefined)
-      .filter((row): row is FindingRow => row !== undefined);
-    mapSessionFindingIds(sessionFiles, [...failureRows, ...pendingRows], [...state.verified, ...state.pending], runtimeIds);
     const failureMessage = error instanceof Error ? error.message : String(error);
-    deps.memory.findings.finishRun(run.id, {
-      rounds: state.round, candidates: state.known.length,
-      confirmed: state.verified.filter((f) => f.status === "confirmed").length,
-      rejected: state.verified.filter((f) => f.status === "rejected").length,
-      uncertain: state.verified.filter((f) => f.status === "uncertain").length,
-      status: "failed", notes: failureMessage,
-    });
+    // The verdicts still in flight, the run row and the checkpoint land in
+    // one commit: a resume reads them as a pair.
+    deps.memory.store.transaction(() => {
+      const failureRows = state.verified.map((finding) => persistVerified(finding));
+      const pendingRows = state.pending
+        .map((candidate) => candidate.displayId ? rowByCandidate.get(candidate.displayId) : undefined)
+        .filter((row): row is FindingRow => row !== undefined);
+      mapSessionFindingIds(sessionFiles, [...failureRows, ...pendingRows], [...state.verified, ...state.pending], runtimeIds);
+      deps.memory.findings.finishRun(run.id, {
+        rounds: state.round, candidates: state.known.length,
+        confirmed: state.verified.filter((f) => f.status === "confirmed").length,
+        rejected: state.verified.filter((f) => f.status === "rejected").length,
+        uncertain: state.verified.filter((f) => f.status === "uncertain").length,
+        status: "failed", notes: failureMessage,
+      });
+      // A failed audit can be resumed: its ledger and its rows say how far it got.
+      saveCheckpoint(true, failureMessage);
+    }, { immediate: true });
     // A failed audit still leaves its authoritative ledger: how far it got is
     // the first question any post-mortem asks (#38).
     deps.memory.audit.persistRunState(run.id, {
@@ -1802,14 +1921,6 @@ export async function auditIssues(deps: AuditDeps): Promise<AuditOutcome> {
   if (coverage.filesBlocked > 0) incompleteReasons.push(`${coverage.filesBlocked} files blocked`);
   if (coverage.filesFailed > 0) incompleteReasons.push(`${coverage.filesFailed} files failed`);
   const incomplete = incompleteReasons.length > 0;
-  deps.memory.findings.finishRun(run.id, {
-    rounds: state.round, candidates: state.known.length,
-    confirmed: state.verified.filter((f) => f.status === "confirmed").length,
-    rejected: state.verified.filter((f) => f.status === "rejected").length,
-    uncertain: state.verified.filter((f) => f.status === "uncertain").length,
-    status: incomplete ? "incomplete" : "completed",
-    notes: `${stoppedBecause}; ${incompleteReasons.join("; ") || "full scope reviewed"}`,
-  });
   await deps.memory.audit.persistRunState(run.id, {
     snapshot: { commit: snapshot.commit, treeId: snapshot.treeId, scopeVersion: snapshot.scopeVersion, plannerVersion: PLANNER_VERSION, scope: snapshot.scope },
     coverage,
@@ -1833,6 +1944,21 @@ export async function auditIssues(deps: AuditDeps): Promise<AuditOutcome> {
     .map((candidate) => (candidate.displayId ? rowByCandidate.get(candidate.displayId) : undefined))
     .filter((row): row is FindingRow => row !== undefined);
   mapSessionFindingIds(sessionFiles, [...persisted, ...pendingFindings], [...state.verified, ...state.pending], runtimeIds);
+  // The run row and the checkpoint land in one commit, after the transcript
+  // refs carry their finding ids: a resume reads them as a pair, and carries
+  // those refs on. An incomplete audit can be resumed from here; a completed
+  // one has nothing left to continue.
+  deps.memory.store.transaction(() => {
+    deps.memory.findings.finishRun(run.id, {
+      rounds: state.round, candidates: state.known.length,
+      confirmed: state.verified.filter((f) => f.status === "confirmed").length,
+      rejected: state.verified.filter((f) => f.status === "rejected").length,
+      uncertain: state.verified.filter((f) => f.status === "uncertain").length,
+      status: incomplete ? "incomplete" : "completed",
+      notes: `${stoppedBecause}; ${incompleteReasons.join("; ") || "full scope reviewed"}`,
+    });
+    saveCheckpoint(incomplete, stoppedBecause);
+  }, { immediate: true });
   const runVerdict = computeRunVerdict(state);
   const lowConfidenceFindings = lowConfidenceRows(persisted, minConfidence);
   // ADR 0006 (default budget): audit has no default ceiling, but an explicit --max-tokens

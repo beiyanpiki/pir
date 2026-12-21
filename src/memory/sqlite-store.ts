@@ -21,6 +21,10 @@ export interface TransactionOptions {
    * another writer that commits in between. BEGIN IMMEDIATE serializes those
    * writers up front; the default stays deferred so existing callers keep
    * their current locking behavior.
+   *
+   * A transaction that wraps work asking for `immediate` must itself be
+   * opened with it: the outermost BEGIN is the one that applies, and a
+   * deferred transaction cannot be upgraded once it has read.
    */
   immediate?: boolean;
 }
@@ -30,6 +34,16 @@ export interface TransactionOptions {
  * tracked in _migrations, and a transaction helper. No external dependencies.
  */
 export class SqliteStore {
+  /** Nesting depth of `transaction`: 0 when no transaction is open on this connection. */
+  private transactionDepth = 0;
+  /** Whether the open outermost transaction took the write lock at BEGIN. */
+  private transactionImmediate = false;
+  /**
+   * The error a joined (nested) transaction's body threw. SQLite has no
+   * partial rollback here, so the outermost transaction undoes everything.
+   */
+  private joinedFailure: { error: unknown } | null = null;
+
   private constructor(
     readonly db: DatabaseSync,
     readonly dbPath: string,
@@ -91,15 +105,52 @@ export class SqliteStore {
     }
   }
 
+  /**
+   * Run `fn` in a transaction. Re-entrant: a call made while a transaction is
+   * open on this connection joins it instead of failing on a nested BEGIN, so
+   * a caller can make an existing transactional write part of a larger atomic
+   * unit (finding rows, the run row and the run's checkpoint in one commit).
+   *
+   * A joined transaction is all-or-nothing with the one it joined. Its body
+   * cannot roll back on its own, so when it throws, the error is recorded and
+   * rethrown for the outermost transaction to act on: that one rolls
+   * everything back — also when its own body caught the error and returned —
+   * and rethrows it. A joined transaction that asks for `immediate` under a
+   * deferred outer one is refused: the guarantee it asks for cannot be given
+   * any more.
+   */
   transaction<T>(fn: () => T, options: TransactionOptions = {}): T {
+    if (this.transactionDepth > 0) {
+      if (options.immediate && !this.transactionImmediate) {
+        throw new Error("transaction: a joined transaction asked for the write lock at BEGIN, but the open transaction is deferred — open the outer transaction with { immediate: true }");
+      }
+      this.transactionDepth += 1;
+      try {
+        return fn();
+      } catch (error) {
+        this.joinedFailure ??= { error };
+        throw error;
+      } finally {
+        this.transactionDepth -= 1;
+      }
+    }
     this.db.exec(options.immediate ? "BEGIN IMMEDIATE" : "BEGIN");
+    this.transactionDepth = 1;
+    this.transactionImmediate = options.immediate === true;
+    // No reset of joinedFailure here: an outermost call only starts once the
+    // previous one's `finally` has cleared it.
     try {
       const result = fn();
+      if (this.joinedFailure) throw this.joinedFailure.error;
       this.db.exec("COMMIT");
       return result;
     } catch (err) {
       this.db.exec("ROLLBACK");
       throw err;
+    } finally {
+      this.transactionDepth = 0;
+      this.transactionImmediate = false;
+      this.joinedFailure = null;
     }
   }
 
