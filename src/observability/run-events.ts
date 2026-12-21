@@ -6,6 +6,7 @@ import type { RoundInfo } from "../core/review-state.js";
 import type { CoverageSummary } from "../core/coverage.js";
 import type { AnchorLineCorrection } from "../findings/types.js";
 import type { ActivePack } from "../plugins/index.js";
+import type { RunResumeRecord } from "../core/run-checkpoint.js";
 
 /**
  * Process-wide observation channel for review runs. The supervisor (and only
@@ -648,6 +649,12 @@ export interface RunManifest {
   rounds: RoundInfo[];
   plugins: ActivePack[];
   sessions: RunSessionRef[];
+  /**
+   * ADR 0029: the earlier segments that resumed this run, oldest first —
+   * absent when the run ran in one. `rounds`, `sessions` and `usage` are the
+   * whole run's, every segment together.
+   */
+  resumes?: RunResumeRecord[];
   usage?: SessionUsage;
   durationMs: number;
   estimatedTokens: number;

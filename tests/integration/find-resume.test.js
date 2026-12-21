@@ -1,0 +1,352 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import path from "node:path";
+import { createTempGitRepo, readWholeDiff, submitVerdictWithEvidence } from "../fixtures/helpers.js";
+import { createAppContext } from "../../dist/app/context.js";
+import { findIssues } from "../../dist/core/supervisor.js";
+import { ResumeRefusedError, RESUME_HEARTBEAT_STALE_MS } from "../../dist/core/resume.js";
+import { resolveUserBackground } from "../../dist/core/user-background.js";
+
+/**
+ * `find --resume` (ADR 0029 Part I): a change review that stopped continues
+ * under its own run id from the checkpoint it kept. The rounds and tokens
+ * already spent count against the limits, pending candidates are verified
+ * where they stood, a verified row is never rewritten, a run that cannot get
+ * past what stopped it is refused before any session exists, and a process
+ * that died is told from a live one by the heartbeat.
+ */
+
+/** What every scripted session reports: measured usage, so a sum across segments is exact. */
+const USAGE = { inputTokens: 10, outputTokens: 2, totalTokens: 12 };
+
+async function fixture(prefix = "pir-resume-") {
+  const repo = createTempGitRepo(prefix);
+  repo.write("src/counter.ts", "export const next = (n: number) => n + 1;\n");
+  repo.commit("baseline");
+  repo.write("src/counter.ts", "export const next = (n: number) => n + 2;\n");
+  repo.commit("change");
+  const dbPath = path.join(repo.dir, "memory.sqlite");
+  const ctx = await createAppContext(repo.dir, { noSyncIndex: true, dbPath });
+  return { repo, dbPath, ctx, cleanup() { try { ctx.memory.close(); } catch { /* already closed by the test */ } repo.cleanup(); } };
+}
+
+/**
+ * A session factory over two scripts. `sessions` is every session the run
+ * started, `prompts` every prompt by role — what tells a resumed segment
+ * from the one it continued.
+ */
+function factory(reviewer, verifier) {
+  const sessions = [];
+  const prompts = [];
+  return {
+    sessions,
+    prompts,
+    async createSession(config) {
+      sessions.push(config);
+      return {
+        async prompt(text) {
+          const tools = (name) => {
+            const found = config.tools.find((tool) => tool.name === name);
+            assert.ok(found, `missing tool ${name}`);
+            return found;
+          };
+          if (config.systemRole === "code reviewer") await readWholeDiff(tools);
+          prompts.push({ role: config.systemRole, text });
+          await (config.systemRole === "code reviewer" ? reviewer : verifier)(tools, text, config);
+        },
+        getLastAssistantText: () => "done",
+        getLastAssistantError: () => undefined,
+        getUsage: () => ({ ...USAGE }),
+        dispose() {},
+      };
+    },
+  };
+}
+
+/** A factory whose one job is to prove nothing was started. */
+function idleFactory() {
+  const refuse = async () => { assert.fail("no session may start"); };
+  return factory(refuse, refuse);
+}
+
+async function record(tools, index, severity = "P1") {
+  const result = await tools("record_candidate").execute({
+    title: `Defect ${index}`, claim: `Independent failure ${index}`, trigger: `input path ${index}`,
+    category: "correctness", severity,
+    anchors: [{ path: "src/counter.ts", startLine: 1 }],
+    evidence: [{ kind: "code", path: "src/counter.ts", startLine: 1, excerpt: "n + 2" }],
+  });
+  assert.ok(!result.text.startsWith("ERROR"), result.text);
+}
+
+async function finish(tools, nextFocus = []) {
+  const result = await tools("finish_round").execute({ summary: "Inspected counter changes", nextFocus, needsMoreRounds: nextFocus.length > 0 });
+  assert.ok(!result.text.startsWith("ERROR"), result.text);
+}
+
+const reject = async (tools) => {
+  await submitVerdictWithEvidence(tools, { verdict: "rejected", rationale: "The caller rules this input out" }, "src/counter.ts");
+};
+
+const refused = (pattern) => (error) => error instanceof ResumeRefusedError && pattern.test(error.message);
+
+test("resume: a run stopped by its round limit continues under its own id, and nothing is discovered or written twice", async () => {
+  const f = await fixture();
+  const first = factory(async (tools) => {
+    for (let i = 0; i < 3; i++) await record(tools, i);
+    await finish(tools, ["the counter's callers"]);
+  }, reject);
+  let verdicts = 0;
+  const second = factory(async (tools) => { await finish(tools); }, async (tools) => {
+    verdicts += 1;
+    await submitVerdictWithEvidence(tools, { verdict: verdicts === 1 ? "confirmed" : "rejected", rationale: `Verifier ${verdicts} checked the arithmetic` }, "src/counter.ts");
+  });
+  try {
+    const before = await findIssues({ ...f.ctx, factory: first, options: { maxRounds: 1, maxVerificationsPerRound: 1 } });
+    assert.equal(before.stoppedBecause, "max rounds reached (1)");
+    assert.equal(before.incomplete, true);
+    assert.equal(before.pendingCandidates, 2);
+    assert.equal(before.resumed, false);
+    assert.equal(before.limits.maxRounds, 1);
+    assert.equal(before.usage.totalTokens, 2 * USAGE.totalTokens, "one reviewer and one verifier");
+    const candidateRows = f.ctx.memory.findings.list({ status: "candidate" });
+    assert.equal(candidateRows.length, 2);
+
+    const after = await findIssues({ ...f.ctx, factory: second, options: { maxRounds: 3, maxVerificationsPerRound: 8, resume: { selector: before.runId } } });
+
+    // The same run, going on where it stopped: round 2 verifies what was queued, round 3 is the discovery the reviewer asked for.
+    assert.equal(after.runId, before.runId);
+    assert.equal(after.resumed, true);
+    assert.deepEqual(after.rounds.map((round) => round.round), [1, 2, 3]);
+    assert.equal(after.stoppedBecause, "reviewer signaled completion");
+    assert.equal(after.incomplete, false);
+    assert.equal(after.limits.maxRounds, 3, "the raise is what the resumed segment ran under");
+    assert.equal(second.sessions.length, 3, "two verifiers and one reviewer: nothing an earlier segment decided is asked again");
+    assert.equal(verdicts, 2, "the pending candidates were verified, not discovered again");
+    // Rounds and tokens are cumulative: the resumed segment's report is the whole run's.
+    assert.equal(after.usage.totalTokens, 5 * USAGE.totalTokens);
+    assert.equal(after.estimatedTokens, 5 * USAGE.totalTokens);
+    assert.equal(after.rounds.length, 3);
+    // The discovery round of the resumed segment carries the first segment's round over: its summary and its focus.
+    const discovery = second.prompts.filter((prompt) => prompt.role === "code reviewer");
+    assert.equal(discovery.length, 1);
+    assert.match(discovery[0].text, /Inspected counter changes/);
+    assert.match(discovery[0].text, /the counter's callers/);
+
+    // The two pending candidates' rows became their verdicts' rows in place.
+    const rows = f.ctx.memory.findings.list();
+    assert.equal(rows.length, 3, "no finding of the resumed run was written twice");
+    assert.equal(f.ctx.memory.findings.list({ status: "candidate" }).length, 0);
+    for (const candidate of candidateRows) {
+      const row = f.ctx.memory.findings.get(candidate.id);
+      assert.ok(row, `row ${candidate.displayId} is the verdict's row`);
+      assert.equal(row.displayId, candidate.displayId);
+      assert.equal(row.status === "confirmed" || row.status === "rejected", true);
+    }
+    assert.deepEqual(after.findings.map((row) => row.id).sort(), rows.map((row) => row.id).sort(), "the report is every finding of the run");
+    // One run row, with the whole run's verdict.
+    const run = f.ctx.memory.findings.runById(after.runId);
+    assert.equal(run.status, "completed");
+    assert.equal(run.rounds, 3);
+    assert.equal(run.candidates, 3);
+    assert.equal(run.confirmed, 1);
+    assert.equal(f.ctx.memory.store.get("SELECT COUNT(*) AS n FROM review_runs").n, 1, "one run, one row");
+    // And its checkpoint records the segment that resumed it.
+    const stored = f.ctx.memory.checkpoints.load(after.runId);
+    assert.equal(stored.resumable, false, "nothing is left to continue");
+    assert.equal(stored.round, 3);
+    assert.equal(stored.checkpoint.startedAt, run.startedAt, "the run's first start, not the resume's");
+    assert.equal(stored.checkpoint.resumes.length, 1);
+    assert.equal(stored.checkpoint.resumes[0].fromStoppedBecause, "max rounds reached (1)");
+    assert.equal(stored.checkpoint.resumes[0].limits.maxRounds, 3);
+    assert.ok(stored.checkpoint.resumes[0].startedAt >= stored.checkpoint.startedAt);
+    assert.equal(stored.checkpoint.loop.review.rounds.length, 3, "the rounds of both segments");
+    assert.equal(stored.checkpoint.loop.known.length, 3, "dedup keeps every candidate an earlier segment collected");
+  } finally { f.cleanup(); }
+});
+
+test("resume: a verified row stands as the user left it between two segments", async () => {
+  const f = await fixture();
+  let verdicts = 0;
+  const first = factory(async (tools) => {
+    await record(tools, 0);
+    await record(tools, 1);
+    await finish(tools, ["the counter's callers"]);
+  }, async (tools) => {
+    verdicts += 1;
+    await submitVerdictWithEvidence(tools, { verdict: verdicts === 1 ? "confirmed" : "rejected", rationale: `Verifier ${verdicts} checked the arithmetic` }, "src/counter.ts");
+  });
+  const second = factory(async (tools) => { await finish(tools); }, reject);
+  try {
+    const before = await findIssues({ ...f.ctx, factory: first, options: { maxRounds: 1 } });
+    assert.equal(before.stoppedBecause, "max rounds reached (1)");
+    assert.equal(before.incomplete, true, "the reviewer asked for another round");
+    const confirmed = before.findings.find((row) => row.status === "confirmed");
+    assert.ok(confirmed);
+    // Between the two segments the user decides the confirmed finding is expected (`pir feedback F-N expected`); its row is the record of that.
+    f.ctx.memory.findings.updateStatus(confirmed.id, "expected");
+    const decided = f.ctx.memory.findings.get(confirmed.id);
+
+    const after = await findIssues({ ...f.ctx, factory: second, options: { maxRounds: 2, resume: { selector: before.runId } } });
+
+    assert.equal(after.incomplete, false);
+    const row = f.ctx.memory.findings.get(confirmed.id);
+    assert.equal(row.status, "expected");
+    assert.equal(row.updatedAt, decided.updatedAt, "the resumed run did not so much as touch the row");
+    assert.equal(after.findings.find((finding) => finding.id === confirmed.id).status, "expected", "and reports it as it stands");
+    assert.equal(f.ctx.memory.findings.list().length, 2, "and wrote nothing beside it");
+  } finally { f.cleanup(); }
+});
+
+test("resume: a run that would stop where it stands is refused before any session, naming the limit to raise", async () => {
+  const f = await fixture();
+  const first = factory(async (tools) => { await record(tools, 0); await finish(tools, ["the counter's callers"]); }, reject);
+  const idle = idleFactory();
+  try {
+    const before = await findIssues({ ...f.ctx, factory: first, options: { maxRounds: 1, maxVerificationsPerRound: 1 } });
+    assert.equal(before.stoppedBecause, "max rounds reached (1)");
+
+    // Rounds: inherited or restated, the limit is still spent.
+    await assert.rejects(findIssues({ ...f.ctx, factory: idle, options: { resume: { selector: before.runId } } }), refused(/has already run 1 round\(s\), and rounds are cumulative across a resume: --max-rounds must be above 1 \(try --max-rounds 3\)$/));
+    await assert.rejects(findIssues({ ...f.ctx, factory: idle, options: { maxRounds: 1, resume: { selector: before.runId } } }), refused(/--max-rounds must be above 1/));
+    assert.equal(idle.sessions.length, 0);
+    assert.equal(f.ctx.memory.findings.runById(before.runId).status, "incomplete", "a refused resume leaves the run exactly as it was");
+
+    // A completed run has nothing to continue.
+    const done = await findIssues({ ...f.ctx, factory: factory(async (tools) => { await finish(tools); }, reject) });
+    assert.equal(done.incomplete, false);
+    await assert.rejects(findIssues({ ...f.ctx, factory: idle, options: { maxRounds: 9, resume: { selector: done.runId } } }), refused(/is complete: there is nothing to continue/));
+
+    // A run whose reviewer signaled completion and left only a verifier error behind has nothing a resume can pick up either.
+    const errored = factory(async (tools) => { await record(tools, 0); await finish(tools); }, async (tools) => {
+      await submitVerdictWithEvidence(tools, { verdict: "uncertain", rationale: "The provider cut the response short", uncertaintyReason: "provider-error" }, "src/counter.ts");
+    });
+    const broken = await findIssues({ ...f.ctx, factory: errored });
+    assert.equal(broken.stoppedBecause, "reviewer signaled completion");
+    assert.equal(broken.incomplete, true);
+    await assert.rejects(findIssues({ ...f.ctx, factory: idle, options: { maxRounds: 9, resume: { selector: broken.runId } } }), refused(/has nothing a resume can continue: it stopped because reviewer signaled completion, and no limit lifts that$/));
+    assert.equal(idle.sessions.length, 0);
+  } finally { f.cleanup(); }
+
+  // Tokens: what was already spent is what the new ceiling has to clear.
+  const g = await fixture();
+  const spender = factory(async (tools) => { await record(tools, 0); await finish(tools, ["the counter's callers"]); }, reject);
+  const idleToo = idleFactory();
+  try {
+    const before = await findIssues({ ...g.ctx, factory: spender, options: { maxRounds: 5, maxTokens: USAGE.totalTokens } });
+    assert.match(before.stoppedBecause, /token budget exhausted \(12 tokens\)/);
+    assert.equal(before.pendingCandidates, 1, "the ceiling refused the verifier");
+    await assert.rejects(findIssues({ ...g.ctx, factory: idleToo, options: { maxRounds: 9, resume: { selector: before.runId } } }), refused(/has already spent 12 tokens, and tokens are cumulative across a resume: --max-tokens must be above that or unlimited \(try --max-tokens 18\)$/));
+    await assert.rejects(findIssues({ ...g.ctx, factory: idleToo, options: { maxTokens: USAGE.totalTokens, resume: { selector: before.runId } } }), refused(/--max-tokens must be above that or unlimited/));
+    assert.equal(idleToo.sessions.length, 0);
+
+    // Raised: the run goes on, and the 12 tokens already spent are part of its account.
+    const after = await findIssues({ ...g.ctx, factory: factory(async (tools) => { await finish(tools); }, reject), options: { maxRounds: 9, maxTokens: 100, resume: { selector: before.runId } } });
+    assert.equal(after.runId, before.runId);
+    assert.equal(after.incomplete, false);
+    assert.equal(after.estimatedTokens, 3 * USAGE.totalTokens, "the spent tokens, the queued candidate's verifier, and the discovery round");
+    assert.equal(after.limits.maxTokens, 100);
+    assert.equal(after.limits.maxRounds, 9);
+    // `latest` names the most recent run that stopped with work left — not this one, now that it is complete.
+    assert.equal(g.ctx.memory.checkpoints.latestResumableRunId("change"), null);
+    const stoppedAgain = await findIssues({ ...g.ctx, factory: spender, options: { maxRounds: 1, maxTokens: USAGE.totalTokens } });
+    const byLatest = await findIssues({ ...g.ctx, factory: factory(async (tools) => { await finish(tools); }, reject), options: { maxRounds: 3, maxTokens: 100, resume: { selector: "latest" } } });
+    assert.equal(byLatest.runId, stoppedAgain.runId);
+    await assert.rejects(findIssues({ ...g.ctx, factory: idleToo, options: { resume: { selector: "not-a-run" } } }), refused(/unknown run: not-a-run is not a run of this project/));
+  } finally { g.cleanup(); }
+});
+
+test("resume: the run's inputs are the run's own — another range, model, pack set or background is refused before any session", async () => {
+  const f = await fixture();
+  const background = resolveUserBackground({ text: "This change is one step of the billing rollout.", cwd: f.repo.dir });
+  const otherBackground = resolveUserBackground({ text: "This change is one step of the search rollout.", cwd: f.repo.dir });
+  const first = factory(async (tools) => { await record(tools, 0); await finish(tools, ["the counter's callers"]); }, reject);
+  const idle = idleFactory();
+  try {
+    const before = await findIssues({ ...f.ctx, factory: first, options: { maxRounds: 1, maxVerificationsPerRound: 1, pluginMode: "off", background } });
+    const { runId } = before;
+    const later = f.repo.commit("later");
+    // The same resume, each time with one input changed.
+    const changed = (option) => findIssues({ ...f.ctx, factory: idle, options: { maxRounds: 3, pluginMode: "off", background, resume: { selector: runId }, ...option } });
+    await assert.rejects(changed({ model: "other/model" }), refused(/model differs from the run's: run .* ran with .*the request asks for other\/model/));
+    await assert.rejects(changed({ verifierModel: "other/verifier" }), refused(/verifierModel differs from the run's/));
+    await assert.rejects(changed({ head: later }), refused(new RegExp(`head differs from the run's: run ${runId} reviews head ${before.head}, the request names ${later}`)));
+    await assert.rejects(changed({ base: later }), refused(/base differs from the run's/));
+    await assert.rejects(changed({ pluginMode: "manual", manualPlugins: ["typescript"] }), refused(/language packs: the run started with \[\], this invocation resolves \[typescript@[^\]]+\] — newly active: /));
+    await assert.rejects(changed({ background: undefined }), refused(/user background: the run started with one \(sha256 [0-9a-f]{12}\) — pass the same text with --background or --background-file to resume\. A resumed run keeps the inputs it started with; start a new run to review with these$/));
+    await assert.rejects(changed({ background: otherBackground }), refused(/user background: the run started with sha256 [0-9a-f]{12}, this invocation passes [0-9a-f]{12} — pass the text the run started with\. A resumed run keeps the inputs it started with; start a new run to review with these$/));
+    await assert.rejects(changed({ background: undefined, pluginMode: "manual", manualPlugins: ["typescript"] }), refused(/cannot continue under these inputs — language packs: .*; user background: .*\. A resumed run keeps the inputs it started with; start a new run to review with these$/), "every difference is named, and the whole is refused");
+    assert.equal(idle.sessions.length, 0);
+    assert.equal(f.ctx.memory.findings.runById(runId).status, "incomplete");
+
+    // Given and the run's own, the flags are accepted — the range by name, the model as it ran.
+    const same = factory(async (tools) => { await finish(tools); }, reject);
+    const after = await findIssues({ ...f.ctx, factory: same, options: { maxRounds: 3, base: "main~2", head: "main~1", pluginMode: "off", background, resume: { selector: runId } } });
+    assert.equal(after.runId, runId);
+    assert.equal(after.incomplete, false);
+  } finally { f.cleanup(); }
+});
+
+test("resume: a process that died mid-round is told from a live one by the heartbeat, and the run continues from its last round boundary", async () => {
+  const f = await fixture();
+  let round = 0;
+  const dying = factory(async (tools) => {
+    round += 1;
+    if (round === 1) {
+      await record(tools, 0);
+      await finish(tools, ["the counter's callers"]);
+      return;
+    }
+    // Round 2's reviewer: the process dies here. Closing the database is the nearest an in-process test comes to a crash — nothing after this lands, not the round and not the run's end.
+    f.ctx.memory.close();
+    throw new Error("process died");
+  }, reject);
+  await assert.rejects(findIssues({ ...f.ctx, factory: dying, options: { maxRounds: 4 } }));
+  assert.equal(round, 2);
+
+  // A new process opens the same project memory.
+  const again = await createAppContext(f.repo.dir, { noSyncIndex: true, dbPath: f.dbPath });
+  try {
+    const runId = again.memory.findings.latestRun("change").id;
+    assert.equal(again.memory.findings.runById(runId).status, "running", "the row never learned that its process was gone");
+    const stored = again.memory.checkpoints.load(runId);
+    assert.equal(stored.round, 1, "the last round boundary is all that survived");
+    assert.equal(stored.checkpoint.stoppedBecause, null);
+    assert.equal(stored.resumable, true);
+    assert.equal(stored.checkpoint.loop.verified.length, 1, "round 1's verdict is in it");
+
+    // Its heartbeat is minutes old at most — as a process killed a moment ago leaves it — so it looks live.
+    const idle = idleFactory();
+    again.memory.store.run("UPDATE review_runs SET updated_at = ? WHERE id = ?", Date.now(), runId);
+    await assert.rejects(findIssues({ ...again, factory: idle, options: { maxRounds: 4, resume: { selector: runId } } }), refused(/looks live — its heartbeat is \d+s old\. Two processes cannot continue one run; .* pass --resume-force$/));
+    assert.equal(idle.sessions.length, 0);
+
+    // Stale: dead. The run goes on from the boundary, and round 1's work is still the run's.
+    again.memory.store.run("UPDATE review_runs SET updated_at = ? WHERE id = ?", Date.now() - RESUME_HEARTBEAT_STALE_MS, runId);
+    const revived = factory(async (tools) => { await finish(tools); }, reject);
+    const after = await findIssues({ ...again, factory: revived, options: { maxRounds: 4, resume: { selector: runId } } });
+    assert.equal(after.runId, runId);
+    assert.equal(after.resumed, true);
+    assert.deepEqual(after.rounds.map((round) => round.round), [1, 2], "the round that died is the one that ran again");
+    assert.equal(after.incomplete, false);
+    assert.equal(after.findings.length, 1);
+    assert.equal(after.findings[0].status, "rejected");
+    assert.equal(after.estimatedTokens, 3 * USAGE.totalTokens, "the two sessions the boundary recorded, and the one session after it");
+    assert.equal(again.memory.findings.runById(runId).status, "completed");
+  } finally { f.cleanup(); }
+
+  // A heartbeat still fresh although its process is known to be gone: --resume-force continues the run, and nothing else about the resume changes.
+  const g = await fixture();
+  const first = factory(async (tools) => { await record(tools, 0); await finish(tools, ["the counter's callers"]); }, reject);
+  try {
+    const before = await findIssues({ ...g.ctx, factory: first, options: { maxRounds: 1, maxVerificationsPerRound: 1 } });
+    g.ctx.memory.store.run("UPDATE review_runs SET status = 'running', finished_at = NULL, updated_at = ? WHERE id = ?", Date.now(), before.runId);
+    const idle = idleFactory();
+    await assert.rejects(findIssues({ ...g.ctx, factory: idle, options: { maxRounds: 3, resume: { selector: before.runId } } }), refused(/looks live/));
+    const forced = await findIssues({ ...g.ctx, factory: factory(async (tools) => { await finish(tools); }, reject), options: { maxRounds: 3, resume: { selector: before.runId, force: true } } });
+    assert.equal(forced.runId, before.runId);
+    assert.equal(forced.incomplete, false);
+    // Force skips the liveness check alone: a run with nothing to continue is still refused.
+    await assert.rejects(findIssues({ ...g.ctx, factory: idle, options: { maxRounds: 3, resume: { selector: before.runId, force: true } } }), refused(/is complete: there is nothing to continue/));
+  } finally { g.cleanup(); }
+});

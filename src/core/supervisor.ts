@@ -21,7 +21,7 @@ import { Budget, type BudgetCeilingKind } from "./budget.js";
 import { CoverageLedger, type CoverageSummary } from "./coverage.js";
 import { calculateInformationGain, shouldStop } from "./convergence.js";
 import { expandFrontier } from "./frontier.js";
-import { applyVerdict, computeRunVerdict, createReviewState, reportedCount, type RoundInfo, type RunVerdict } from "./review-state.js";
+import { applyVerdict, computeRunVerdict, createReviewState, reportedCount, restoreReviewState, type RoundInfo, type RunVerdict } from "./review-state.js";
 import { ChangeCoverage, COVERAGE_PASS_MAX_CHARS, COVERAGE_PASS_MAX_HUNKS, hunkChars, type CoveragePassChunk, type CoveragePassHunk } from "./change-coverage.js";
 import { buildChangeStructure, type ChangeStructure, type StructureContext } from "./change-structure.js";
 import { isLargeChange, MAX_SLICES, planSlices, sliceFilesOf, SLICE_FANOUT_CONCURRENCY, SLICE_INLINE_MAX_CHARS, type Slice, type SliceFailure, type SlicePlan } from "./change-slices.js";
@@ -38,7 +38,8 @@ import {
   type RunFindingSummary,
   type RunSessionRef,
 } from "../observability/run-events.js";
-import { captureRunIdentity, RUN_CHECKPOINT_SCHEMA_VERSION, type AuditLoopState, type FindLoopState, type RunCheckpoint, type RunLimits } from "./run-checkpoint.js";
+import { captureRunIdentity, isFindLoopState, RUN_CHECKPOINT_SCHEMA_VERSION, type AuditLoopState, type FindLoopState, type RunCheckpoint, type RunLimits, type RunResumeRecord } from "./run-checkpoint.js";
+import { compareResumeIdentity, formatTokens, RESUME_HEARTBEAT_STALE_MS, resolveResume, ResumeRefusedError, wouldStopMessage, type ResumePlan } from "./resume.js";
 import path from "node:path";
 
 export interface FindOptions {
@@ -106,6 +107,16 @@ export interface FindOptions {
    * verifier and audit sessions never see it.
    */
   background?: UserBackground;
+  /**
+   * ADR 0029 Part I: continue a stopped or interrupted change review instead
+   * of starting one. `selector` is the run's id, or `latest` for the
+   * project's most recent resumable change review. The run keeps its id, its
+   * range, its model and its limits — a flag that names another input is a
+   * usage error — and the rounds and tokens already spent count against
+   * `maxRounds` and `maxTokens`. `force` continues a run whose heartbeat
+   * still looks live: only for a process the caller knows is gone.
+   */
+  resume?: { selector: string; force?: boolean };
 }
 
 export interface FindEvent {
@@ -162,6 +173,10 @@ export interface FindOutcome {
    * them when the run's ceilings let one run, and nothing does otherwise.
    */
   sliceFailures: SliceFailure[];
+  /** ADR 0029 Part I: this invocation continued an earlier segment of the run (`--resume`); false for a run that started here. */
+  resumed: boolean;
+  /** The stop policy the run ran under, every segment together — what a resume inherits and the next raise starts from. */
+  limits: RunLimits;
 }
 
 const DEFAULT_MAX_ROUNDS = 2;
@@ -779,8 +794,154 @@ function prepareSliceFanout(
   return { plan, slices, split, deliveryOnlyHunks };
 }
 
+// ---------------------------------------------------------------------------
+// Resume (ADR 0029 Part I): what the change loop and a `--resume` share.
+// ---------------------------------------------------------------------------
+
+type FindCheckpoint = RunCheckpoint<FindLoopState>;
+
+/**
+ * The decision at the top of every iteration of the change loop — and the
+ * one a resume makes before it starts anything. One function for both, so a
+ * resumed run that cannot get past what stopped it is refused with the very
+ * reason the loop itself would have given, and never starts a session to
+ * learn it.
+ */
+type LoopTop =
+  | { kind: "stop"; reason: string }
+  | { kind: "coverage-pass"; coveragePasses: number; pass: CoveragePassContext; line: string }
+  | { kind: "round" };
+
+function loopTop(input: {
+  state: ReviewState;
+  budget: Budget;
+  needsReview: boolean;
+  maxFindings: number | null;
+  changeCoverage: ChangeCoverage;
+  coveragePasses: number;
+  fileStatus: ReadonlyMap<string, string>;
+}): LoopTop {
+  const { state, budget, needsReview, maxFindings, changeCoverage, coveragePasses, fileStatus } = input;
+  if (maxFindings !== null && reportedCount(state) >= maxFindings) {
+    return { kind: "stop", reason: `max findings reached (${maxFindings})` };
+  }
+  // The exit reason keeps its same precedence and wording: reviewer completion
+  // outranks every shouldStop condition and is decided without asking it.
+  const completion = !needsReview && state.pending.length === 0;
+  const verdict = completion ? null : shouldStop(state, budget);
+  const reason = completion ? "reviewer signaled completion" : verdict?.stop ? verdict.reason! : null;
+  if (reason === null) return { kind: "round" };
+  // ADR 0025: a coverage pass is scheduled at every non-budget exit. It
+  // bypasses only the round limit and the convergence stop — the two
+  // reasons that mean "discovery has nothing more", not "the run must
+  // stop". Budgets stay final: every remaining ceiling is hard (explicit
+  // --max-tokens, wall clock; ADR 0006 amendment), so a stop is a stop —
+  // nothing defers it to drain a backlog, because the drain refuses
+  // admissions under the same ceilings and the queue could never shrink
+  // — and it refuses a pass too. The findings cap (checked above) and a
+  // non-empty verification queue end the loop exactly as before.
+  const chunk = state.pending.length === 0 && budget.exhausted() === null
+    ? changeCoverage.nextCoveragePass({ maxChars: COVERAGE_PASS_MAX_CHARS, maxHunks: COVERAGE_PASS_MAX_HUNKS })
+    : null;
+  if (!chunk) return { kind: "stop", reason };
+  const pass = coveragePassContext(chunk, coveragePasses + 1, fileStatus);
+  return {
+    kind: "coverage-pass",
+    coveragePasses: coveragePasses + 1,
+    pass,
+    line: `coverage pass ${coveragePasses + 1}: delivering ${chunk.hunks.length} unread diff hunk(s) across ${pass.files.length} file(s) (${chunk.unreadBefore} of ${chunk.hunksTotal} unread)`,
+  };
+}
+
+/**
+ * The options a resumed segment runs with: the caller's flags over the run's
+ * own recorded ones. Everything a flag does not name is the run's — its
+ * range and models from its identity, its limits from its stop policy with
+ * the raises already merged (`resolveResume`), its packs and fan-out options
+ * from what it started with. So a resumed run's values pass the same
+ * validation a new run's flags do, and an absent flag is never the default.
+ */
+function resumedOptions(flags: FindOptions, plan: ResumePlan<FindCheckpoint>): FindOptions {
+  const { identity, options } = plan.checkpoint;
+  // The plan's limits, not the checkpoint's: these already carry what the flags raised.
+  const limits = plan.limits;
+  return {
+    ...flags,
+    base: identity.base ?? undefined,
+    head: identity.head,
+    model: plan.model,
+    verifierModel: plan.verifierModel,
+    maxRounds: limits.maxRounds ?? undefined,
+    maxTokens: limits.maxTokens,
+    maxFindings: limits.maxFindings,
+    maxWallClockMs: limits.maxWallClockMs ?? undefined,
+    maxVerificationsPerRound: limits.maxVerificationsPerRound,
+    verifyConcurrency: limits.verifyConcurrency,
+    minConfidence: limits.minConfidence,
+    // Not part of the limits: a flag given here is the caller's to give, and the identity comparison below is what refuses one that names another input.
+    angles: flags.angles ?? options.angles,
+    slices: flags.slices ?? options.slices,
+    pluginMode: flags.pluginMode ?? options.pluginMode,
+    manualPlugins: flags.manualPlugins ?? options.manualPlugins,
+  };
+}
+
+/**
+ * Write a change review's findings at a terminal path, and give the rows
+ * back in the state's order: the verified ones, then the pending ones. A run
+ * that started here inserts every row. A resumed one already has the rows an
+ * earlier segment wrote, and each stands as it is: a row that already carries
+ * a verdict is returned untouched — what the user decided about it between
+ * two segments is the user's, and this segment's is the same verdict — and a
+ * candidate row whose candidate this segment verified becomes the verdict's
+ * row in place, under the same display id. No finding of a resumed run is
+ * ever written twice.
+ */
+function persistFindings(memory: Memory, runId: string, state: ReviewState): { persisted: FindingRow[]; pendingFindings: FindingRow[] } {
+  const rowOf = (rowId: string | undefined): FindingRow | null => (rowId === undefined ? null : memory.findings.get(rowId));
+  const persisted = state.verified.map((finding): FindingRow => {
+    const existing = rowOf(finding.rowId);
+    if (existing && existing.status !== "candidate") return existing;
+    return existing ? memory.findings.updateVerified(existing.id, finding) ?? existing : memory.findings.insert(finding, runId);
+  });
+  const pendingFindings = state.pending.map(
+    (candidate): FindingRow => rowOf(candidate.rowId) ?? memory.findings.insert({ ...candidate, status: "candidate", memoryMatches: [] }, runId),
+  );
+  return { persisted, pendingFindings };
+}
+
+/** The stop policy as a progress line lists it; a wall clock is named only where one is set. */
+function describeLimits(limits: RunLimits): string {
+  const ceiling = (value: number | null): string => (value === null ? "unlimited" : String(value));
+  return [
+    `max rounds ${ceiling(limits.maxRounds)}`,
+    `max tokens ${ceiling(limits.maxTokens)}`,
+    `max findings ${ceiling(limits.maxFindings)}`,
+    ...(limits.maxWallClockMs === null ? [] : [`wall clock ${Math.round(limits.maxWallClockMs / 1000)}s`]),
+  ].join(", ");
+}
+
 export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
-  const options = deps.options ?? {};
+  const flags = deps.options ?? {};
+  // --resume (ADR 0029 Part I): which run to continue, and whether it may be
+  // continued at all, is decided before anything else. Refused here, nothing
+  // was written and no session exists; accepted, the run's own recorded
+  // options stand under the flags, so every line below reads one option set
+  // whether the run started here or earlier.
+  const resume = flags.resume
+    ? await resolveResume<FindCheckpoint>(deps.memory, {
+      selector: flags.resume.selector, mode: "change", repoRoot: deps.repoRoot, force: flags.resume.force === true,
+      overrides: {
+        maxRounds: flags.maxRounds, maxTokens: flags.maxTokens, maxFindings: flags.maxFindings,
+        maxVerificationsPerRound: flags.maxVerificationsPerRound, verifyConcurrency: flags.verifyConcurrency, minConfidence: flags.minConfidence,
+      },
+      given: { base: flags.base, head: flags.head, model: flags.model, verifierModel: flags.verifierModel },
+    })
+    : null;
+  if (resume && !isFindLoopState(resume.checkpoint.loop)) {
+    throw new ResumeRefusedError(`run ${resume.run.id} has a checkpoint this pir cannot continue: its record of the review's progress is not one this build knows how to read — start a new run`);
+  }
+  const options = resume ? resumedOptions(flags, resume) : flags;
   const maxRounds = positiveInteger(options.maxRounds ?? DEFAULT_MAX_ROUNDS, "maxRounds");
   const maxFindings = options.maxFindings === null ? null : positiveInteger(options.maxFindings ?? DEFAULT_MAX_FINDINGS, "maxFindings");
   const maxVerifications = positiveInteger(options.maxVerificationsPerRound ?? DEFAULT_MAX_VERIFICATIONS, "maxVerificationsPerRound");
@@ -792,10 +953,14 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
   // default ceiling — the same budget shape as audit — so an absent flag and
   // "unlimited" (null) both build an unbounded budget, and only a positive
   // integer sets the hard, whole-run --max-tokens ceiling. Rounds, the
-  // findings cap and the wall clock still bound the run.
+  // findings cap and the wall clock still bound the run. For a resumed run
+  // the option is the run's own ceiling — the one it started with, or what
+  // the resume raised it to — and what it already spent counts against it.
   const maxTokens = options.maxTokens == null ? null : positiveInteger(options.maxTokens, "maxTokens");
   const maxWallClockMs = options.maxWallClockMs === undefined ? undefined : positiveInteger(options.maxWallClockMs, "maxWallClockMs");
-  const budget = new Budget({ maxRounds, maxTokens: maxTokens ?? undefined, maxWallClockMs });
+  const budget = resume
+    ? Budget.restore(resume.checkpoint.budget, { maxRounds, maxTokens: maxTokens ?? undefined, maxWallClockMs })
+    : new Budget({ maxRounds, maxTokens: maxTokens ?? undefined, maxWallClockMs });
 
   const requestedHead = options.head ?? (await getHeadCommit(deps.repoRoot));
   // File filter: the change-mode gate runs once, before any session exists — binary,
@@ -819,22 +984,30 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
   const manifestProjectRules: ProjectRulesSummary | undefined =
     projectRuleSet.layers.length > 0 ? projectRuleApplication.summary : undefined;
   // Coverage observation: one ledger per run; reviewer reads and hunk
-  // pages accumulate across rounds. No behavior change — accounting only.
-  const changeCoverage = new ChangeCoverage(changeSet);
+  // pages accumulate across rounds. No behavior change — accounting only. A
+  // resumed run continues the ledger its earlier rounds filled.
+  const loop = resume?.checkpoint.loop;
+  const changeCoverage = loop ? ChangeCoverage.restore(changeSet, loop.changeCoverage) : new ChangeCoverage(changeSet);
   const base = changeSet.baseCommit ?? changeSet.base;
   const head = changeSet.headCommit ?? changeSet.head;
-  const run = deps.memory.findings.createRun({ base, head });
-  const state = createReviewState(base, head, maxRounds);
+  // One run, one row: a resumed segment continues the run's own row, reopened below once every check has passed.
+  const run = resume ? resume.run : deps.memory.findings.createRun({ base, head });
+  const state = loop
+    ? restoreReviewState(base, head, maxRounds, loop.review, loop.known, loop.pending, loop.verified)
+    : createReviewState(base, head, maxRounds);
   const transcriptDir = transcriptsEnabled() ? runTranscriptDir(deps.memory.store.dbPath, run.id) : undefined;
-  const startedAtMs = Date.now();
+  // A resumed run reports the whole run: its first segment's start, and the time every segment was active.
+  const startedAtMs = resume ? resume.checkpoint.startedAt : Date.now();
   // Retry lines from sessions (ADR 0028) go straight to the caller; the local onProgress below would re-emit their run event.
-  // The heartbeat beats inside a long session too, not only at round ends: it is what tells a live run from a dead process's `running` row.
+  // The heartbeat beats inside a long session too, not only at round ends: it is what tells a live run from a dead process's `running` row — but only once this process holds the row. A new run does from its first row; a resumed one only once its reopen has taken the row (below). A heartbeat sent before that would make a dead process's row look live to the very resume that is trying to take it.
+  let holdsRun = resume === null;
   const sink = createRunEventSink(run.id, deps.memory.identity.projectId, {
     onInfo: (message) => deps.onProgress?.({ type: "info", message }),
-    onHeartbeat: () => deps.memory.findings.touchRun(run.id),
+    onHeartbeat: () => { if (holdsRun) deps.memory.findings.touchRun(run.id); },
   });
-  const sessionFiles: RunSessionRef[] = [];
-  sink.runStarted({ mode: "change", base, head, model: options.model ?? null });
+  // Transcript references of earlier segments come first; this segment appends its own, and the terminal paths map all of them.
+  const sessionFiles: RunSessionRef[] = resume ? [...resume.checkpoint.sessions] : [];
+  if (!resume) sink.runStarted({ mode: "change", base, head, model: options.model ?? null });
   // Progress fans out to the caller AND the observability sink; round-end
   // carries the round record that was just pushed to state.rounds.
   const onProgress = (event: FindEvent): void => {
@@ -932,17 +1105,19 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
     const reason = structureMissing.replace(/\s+/g, " ").trim().slice(0, 200);
     onProgress({ type: "info", message: `structural map unavailable (${reason}) — reviewers navigate with find_* only` });
   }
-  let needsReview = true;
-  // ADR 0025: coverage passes scheduled so far — each pass's 1-based number.
-  let coveragePasses = 0;
+  let needsReview = loop?.needsReview ?? true;
+  // ADR 0025: coverage passes scheduled so far — each pass's 1-based number; a resumed run numbers its next pass after them.
+  let coveragePasses = loop?.coveragePasses ?? 0;
   const fileStatus = new Map(changeSet.files.map((file) => [file.path, file.status]));
-  const errors = { verificationErrors: 0, uncertaintyReasons: {} as Partial<Record<UncertaintyReason, number>> };
+  const errors = loop
+    ? { verificationErrors: loop.errors.verificationErrors, uncertaintyReasons: { ...loop.errors.uncertaintyReasons } }
+    : { verificationErrors: 0, uncertaintyReasons: {} as Partial<Record<UncertaintyReason, number>> };
 
-  // ADR 0027: a large change fans round 1 out over the slices of its diff. The plan and every slice's delivery are fixed here, before any session exists, so no session's prompt depends on another's timing.
-  const sliceFanout = prepareSliceFanout(changeSet, structure?.context ?? null, options.slices);
+  // ADR 0027: a large change fans round 1 out over the slices of its diff. The plan and every slice's delivery are fixed here, before any session exists, so no session's prompt depends on another's timing. Round 1 is also the only round that fans out, and a checkpoint exists only once round 1 is over, so a resumed run plans none: its ledger already carries the marks the plan made, and the slices that failed come back as they were recorded.
+  const sliceFanout = resume ? null : prepareSliceFanout(changeSet, structure?.context ?? null, options.slices);
   // Every hunk of a diff delivered in parts is covered by delivery alone (ADR 0004 Part I as amended, dogfood F-258, F-259): a part's session reads its own part, and that must not pass for a review of a failed part's lines — its own sessions' read no more than a sibling's — nor of a remainder no slice was spare for.
   for (const { path, hunkIndex } of sliceFanout?.deliveryOnlyHunks ?? []) changeCoverage.markDeliveryOnly(path, hunkIndex);
-  const sliceFailures: SliceFailure[] = [];
+  const sliceFailures: SliceFailure[] = loop?.sliceFailures ?? [];
   // Run checkpoint (run-checkpoint.ts): the latest safe point a `--resume` may
   // continue from. Rewritten at every round boundary and at every terminal
   // path, so a process that dies loses at most the round it was in.
@@ -954,12 +1129,18 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
     maxRounds, maxTokens, maxWallClockMs: maxWallClockMs ?? null, maxFindings,
     maxVerificationsPerRound: maxVerifications, verifyConcurrency, minConfidence,
   };
+  // When this process took the run: the start this segment's resume record carries.
+  const segmentStartedAt = Date.now();
+  // The segments that resumed this run, this one included: empty while the run is on its first.
+  const resumes: RunResumeRecord[] = resume
+    ? [...resume.checkpoint.resumes, { startedAt: segmentStartedAt, limits, fromStoppedBecause: resume.checkpoint.stoppedBecause }]
+    : [];
   /**
    * The checkpoint as the run stands. `rows` are the finding rows a terminal
    * path has just written — the verified ones, then the pending ones, each in
    * its state list's order — the only moment a candidate's row id is known.
    */
-  const checkpointOf = (stoppedBecause: string | null, rows?: { verified: FindingRow[]; pending: FindingRow[] }): RunCheckpoint<FindLoopState> => ({
+  const checkpointOf = (stoppedBecause: string | null, rows?: { persisted: FindingRow[]; pendingFindings: FindingRow[] }): FindCheckpoint => ({
     schemaVersion: RUN_CHECKPOINT_SCHEMA_VERSION,
     mode: "change",
     identity,
@@ -971,7 +1152,8 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
       angles: angles.map((angle) => angle.id), slices: options.slices ?? "auto",
       pluginMode: options.pluginMode ?? "auto", manualPlugins: options.manualPlugins ?? [],
     },
-    resumes: [],
+    // Earlier resumed segments, this one included (ADR 0029).
+    resumes,
     budget: budget.snapshot(),
     sessions: sessionFiles,
     loop: {
@@ -982,16 +1164,17 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
       },
       errors,
       known: state.known,
-      pending: state.pending.map((candidate, index) => ({
-        index: state.known.indexOf(candidate),
-        ...(rows?.pending[index] ? { rowId: rows.pending[index]!.id } : {}),
-      })),
-      verified: state.verified.map((finding, index) => ({ ...finding, ...(rows?.verified[index] ? { rowId: rows.verified[index]!.id } : {}) })),
+      // A candidate's row is the one this terminal path just gave it, or the one an earlier segment already had written: both are named, so a checkpoint written at a round boundary keeps the rows a resumed queue is waiting on.
+      pending: state.pending.map((candidate, index) => {
+        const rowId = rows?.pendingFindings[index]?.id ?? candidate.rowId;
+        return { index: state.known.indexOf(candidate), ...(rowId !== undefined ? { rowId } : {}) };
+      }),
+      verified: state.verified.map((finding, index) => ({ ...finding, ...(rows?.persisted[index] ? { rowId: rows.persisted[index]!.id } : {}) })),
       changeCoverage: changeCoverage.exportState(),
     },
   });
   /** `resumable` is the store's own column: whether a resume may continue from this checkpoint at all. */
-  const saveCheckpoint = (resumable: boolean, stoppedBecause: string | null, rows?: { verified: FindingRow[]; pending: FindingRow[] }): void => {
+  const saveCheckpoint = (resumable: boolean, stoppedBecause: string | null, rows?: { persisted: FindingRow[]; pendingFindings: FindingRow[] }): void => {
     deps.memory.checkpoints.save(run.id, checkpointOf(stoppedBecause, rows), resumable);
   };
   /**
@@ -1123,38 +1306,50 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
     }
     : undefined;
 
+  if (resume) {
+    // Every input the run's report rests on must be the run's own (resume.ts). This is the last check before the row says `running` again, and it needs what the lines above resolved: the packs, the rules, the background, the build.
+    const comparison = compareResumeIdentity(resume.checkpoint.identity, identity);
+    if (comparison.mismatches.length > 0) {
+      throw new ResumeRefusedError(
+        `run ${run.id} cannot continue under these inputs — ${comparison.mismatches.join("; ")}. A resumed run keeps the inputs it started with; start a new run to review with these`,
+      );
+    }
+    // Nothing starts when nothing can be done: the loop's own first decision, made here where refusing costs no session.
+    const first = loopTop({ state, budget, needsReview, maxFindings, changeCoverage, coveragePasses, fileStatus });
+    if (first.kind === "stop") {
+      throw new ResumeRefusedError(wouldStopMessage(run.id, first.reason, {
+        mode: "change", stoppedBecause: first.reason, roundsUsed: state.round, limits,
+        tokensSpent: budget.tokenEstimate, usageComplete: budget.usageComplete, reported: reportedCount(state),
+      }));
+    }
+    // One process per run: the reopen takes the row only where no live heartbeat defends it, and says so where one does.
+    if (!deps.memory.findings.reopenRun(run.id, flags.resume?.force === true ? null : Date.now() - RESUME_HEARTBEAT_STALE_MS)) {
+      throw new ResumeRefusedError(`run ${run.id} looks live — its heartbeat is fresh, so another process may be continuing it; if the one that started it is gone, pass --resume-force`);
+    }
+    holdsRun = true;
+    sink.runStarted({ mode: "change", base, head, model: options.model ?? null });
+    if (comparison.buildChanged) {
+      onProgress({ type: "info", message: `pir was rebuilt since the run started (${comparison.buildChanged.from.slice(0, 12)} → ${comparison.buildChanged.to.slice(0, 12)}): the rounds that follow run on this build's prompts and code` });
+    }
+    onProgress({
+      type: "info",
+      message: `resuming run ${run.id} (segment ${resume.segment}): ${state.round} round(s) and ${formatTokens(budget.tokenEstimate, !budget.usageComplete)} tokens carried over; it stopped because ${resume.checkpoint.stoppedBecause ?? "its process died"}; limits: ${describeLimits(limits)}`,
+    });
+  }
+
   try {
     while (true) {
-      if (maxFindings !== null && reportedCount(state) >= maxFindings) {
-        state.stoppedBecause = `max findings reached (${maxFindings})`;
+      // What this iteration does — stop here, a coverage pass, or another round — is decided in one place a resume's preflight shares (loopTop).
+      const top = loopTop({ state, budget, needsReview, maxFindings, changeCoverage, coveragePasses, fileStatus });
+      let coveragePass: CoveragePassContext | undefined;
+      if (top.kind === "stop") {
+        state.stoppedBecause = top.reason;
         break;
       }
-      // The exit reason keeps its precedence and wording: reviewer completion
-      // outranks every shouldStop condition and is decided without asking it.
-      const completion = !needsReview && state.pending.length === 0;
-      const verdict = completion ? null : shouldStop(state, budget);
-      const reason = completion ? "reviewer signaled completion" : verdict?.stop ? verdict.reason! : null;
-      // ADR 0025: a coverage pass is scheduled at every non-budget exit. It
-      // bypasses only the round limit and the convergence stop — the two
-      // reasons that mean "discovery has nothing more", not "the run must
-      // stop". Budgets stay final: every remaining ceiling is hard (explicit
-      // --max-tokens, wall clock; ADR 0006 amendment), so a stop is a stop —
-      // nothing defers it to drain a backlog, because the drain refuses
-      // admissions under the same ceilings and the queue could never shrink
-      // — and it refuses a pass too. The findings cap (checked above) and a
-      // non-empty verification queue end the loop exactly as before.
-      let coveragePass: CoveragePassContext | undefined;
-      if (reason !== null) {
-        const chunk = state.pending.length === 0 && budget.exhausted() === null
-          ? changeCoverage.nextCoveragePass({ maxChars: COVERAGE_PASS_MAX_CHARS, maxHunks: COVERAGE_PASS_MAX_HUNKS })
-          : null;
-        if (!chunk) {
-          state.stoppedBecause = reason;
-          break;
-        }
-        coveragePasses += 1;
-        coveragePass = coveragePassContext(chunk, coveragePasses, fileStatus);
-        onProgress({ type: "info", message: `coverage pass ${coveragePasses}: delivering ${chunk.hunks.length} unread diff hunk(s) across ${coveragePass.files.length} file(s) (${chunk.unreadBefore} of ${chunk.hunksTotal} unread)` });
+      if (top.kind === "coverage-pass") {
+        coveragePasses = top.coveragePasses;
+        coveragePass = top.pass;
+        onProgress({ type: "info", message: top.line });
       }
       state.round += 1;
       onProgress({ type: "round-start", round: state.round, message: `review round ${state.round}${coveragePass ? ` (coverage pass ${coveragePasses})` : state.pending.length ? " (pending verification)" : ""}` });
@@ -1342,19 +1537,15 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
     // resume that found some of them and not the rest would write the
     // findings twice.
     deps.memory.store.transaction(() => {
-      const verifiedCount = state.verified.length;
-      const failureRows = [
-        ...state.verified.map((finding) => deps.memory.findings.insert(finding, run.id)),
-        ...state.pending.map((candidate) => deps.memory.findings.insert({ ...candidate, status: "candidate", memoryMatches: [] }, run.id)),
-      ];
-      mapSessionFindingIds(sessionFiles, failureRows, [...state.verified, ...state.pending]);
+      const failureRows = persistFindings(deps.memory, run.id, state);
+      mapSessionFindingIds(sessionFiles, [...failureRows.persisted, ...failureRows.pendingFindings], [...state.verified, ...state.pending]);
       deps.memory.findings.finishRun(run.id, {
         rounds: state.round, candidates: state.known.length, confirmed: state.verified.filter((f) => f.status === "confirmed").length,
         rejected: state.verified.filter((f) => f.status === "rejected").length, uncertain: state.verified.filter((f) => f.status === "uncertain").length,
         status: "failed", notes: failureMessage,
       });
       // A failed run can be resumed: a session that failed is no verdict on the change, and the checkpoint holds what the next round needs.
-      saveCheckpoint(true, failureMessage, { verified: failureRows.slice(0, verifiedCount), pending: failureRows.slice(verifiedCount) });
+      saveCheckpoint(true, failureMessage, failureRows);
     }, { immediate: true });
     sink.runEnded({
       status: "failed", stoppedBecause: failureMessage, durationMs: budget.elapsedMs,
@@ -1370,11 +1561,12 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
       changeCoverage: changeCoverage.summary(),
       plugins: languagePacks.active, sessions: sessionFiles,
       ...(budget.usage ? { usage: budget.usage } : {}),
-      durationMs: budget.elapsedMs, estimatedTokens: budget.tokenEstimate,
+      durationMs: budget.totalDurationMs, estimatedTokens: budget.tokenEstimate,
       files: changeSet.files.map(changedFileSummary),
       ...(manifestProjectRules ? { projectRules: manifestProjectRules } : {}),
       ...(background ? { background: userBackgroundRecord(background) } : {}),
       ...(sliceFailures.length > 0 ? { sliceFailures } : {}),
+      ...(resumes.length > 0 ? { resumes } : {}),
     });
     throw error;
   }
@@ -1393,9 +1585,8 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
   // resume that found the rows without the checkpoint that names them would
   // write the findings twice.
   const { persisted, pendingFindings } = deps.memory.store.transaction(() => {
-    const persisted = state.verified.map((f) => deps.memory.findings.insert(f, run.id));
-    const pendingFindings = state.pending.map((candidate) => deps.memory.findings.insert({ ...candidate, status: "candidate", memoryMatches: [] }, run.id));
-    mapSessionFindingIds(sessionFiles, [...persisted, ...pendingFindings], [...state.verified, ...state.pending]);
+    const rows = persistFindings(deps.memory, run.id, state);
+    mapSessionFindingIds(sessionFiles, [...rows.persisted, ...rows.pendingFindings], [...state.verified, ...state.pending]);
     deps.memory.findings.finishRun(run.id, {
       rounds: state.round, candidates: state.known.length,
       confirmed: state.verified.filter((f) => f.status === "confirmed").length,
@@ -1405,8 +1596,8 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
       notes: `${state.stoppedBecause ?? "completed"}; ${state.pending.length} pending${sliceFailures.length > 0 ? `; ${sliceFailures.length} slice(s) failed: ${sliceFailures.map((failure) => failure.slice).join(", ")}` : ""}`,
     });
     // An incomplete run can be resumed from here; a completed one has nothing left to continue.
-    saveCheckpoint(incomplete, state.stoppedBecause ?? "completed", { verified: persisted, pending: pendingFindings });
-    return { persisted, pendingFindings };
+    saveCheckpoint(incomplete, state.stoppedBecause ?? "completed", rows);
+    return rows;
   }, { immediate: true });
   const runVerdict = computeRunVerdict(state);
   const lowConfidenceFindings = lowConfidenceRows(persisted, minConfidence);
@@ -1428,21 +1619,24 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
     changeCoverage: changeCoverage.summary(),
     plugins: languagePacks.active, sessions: sessionFiles,
     ...(budget.usage ? { usage: budget.usage } : {}),
-    durationMs: budget.elapsedMs, estimatedTokens: budget.tokenEstimate,
+    durationMs: budget.totalDurationMs, estimatedTokens: budget.tokenEstimate,
     files: changeSet.files.map(changedFileSummary),
     ...(manifestProjectRules ? { projectRules: manifestProjectRules } : {}),
     ...(background ? { background: userBackgroundRecord(background) } : {}),
     ...(sliceFailures.length > 0 ? { sliceFailures } : {}),
+    ...(resumes.length > 0 ? { resumes } : {}),
   });
   return {
     base, head, changeSet, rounds: state.rounds, findings: persisted, pendingFindings,
     pendingCandidates: state.pending.length, incomplete, budgetStop, verificationErrors: errors.verificationErrors, uncertaintyReasons: errors.uncertaintyReasons,
     stoppedBecause: state.stoppedBecause ?? "completed", estimatedTokens: budget.tokenEstimate,
-    usage: budget.usage, usageComplete: budget.usageComplete, durationMs: budget.elapsedMs,
+    usage: budget.usage, usageComplete: budget.usageComplete, durationMs: budget.totalDurationMs,
     memoryPackTokens: memoryPack.approxTokens, runId: run.id, maxFindings,
     minConfidence, lowConfidenceFindings, runVerdict,
     plugins: languagePacks.active,
     sliceFailures,
+    resumed: resume !== null,
+    limits,
     ...(transcriptDir ? { transcriptDir } : {}),
   };
 }

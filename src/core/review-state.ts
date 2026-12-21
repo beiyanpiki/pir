@@ -2,6 +2,7 @@ import { SEVERITY_ORDER } from "../findings/types.js";
 import type { CandidateFinding, MemoryMatch, VerifiedFinding, VerifierResult } from "../findings/types.js";
 import type { IssueDecision } from "../memory/issue-memory.js";
 import type { ChangeCoverageCounts } from "./change-coverage.js";
+import type { PendingRef, ReviewStateSnapshot, StoredCandidate, StoredVerified } from "./run-checkpoint.js";
 
 export interface RoundInfo {
   round: number;
@@ -31,11 +32,12 @@ export interface ReviewState {
   head: string;
   round: number;
   maxRounds: number;
-  /** All candidates accumulated across rounds (dedup baseline). */
-  known: CandidateFinding[];
-  pending: CandidateFinding[];
+  /** All candidates accumulated across rounds (dedup baseline). A resumed run's carry the row each one already has (`rowId`). */
+  known: StoredCandidate[];
+  /** The unverified queue; a resumed run's candidates carry their `rowId` like the ones in `known` — they are the same objects. */
+  pending: StoredCandidate[];
   investigationFeedback: string[];
-  verified: VerifiedFinding[];
+  verified: StoredVerified[];
   rounds: RoundInfo[];
   focus: string[];
   priorSummary?: string;
@@ -59,6 +61,48 @@ export function createReviewState(base: string, head: string, maxRounds: number)
     dryRounds: 0,
     estimatedTokens: 0,
     stoppedBecause: null,
+  };
+}
+
+/**
+ * The state a resumed run continues (ADR 0029): the fields the checkpoint
+ * kept verbatim, the candidates as they were collected, and the queue as the
+ * same objects by their places in `known` — the drain takes a landed
+ * candidate out of the queue by identity, so a copy there would never leave
+ * it. A queued candidate that already has its row keeps the row: that is
+ * where its verdict lands. The round and the verdict history carry over; the
+ * convergence counter does not: a resume is the operator's explicit request
+ * to go on, and the two-dry-rounds rule binds the resumed segment from zero.
+ */
+export function restoreReviewState(
+  base: string,
+  head: string,
+  maxRounds: number,
+  snapshot: ReviewStateSnapshot,
+  known: StoredCandidate[],
+  pending: readonly PendingRef[],
+  verified: StoredVerified[],
+): ReviewState {
+  const queue = pending.map((ref): StoredCandidate => {
+    const candidate = known[ref.index]!;
+    if (ref.rowId !== undefined) candidate.rowId = ref.rowId;
+    return candidate;
+  });
+  return {
+    base,
+    head,
+    round: snapshot.round,
+    maxRounds,
+    known,
+    pending: queue,
+    investigationFeedback: [...snapshot.investigationFeedback],
+    verified,
+    rounds: [...snapshot.rounds],
+    focus: [...snapshot.focus],
+    priorSummary: snapshot.priorSummary,
+    dryRounds: 0,
+    estimatedTokens: 0,
+    stoppedBecause: snapshot.stoppedBecause,
   };
 }
 
