@@ -644,10 +644,10 @@ function resumeFor(db: DatabaseSync, row: RawRunRow, runId: string, now: number)
       needsRule: false, needsBackground: false,
     };
   }
-  // The predicate reads the envelope; the parts the view reads are checked here, so a damaged row is the unreadable view and not a failed detail (dogfood F-359).
+  // The predicate reads the envelope and the identity; the entries of the verified list — the view reads each — are checked here, so a damaged row is the unreadable view and not a failed detail (dogfood F-359, F-420).
   const storedLoop = (parsed as { loop?: unknown }).loop as Record<string, unknown> | null;
   const verified = storedLoop === null ? undefined : storedLoop.verified;
-  if (!isRecord(parsed.identity) || (verified !== undefined && !(Array.isArray(verified) && verified.every((finding) => isRecord(finding))))) {
+  if (verified !== undefined && !(Array.isArray(verified) && verified.every((finding) => isRecord(finding)))) {
     return {
       resumable: false, mode: row.mode === "audit" ? "audit" : "change", reason: "the run's checkpoint cannot be read by this pir", stoppedBecause: null, complete: false,
       roundsUsed: 0, tokensSpent: 0, usageComplete: false, pendingCandidates: 0, limits: null, suggested: {}, looksLive,

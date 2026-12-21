@@ -194,7 +194,7 @@ test("web-store resume: a checkpoint whose identity or verified list the view ca
   const f = await fixture();
   try {
     const run = f.memory.findings.createRun({ base: "b".repeat(40), head: "h".repeat(40) });
-    // The envelope predicate reads none of these; the view reads them all.
+    // An identity that is no record is refused by the predicate; a verified list with an entry that is no record is refused by the view, which reads each. Either way the run's page gets the unreadable view, not a failed detail.
     f.memory.checkpoints.save(run.id, checkpoint({ identity: undefined }), true);
     assert.match(f.detail(run.id).reason, /^the run's checkpoint cannot be read by this pir$/);
     f.memory.checkpoints.save(run.id, checkpoint({ loop: { ...checkpoint().loop, verified: [null] } }), true);
