@@ -308,4 +308,26 @@ export const MIGRATIONS: Migration[] = [
       `ALTER TABLE findings ADD COLUMN rejection_ground TEXT`,
     ],
   },
+  {
+    version: 9,
+    statements: [
+      // Run checkpoints: what a later `--resume` needs to continue an
+      // interrupted run from its next round (core/run-checkpoint.ts owns the
+      // payload). One row per run, rewritten at every round boundary and at
+      // every terminal path, so the row is always the latest safe point to
+      // continue from. `resumable` is a column because `--resume latest`
+      // selects on it; everything else lives in the payload. An execution
+      // artifact like review_runs — it never enters memory sync.
+      `CREATE TABLE IF NOT EXISTS run_checkpoints (
+        run_id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        schema_version INTEGER NOT NULL,
+        round INTEGER NOT NULL,
+        resumable INTEGER NOT NULL DEFAULT 0,
+        checkpoint TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_run_checkpoints_resumable ON run_checkpoints (project_id, resumable)`,
+    ],
+  },
 ];

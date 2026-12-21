@@ -10,6 +10,7 @@ import { IssueMemoriesRepo } from "./issue-memory.js";
 import { ResolutionsRepo } from "./resolution-memory.js";
 import { FindingStore } from "./finding-store.js";
 import { AuditStore } from "./audit-store.js";
+import { RunCheckpointStore } from "./checkpoint-store.js";
 
 /**
  * Centralized state layout for server-side flows: PIR_STATE_ROOT/<projectId>/
@@ -124,6 +125,8 @@ export class Memory {
   readonly findings: FindingStore;
   /** Run-local audit artifacts (work units, file coverage); never synced. */
   readonly audit: AuditStore;
+  /** Run checkpoints — what a `--resume` continues an interrupted run from; never synced. */
+  readonly checkpoints: RunCheckpointStore;
 
   private constructor(identity: ProjectIdentity, store: SqliteStore) {
     this.identity = identity;
@@ -135,6 +138,7 @@ export class Memory {
     this.resolutions = new ResolutionsRepo(store, identity.projectId);
     this.findings = new FindingStore(store, identity.projectId);
     this.audit = new AuditStore(store, identity.projectId);
+    this.checkpoints = new RunCheckpointStore(store, identity.projectId);
   }
 
   static async open(repoRoot: string, options: OpenMemoryOptions = {}): Promise<Memory> {

@@ -48,6 +48,8 @@ export interface ReviewRunRow {
   rejected: number;
   uncertain: number;
   notes: string | null;
+  /** Heartbeat (#38): last persisted progress step; null on rows written before it existed. */
+  updatedAt: number | null;
 }
 
 interface RawFinding extends Omit<FindingRow, "memoryMatches" | "rejectionGround"> {
@@ -82,6 +84,7 @@ function mapRunRow(raw: Record<string, unknown>): ReviewRunRow {
     rejected: Number(raw.rejected),
     uncertain: Number(raw.uncertain),
     notes: (raw.notes as string | null) ?? null,
+    updatedAt: raw.updated_at === null || raw.updated_at === undefined ? null : Number(raw.updated_at),
   };
 }
 
@@ -369,7 +372,23 @@ export class FindingStore {
       rejected: 0,
       uncertain: 0,
       notes: null,
+      updatedAt: startedAt,
     };
+  }
+
+  /**
+   * Continue a finished run (`--resume`): back to `running` with no finish
+   * time and no verdict notes, as though it had not ended. The row keeps its
+   * id, its start time and its target — one run and one identity, however
+   * many segments it takes.
+   */
+  reopenRun(runId: string): void {
+    this.store.run(
+      "UPDATE review_runs SET status = 'running', finished_at = NULL, notes = NULL, updated_at = ? WHERE id = ? AND project_id = ?",
+      Date.now(),
+      runId,
+      this.projectId,
+    );
   }
 
   /**
@@ -403,7 +422,9 @@ export class FindingStore {
   /**
    * Liveness heartbeat (#38): advances updated_at so a run's progress is
    * observable (and an orphaned status='running' row detectable) from the
-   * DB alone. Cheap by design — one UPDATE per round / work unit.
+   * DB alone. Cheap by design — one UPDATE per round / work unit, and at
+   * most once a minute through the run event sink while a session's events
+   * flow, so one long session keeps it alive between round boundaries.
    */
   touchRun(runId: string): void {
     this.store.run(
