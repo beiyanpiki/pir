@@ -338,53 +338,55 @@ test("resume: the run's inputs are the run's own — another range, model, pack 
 });
 
 test("resume: a process that died mid-round is told from a live one by the heartbeat, and the run continues from its last round boundary", async () => {
+  // The fixture and the second context are cleaned up from the first await on, whether an early assertion fails or not (dogfood F-391).
   const f = await fixture();
-  let round = 0;
-  const dying = factory(async (tools) => {
-    round += 1;
-    if (round === 1) {
-      await record(tools, 0);
-      await finish(tools, ["the counter's callers"]);
-      return;
-    }
-    // Round 2's reviewer: the process dies here. Closing the database is the nearest an in-process test comes to a crash — nothing after this lands, not the round and not the run's end.
-    f.ctx.memory.close();
-    throw new Error("process died");
-  }, reject);
-  await assert.rejects(findIssues({ ...f.ctx, factory: dying, options: { maxRounds: 4 } }));
-  assert.equal(round, 2);
-
-  // A new process opens the same project memory.
-  const again = await createAppContext(f.repo.dir, { noSyncIndex: true, dbPath: f.dbPath });
+  let again = null;
   try {
-    const runId = again.memory.findings.latestRun("change").id;
-    assert.equal(again.memory.findings.runById(runId).status, "running", "the row never learned that its process was gone");
-    const stored = again.memory.checkpoints.load(runId);
-    assert.equal(stored.round, 1, "the last round boundary is all that survived");
-    assert.equal(stored.checkpoint.stoppedBecause, null);
-    assert.equal(stored.resumable, true);
-    assert.equal(stored.checkpoint.loop.verified.length, 1, "round 1's verdict is in it");
+    let round = 0;
+    const dying = factory(async (tools) => {
+      round += 1;
+      if (round === 1) {
+        await record(tools, 0);
+        await finish(tools, ["the counter's callers"]);
+        return;
+      }
+      // Round 2's reviewer: the process dies here. Closing the database is the nearest an in-process test comes to a crash — nothing after this lands, not the round and not the run's end.
+      f.ctx.memory.close();
+      throw new Error("process died");
+    }, reject);
+    await assert.rejects(findIssues({ ...f.ctx, factory: dying, options: { maxRounds: 4 } }));
+    assert.equal(round, 2);
 
-    // Its heartbeat is minutes old at most — as a process killed a moment ago leaves it — so it looks live.
-    const idle = idleFactory();
-    again.memory.store.run("UPDATE review_runs SET updated_at = ? WHERE id = ?", Date.now(), runId);
-    await assert.rejects(findIssues({ ...again, factory: idle, options: { maxRounds: 4, resume: { selector: runId } } }), refused(/looks live — its heartbeat is \d+s old\. Two processes cannot continue one run; .* pass --resume-force$/));
-    assert.equal(idle.sessions.length, 0);
+    // A new process opens the same project memory.
+    again = await createAppContext(f.repo.dir, { noSyncIndex: true, dbPath: f.dbPath });
+      const runId = again.memory.findings.latestRun("change").id;
+      assert.equal(again.memory.findings.runById(runId).status, "running", "the row never learned that its process was gone");
+      const stored = again.memory.checkpoints.load(runId);
+      assert.equal(stored.round, 1, "the last round boundary is all that survived");
+      assert.equal(stored.checkpoint.stoppedBecause, null);
+      assert.equal(stored.resumable, true);
+      assert.equal(stored.checkpoint.loop.verified.length, 1, "round 1's verdict is in it");
 
-    // Stale: dead. The run goes on from the boundary, and round 1's work is still the run's.
-    again.memory.store.run("UPDATE review_runs SET updated_at = ? WHERE id = ?", Date.now() - RESUME_HEARTBEAT_STALE_MS, runId);
-    const revived = factory(async (tools) => { await finish(tools); }, reject);
-    const after = await findIssues({ ...again, factory: revived, options: { maxRounds: 4, resume: { selector: runId } } });
-    assert.equal(after.runId, runId);
-    assert.equal(after.resumed, true);
-    assert.deepEqual(after.rounds.map((round) => round.round), [1, 2], "the round that died is the one that ran again");
-    assert.equal(after.incomplete, false);
-    assert.equal(after.findings.length, 1);
-    assert.equal(after.findings[0].status, "rejected");
-    assert.equal(after.estimatedTokens, 3 * USAGE.totalTokens, "the two sessions the boundary recorded, and the one session after it");
-    assert.equal(again.memory.findings.runById(runId).status, "completed");
+      // Its heartbeat is minutes old at most — as a process killed a moment ago leaves it — so it looks live.
+      const idle = idleFactory();
+      again.memory.store.run("UPDATE review_runs SET updated_at = ? WHERE id = ?", Date.now(), runId);
+      await assert.rejects(findIssues({ ...again, factory: idle, options: { maxRounds: 4, resume: { selector: runId } } }), refused(/looks live — its heartbeat is \d+s old\. Two processes cannot continue one run; .* pass --resume-force$/));
+      assert.equal(idle.sessions.length, 0);
+
+      // Stale: dead. The run goes on from the boundary, and round 1's work is still the run's.
+      again.memory.store.run("UPDATE review_runs SET updated_at = ? WHERE id = ?", Date.now() - RESUME_HEARTBEAT_STALE_MS, runId);
+      const revived = factory(async (tools) => { await finish(tools); }, reject);
+      const after = await findIssues({ ...again, factory: revived, options: { maxRounds: 4, resume: { selector: runId } } });
+      assert.equal(after.runId, runId);
+      assert.equal(after.resumed, true);
+      assert.deepEqual(after.rounds.map((round) => round.round), [1, 2], "the round that died is the one that ran again");
+      assert.equal(after.incomplete, false);
+      assert.equal(after.findings.length, 1);
+      assert.equal(after.findings[0].status, "rejected");
+      assert.equal(after.estimatedTokens, 3 * USAGE.totalTokens, "the two sessions the boundary recorded, and the one session after it");
+      assert.equal(again.memory.findings.runById(runId).status, "completed");
   } finally {
-    try { again.memory.close(); } catch { /* already closed by the test */ }
+    try { again?.memory.close(); } catch { /* already closed by the test */ }
     f.cleanup();
   }
 
@@ -887,39 +889,40 @@ const sliceReviewer = async (tools, prompt) => {
 test("resume: a run continued from its round-0 checkpoint fans round 1 out over slices as a new run does (dogfood F-302)", async () => {
   const repo = sliceRepo();
   const dbPath = path.join(repo.dir, "memory.sqlite");
-  const ctx = await createAppContext(repo.dir, { noSyncIndex: true, dbPath });
-  let died = false;
-  const dying = factory(async (tools, prompt) => {
-    if (!died) {
-      // The first slice's session: the process dies inside round 1, before any slice is done.
-      died = true;
-      ctx.memory.close();
-      throw new Error("process died");
-    }
-    await sliceReviewer(tools, prompt);
-  }, reject, false);
+  let ctx = null;
   try {
+    ctx = await createAppContext(repo.dir, { noSyncIndex: true, dbPath });
+    let died = false;
+    const dying = factory(async (tools, prompt) => {
+      if (!died) {
+        // The first slice's session: the process dies inside round 1, before any slice is done.
+        died = true;
+        ctx.memory.close();
+        throw new Error("process died");
+      }
+      await sliceReviewer(tools, prompt);
+    }, reject, false);
     await assert.rejects(findIssues({ ...ctx, factory: dying, options: { slices: "auto" } }));
     const again = await createAppContext(repo.dir, { noSyncIndex: true, dbPath });
-    try {
-      const runId = again.memory.findings.latestRun("change").id;
-      assert.equal(again.memory.checkpoints.load(runId).round, 0);
-      again.memory.store.run("UPDATE review_runs SET updated_at = ? WHERE id = ?", Date.now() - RESUME_HEARTBEAT_STALE_MS, runId);
-      const second = factory(sliceReviewer, reject, false);
-      const after = await findIssues({ ...again, factory: second, options: { slices: "auto", resume: { selector: runId } } });
-      assert.equal(after.runId, runId);
-      assert.equal(after.resumed, true);
-      const prompts = second.prompts.filter((prompt) => prompt.role === "code reviewer").map((prompt) => prompt.text);
-      assert.ok(prompts.length >= 2, `round 1 ran one session per slice: ${prompts.length}`);
-      assert.ok(prompts.every((prompt) => /^SLICE \d+ OF \d+:/m.test(prompt)), "every reviewer session of the resumed round 1 is a slice session");
-      assert.equal(after.rounds[0].slices?.total, prompts.length, "the round is recorded as a fan-out");
-      assert.deepEqual(after.rounds[0].slices?.failed, []);
-      assert.equal(after.incomplete, false, "every slice was reviewed as its own: none passed for a review nobody gave");
-    } finally {
-      try { again.memory.close(); } catch { /* already closed by the test */ }
-    }
+      try {
+        const runId = again.memory.findings.latestRun("change").id;
+        assert.equal(again.memory.checkpoints.load(runId).round, 0);
+        again.memory.store.run("UPDATE review_runs SET updated_at = ? WHERE id = ?", Date.now() - RESUME_HEARTBEAT_STALE_MS, runId);
+        const second = factory(sliceReviewer, reject, false);
+        const after = await findIssues({ ...again, factory: second, options: { slices: "auto", resume: { selector: runId } } });
+        assert.equal(after.runId, runId);
+        assert.equal(after.resumed, true);
+        const prompts = second.prompts.filter((prompt) => prompt.role === "code reviewer").map((prompt) => prompt.text);
+        assert.ok(prompts.length >= 2, `round 1 ran one session per slice: ${prompts.length}`);
+        assert.ok(prompts.every((prompt) => /^SLICE \d+ OF \d+:/m.test(prompt)), "every reviewer session of the resumed round 1 is a slice session");
+        assert.equal(after.rounds[0].slices?.total, prompts.length, "the round is recorded as a fan-out");
+        assert.deepEqual(after.rounds[0].slices?.failed, []);
+        assert.equal(after.incomplete, false, "every slice was reviewed as its own: none passed for a review nobody gave");
+      } finally {
+        try { again.memory.close(); } catch { /* already closed by the test */ }
+      }
   } finally {
-    try { ctx.memory.close(); } catch { /* closed by the test */ }
+    try { ctx?.memory.close(); } catch { /* closed by the test */ }
     repo.cleanup();
   }
 });
@@ -927,14 +930,15 @@ test("resume: a run continued from its round-0 checkpoint fans round 1 out over 
 test("resume: a round 1 planned anew from the round-0 checkpoint leaves the failed slices of the attempt that died in it behind — a review whose every slice then succeeds is not incomplete (dogfood F-364)", async () => {
   const repo = sliceRepo();
   const dbPath = path.join(repo.dir, "memory.sqlite");
-  const ctx = await createAppContext(repo.dir, { noSyncIndex: true, dbPath });
-  // Every slice's reviewer session fails to start, on both its attempts: the fan-out fails the round, and the failure path records every slice as failed beside a checkpoint that counts no round.
-  const failing = factory(sliceReviewer, reject, false);
-  failing.createSession = async (config) => {
-    if (config.systemRole === "code reviewer") throw new Error("provider down");
-    assert.fail("no other session is reached while every slice fails");
-  };
+  let ctx = null;
   try {
+    ctx = await createAppContext(repo.dir, { noSyncIndex: true, dbPath });
+    // Every slice's reviewer session fails to start, on both its attempts: the fan-out fails the round, and the failure path records every slice as failed beside a checkpoint that counts no round.
+    const failing = factory(sliceReviewer, reject, false);
+    failing.createSession = async (config) => {
+      if (config.systemRole === "code reviewer") throw new Error("provider down");
+      assert.fail("no other session is reached while every slice fails");
+    };
     await assert.rejects(findIssues({ ...ctx, factory: failing, options: { slices: "auto" } }), /provider down/);
     const failed = ctx.memory.findings.latestRun("change");
     assert.equal(failed.status, "failed");
@@ -955,7 +959,7 @@ test("resume: a round 1 planned anew from the round-0 checkpoint leaves the fail
     assert.deepEqual(after.sliceFailures, [], "and no failed slice is in the run's outcome");
     assert.equal(ctx.memory.findings.runById(failed.id).status, "completed");
   } finally {
-    try { ctx.memory.close(); } catch { /* closed by the test */ }
+    try { ctx?.memory.close(); } catch { /* closed by the test */ }
     repo.cleanup();
   }
 });
