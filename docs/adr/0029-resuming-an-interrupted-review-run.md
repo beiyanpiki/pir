@@ -405,7 +405,11 @@ candidate rows are verified against their own rows, never discovered again; a
 row that already carries a verdict is returned as it stands — a decision made
 with `pir feedback` between the two segments is the user's — and a candidate's
 verdict updates that row in place, under the same display id. Attempts are
-carried per unit from the unit rows, so the cap spans the resume boundary.
+carried per unit from the unit rows, so the cap spans the resume boundary —
+and an attempt is on its row from the moment its session opens (`in-progress`,
+under its number), not from its end: a process killed mid-session runs no
+failure path, and the row written at the start is what the resume counts
+(dogfood F-405).
 
 **4. Nothing starts when nothing can be done.** `auditLoopStop` — the findings
 cap, then the budget — is the loop's own top-of-iteration decision, shared

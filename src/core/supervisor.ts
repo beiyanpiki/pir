@@ -2318,6 +2318,13 @@ export async function auditIssues(deps: AuditDeps): Promise<AuditOutcome> {
       const unit = queue.shift()!;
       const attempt = (attempts.get(unit.id) ?? 0) + 1;
       attempts.set(unit.id, attempt);
+      // An attempt is spent from the moment its session opens, and the unit's
+      // row is the only record of it. Written before the session, it outlives
+      // a kill mid-session — no failure path runs then — and the resume counts
+      // that attempt (dogfood F-405). Left to the attempt's end, a unit whose
+      // session died every time had no row at all, and every resume ran it
+      // again as a first attempt: the cap did not span the segments.
+      markUnit(unit.id, "in-progress", `attempt ${attempt}/${maxUnitAttempts} in progress`);
       state.round += 1;
       const ownedPaths = [...new Set(unit.owned.map((range) => range.path))];
       onProgress({ type: "round-start", round: state.round, message: `unit ${unit.id} (${unit.module}) attempt ${attempt}/${maxUnitAttempts}: ${ownedPaths.length} files` });

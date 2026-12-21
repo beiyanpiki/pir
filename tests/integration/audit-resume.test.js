@@ -214,6 +214,35 @@ test("audit resume: a unit failed with attempts left runs again; a reviewed unit
   } finally { f.cleanup(); }
 });
 
+test("audit resume: an attempt is on its unit's row from the moment its session opens — one a kill interrupts mid-session is spent all the same (dogfood F-405)", async () => {
+  const f = await fixture();
+  let reviewerRuns = 0;
+  let midAttempt = null;
+  const first = factory(async (tools, prompt) => {
+    reviewerRuns += 1;
+    if (reviewerRuns === 1) {
+      // Read from inside the session: the attempt is in flight, and nothing of it has returned — not to a failure path either.
+      const running = f.ctx.memory.findings.latestRun("audit");
+      midAttempt = { status: running.status, units: f.ctx.memory.audit.units(running.id).map(({ unitId, state, attempts }) => ({ unitId, state, attempts })) };
+      throw new Error("provider down");
+    }
+    await coverAndFinish(tools, prompt);
+  }, confirmVerifier);
+  try {
+    const before = await auditIssues({ ...f.ctx, factory: first });
+    const failed = before.units.filter((unit) => unit.state === "failed");
+    assert.equal(failed.length, 1);
+    assert.equal(midAttempt.status, "running");
+    assert.deepEqual(midAttempt.units, [{ unitId: failed[0].id, state: "in-progress", attempts: 1 }], "the unit's row says the attempt is being made, before the session can die");
+
+    const progress = [];
+    const second = factory(coverAndFinish, confirmVerifier);
+    const after = await auditIssues({ ...f.ctx, factory: second, options: { resume: { selector: before.runId } }, onProgress: (event) => progress.push(event.message) });
+    assert.equal(second.sessions.filter((config) => config.systemRole === "code reviewer").length, 1);
+    assert.ok(progress.some((message) => /^unit .* attempt 2\/2/.test(message)), "the attempt a kill could have interrupted is the resume's first one's predecessor, not a number to use again");
+  } finally { f.cleanup(); }
+});
+
 test("audit resume: a blocked unit stays blocked, and an audit with nothing left to run is not resumable", async () => {
   const f = await fixture();
   // The reviewer finishes without the pinned owned-file reads: attempt 1 re-queues it, attempt 2 blocks it.
