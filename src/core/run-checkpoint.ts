@@ -209,21 +209,47 @@ export function isRunCheckpoint(value: unknown): value is RunCheckpoint {
     && (checkpoint.mode === "change" || checkpoint.mode === "audit")
     && typeof checkpoint.startedAt === "number"
     && typeof checkpoint.round === "number"
-    && checkpoint.limits !== null && typeof checkpoint.limits === "object"
     && checkpoint.budget !== null && typeof checkpoint.budget === "object"
     && Array.isArray(checkpoint.resumes)
     && Array.isArray(checkpoint.sessions)
     && checkpoint.loop !== null && typeof checkpoint.loop === "object"
-    // Compared field by field before anything starts: the identity, the build digest and plugins it reads, and the
-    // options the resumed segment inherits (dogfood F-283, F-348).
-    && isRecord(checkpoint.identity) && Array.isArray(checkpoint.identity.plugins)
-    && isRecord(checkpoint.identity.build) && typeof checkpoint.identity.build.digest === "string"
-    && typeof checkpoint.identity.head === "string"
+    // Compared field by field before anything starts: every field of the identity the comparison reads — the build
+    // digest and the packs among them — and the options the resumed segment inherits (dogfood F-283, F-348, F-416).
+    && isRunIdentity(checkpoint.identity)
+    // Inherited field by field: a limit missing from the payload would otherwise be resumed as if there were none.
+    && isRunLimits(checkpoint.limits)
     && isRecord(checkpoint.options);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/** Every input `compareResumeIdentity` reads, each of its kind: one missing or of another kind is refused as unreadable, not compared. */
+function isRunIdentity(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  const { base, head, model, verifierModel, thinking, plugins, projectRulesHash, backgroundSha256, build } = value;
+  return isNullableString(base) && typeof head === "string"
+    && isNullableString(model) && isNullableString(verifierModel) && isNullableString(thinking)
+    && Array.isArray(plugins) && plugins.every((pack) => typeof pack === "string")
+    && isNullableString(projectRulesHash) && isNullableString(backgroundSha256)
+    && isRecord(build) && typeof build.digest === "string";
+}
+
+/** The limits `mergeLimits` reads, each present and of its kind — null where the run had none. */
+function isRunLimits(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  const { maxRounds, maxTokens, maxWallClockMs, maxFindings, maxVerificationsPerRound, verifyConcurrency, minConfidence } = value;
+  return isNullableNumber(maxRounds) && isNullableNumber(maxTokens) && isNullableNumber(maxWallClockMs) && isNullableNumber(maxFindings)
+    && typeof maxVerificationsPerRound === "number" && typeof verifyConcurrency === "number" && typeof minConfidence === "number";
+}
+
+function isNullableString(value: unknown): boolean {
+  return value === null || typeof value === "string";
+}
+
+function isNullableNumber(value: unknown): boolean {
+  return value === null || typeof value === "number";
 }
 
 /**

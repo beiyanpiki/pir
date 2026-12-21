@@ -197,6 +197,12 @@ test("resolveResume: a run that cannot be continued is refused with the reason",
   assert.equal(isRunCheckpoint({ ...checkpoint(), identity: { ...identity(), build: undefined } }), false);
   assert.equal(isRunCheckpoint({ ...checkpoint(), identity: { ...identity(), head: undefined } }), false);
   assert.equal(isRunCheckpoint({ ...checkpoint(), options: undefined }), false);
+  // … and every field of it the comparison reads is of its kind, as is every limit the resume inherits: a missing one would be compared — a raw error — or inherited as none (dogfood F-416).
+  assert.equal(isRunCheckpoint({ ...checkpoint(), identity: { ...identity(), projectRulesHash: 5 } }), false);
+  assert.equal(isRunCheckpoint({ ...checkpoint(), identity: { ...identity(), plugins: ["typescript", 7] } }), false);
+  assert.equal(isRunCheckpoint({ ...checkpoint(), limits: { ...limits(), maxFindings: undefined } }), false);
+  assert.equal(isRunCheckpoint({ ...checkpoint(), limits: { ...limits(), maxRounds: "3" } }), false);
+  await assert.rejects(resolveResume(memoryWith({ stored: { ...checkpoint(), limits: { ...limits(), maxTokens: undefined } } }), request()), /cannot read \(schema 1: its content is not a checkpoint/);
   await assert.rejects(resolveResume(memoryWith({ stored: { ...checkpoint(), identity: undefined } }), request()), /cannot read \(schema 1/);
   await assert.rejects(resolveResume(memoryWith({ resumable: false, row: runRow({ status: "completed" }) }), request()), /is complete: there is nothing to continue/);
   // Incomplete with nothing a resume can pick up: a run whose reviewer signaled completion with an empty queue, whatever stop reason it carries (the cap is checked before completion).
