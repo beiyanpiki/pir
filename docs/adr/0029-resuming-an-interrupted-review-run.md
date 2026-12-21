@@ -79,7 +79,13 @@ with the wrong `--head` or `--model` is refused before a change set is
 built. `compareResumeIdentity` then checks what has to be resolved to be
 known — the packs at head, the rules, the background — and this is the last
 check before the run row is touched. A resumed run inherits every input its
-flags do not name, so a resume needs no flags but the ones it raises.
+flags do not name, and a flag is what asks for another — an environment
+variable is not one. `PIR_MODEL` and `PIR_VERIFIER_MODEL` are not read on a
+resume: a shell that exports another verifier model continues the run under
+the run's own, and only `--verify-model` is refused as asking for another
+(dogfood F-363). So a resume needs no flags but the ones it raises and the
+two it cannot inherit, the project rules and the background, which the
+command it prints repeats (decision 7).
 
 **3. Limits are cumulative, and what a resume does not raise it inherits.**
 The rounds and tokens a run already spent count against the `--max-rounds`
@@ -91,7 +97,11 @@ started with `--max-rounds 12` and resumed bare still has twelve rounds, not
 two. A round is spent when it completed: a run that fails inside a round
 keeps that round unspent, and its resume runs it again under its own
 number, as it does for a process that died inside a round — the tokens the
-failed round spent stay spent (dogfood F-331). The wall clock is the
+failed round spent stay spent (dogfood F-331). A round run again starts
+clean: one resumed from the round-0 checkpoint plans round 1 anew, and the
+slices that failed in the attempt that died inside it are not this
+segment's failures — a review whose every slice then succeeds is not
+incomplete (dogfood F-364). The wall clock is the
 exception, because it measures one process and a resumed run is a new one:
 it restarts, under the length the run started with.
 
@@ -153,7 +163,11 @@ what the user decided about it between two segments, with `pir feedback`, is
 the user's, and this segment's verdict would be the same one. The restored
 verdict takes the row's status, so the run's verdict, its counts and the
 cap read what the report shows; a queued candidate whose row the user
-decided is not verified again. The resumed
+decided is not verified again. A priority the user moved between the
+segments is the resumed report's too, whether the row carries a verdict or
+is still a queued candidate's: the candidate verified this segment becomes
+a finding with the row's priority, so the run's verdict and the row agree
+(dogfood F-349, F-365). The resumed
 discovery round receives the carry-over the stopped round produced: its
 summary, its focus and the verifier's code-only feedback.
 

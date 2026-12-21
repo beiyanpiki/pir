@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import path from "node:path";
 import { createTempGitRepo, readWholeDiff, submitVerdictWithEvidence } from "../fixtures/helpers.js";
 import { executePirCommand, pinRefsToShas, UsageError } from "../../dist/cli/executor.js";
+import { createAppContext } from "../../dist/app/context.js";
 import { stripClientFlags } from "../../dist/cli/remote.js";
 import { renderFindResultText } from "../../dist/app/output.js";
 import { resumeHint } from "../../dist/app/find.js";
@@ -136,6 +137,34 @@ test("find --resume --json: the envelope says the run was continued and carries 
     assert.equal(second.data.usage.totalTokens, 5 * USAGE.totalTokens, "every segment's sessions, together");
     assert.equal(second.data.findings.length, 3, "every finding of the run, each written once");
   } finally { repo.cleanup(); }
+});
+
+test("find --resume: an ambient PIR_VERIFIER_MODEL is no request for another verifier model — only --verify-model asks, and another one is refused (dogfood F-363)", async () => {
+  const repo = seed();
+  const saved = process.env.PIR_VERIFIER_MODEL;
+  try {
+    // The run starts under a verifier model of its own.
+    const first = await run(repo, ["find", "--max-rounds", "1", "--verify-model", "run/verifier"], scripted(true));
+    const runId = /run id: ([0-9a-f-]{36})/.exec(first.output)[1];
+
+    // The resume runs from a shell that exports another one. The flag is what asks for a model — as `--model` is for the reviewer's, beside PIR_MODEL — so the run keeps its own.
+    process.env.PIR_VERIFIER_MODEL = "ambient/verifier";
+    const asking = scripted(false);
+    await assert.rejects(run(repo, ["find", "--resume", runId, "--verify-model", "ambient/verifier"], asking), (error) => error instanceof UsageError && /verifierModel differs from the run's: run [0-9a-f-]{36} ran with run\/verifier, the request asks for ambient\/verifier/.test(error.message));
+    assert.equal(asking.sessions.length, 0, "refused before any session");
+    const after = JSON.parse((await run(repo, ["find", "--json", "--resume", runId, "--max-rounds", "3"], scripted(false))).output);
+    assert.equal(after.data.run.id, runId, "the run continues");
+    assert.equal(after.data.run.resumed, true);
+    assert.equal(after.data.incomplete, false, JSON.stringify(after.data.run));
+    // What the resumed segment ran under is what it recorded of itself: the checkpoint's identity is the resumed segment's own capture.
+    const ctx = await createAppContext(repo.dir, { noSyncIndex: true, dbPath: path.join(repo.dir, "memory.sqlite") });
+    try {
+      assert.equal(ctx.memory.checkpoints.load(runId).checkpoint.identity.verifierModel, "run/verifier", "the resumed segment ran under the run's own verifier model, not the shell's");
+    } finally { ctx.memory.close(); }
+  } finally {
+    if (saved === undefined) delete process.env.PIR_VERIFIER_MODEL; else process.env.PIR_VERIFIER_MODEL = saved;
+    repo.cleanup();
+  }
 });
 
 test("find --resume: remotely, the flags travel as sent and name no range of their own", () => {

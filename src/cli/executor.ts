@@ -1430,7 +1430,8 @@ async function cmdFind(
       verifyConcurrency: verifyConcurrencyFlag(flags),
       minConfidence: minConfidenceFlag(flags),
       model: flags.get("--model") as string | undefined,
-      verifierModel: verifierModelFlag(flags),
+      // A resumed run takes the verifier model it started with unless the flag names one: an environment variable is no request, any more than PIR_MODEL is for the reviewer's (dogfood F-363).
+      verifierModel: resume !== undefined && !flags.has("--verify-model") ? undefined : verifierModelFlag(flags),
       angles: anglesFlag(flags),
       slices: slicesFlag(flags),
       ...(await parsePluginsFlag(flags)),

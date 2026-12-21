@@ -232,9 +232,10 @@ export function findReceipts(jobIdPrefix: string): ReceiptFile[] {
  * produced — never guess by head. JSON envelopes are parsed; text output
  * falls back to the `run id: <id>` line find/audit print (dogfood F-46 —
  * the default non---json invocation must still record its run). Parse
- * failure keeps null.
+ * failure keeps null. The line may close with a parenthetical of its own —
+ * a resumed run says so after the id (ADR 0029) — which is not the id.
  */
-const RUN_ID_TEXT_LINE = /^run id: ([\w-]+)$/m;
+const RUN_ID_TEXT_LINE = /^run id: ([\w-]+)(?: \([^()\n]*\))?$/m;
 
 export function updateReceiptFromResult(jobId: string, resultOutput: string): void {
   let runId: unknown;

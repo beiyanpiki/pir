@@ -660,6 +660,32 @@ test("resume: a priority the user moved between the segments is the resumed verd
   } finally { f.cleanup(); }
 });
 
+test("resume: a priority the user moved on a candidate still queued is the one its verdict carries — the run's verdict and the row agree (dogfood F-365)", async () => {
+  const f = await fixture();
+  const first = factory(async (tools) => { for (let i = 0; i < 3; i++) await record(tools, i, "P2"); await finish(tools, ["the counter's callers"]); }, reject);
+  const second = factory(async (tools) => { await finish(tools); }, async (tools) => {
+    await submitVerdictWithEvidence(tools, { verdict: "confirmed", rationale: "The arithmetic is wrong at src/counter.ts:1" }, "src/counter.ts");
+  });
+  try {
+    // Round 1 collects three P2 candidates and asks for another round; one verification a round leaves two queued when the round limit stops the run.
+    const before = await findIssues({ ...f.ctx, factory: first, options: { maxRounds: 1, maxVerificationsPerRound: 1 } });
+    assert.equal(before.pendingCandidates, 2);
+    assert.equal(before.runVerdict, "correct", "nothing is verified yet, so nothing says the change is wrong");
+    // Between the segments the user raises one: `pir feedback F-N priority P0`. Its row stays a candidate's.
+    const raised = f.ctx.memory.findings.list({ status: "candidate" })[0];
+    f.ctx.memory.findings.updateSeverity(raised.id, "P0");
+    assert.equal(f.ctx.memory.findings.get(raised.id).status, "candidate");
+
+    const after = await findIssues({ ...f.ctx, factory: second, options: { maxRounds: 3, maxVerificationsPerRound: 8, resume: { selector: before.runId } } });
+
+    assert.equal(after.incomplete, false);
+    // The verdict the resumed segment writes for the candidate is a verified finding's, and it carries the priority the row was given while the candidate waited.
+    assert.equal(after.findings.find((finding) => finding.id === raised.id).severity, "P0", "the report shows the user's priority");
+    assert.equal(after.runVerdict, "incorrect", "and the run's verdict is computed from it, as a fresh run's would have been had its reviewer proposed P0");
+  } finally { f.cleanup(); }
+});
+
+
 test("resume: a run that stopped at its findings cap with nothing a resume picks up is not resumable (dogfood F-269)", async () => {
   const f = await fixture();
   let verifiers = 0;
@@ -743,25 +769,26 @@ function sliceRepo() {
   return repo;
 }
 
+/** A slice session reads at head the new-side region of every hunk its delivered block carries — what its finish_round requires — then finishes. */
+const sliceReviewer = async (tools, prompt) => {
+  const block = prompt.slice(prompt.indexOf("=== SLICE DIFF"), prompt.indexOf("=== END SLICE DIFF ==="));
+  assert.ok(block, "the prompt carries the slice's diff");
+  const files = [...block.matchAll(/^## "([^"]+)" \[/gm)];
+  for (const [index, file] of files.entries()) {
+    const section = block.slice(file.index, files[index + 1]?.index ?? block.length);
+    for (const match of section.matchAll(/@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/g)) {
+      const start = Number(match[1]);
+      const count = match[2] === undefined ? 1 : Number(match[2]);
+      await tools("read_code").execute({ path: file[1], revision: "head", startLine: start, endLine: start + Math.max(count, 1) - 1 });
+    }
+  }
+  await finish(tools);
+};
+
 test("resume: a run continued from its round-0 checkpoint fans round 1 out over slices as a new run does (dogfood F-302)", async () => {
   const repo = sliceRepo();
   const dbPath = path.join(repo.dir, "memory.sqlite");
   const ctx = await createAppContext(repo.dir, { noSyncIndex: true, dbPath });
-  // A slice session reads at head the new-side region of every hunk its delivered block carries — what its finish_round requires — then finishes.
-  const sliceReviewer = async (tools, prompt) => {
-    const block = prompt.slice(prompt.indexOf("=== SLICE DIFF"), prompt.indexOf("=== END SLICE DIFF ==="));
-    assert.ok(block, "the prompt carries the slice's diff");
-    const files = [...block.matchAll(/^## "([^"]+)" \[/gm)];
-    for (const [index, file] of files.entries()) {
-      const section = block.slice(file.index, files[index + 1]?.index ?? block.length);
-      for (const match of section.matchAll(/@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/g)) {
-        const start = Number(match[1]);
-        const count = match[2] === undefined ? 1 : Number(match[2]);
-        await tools("read_code").execute({ path: file[1], revision: "head", startLine: start, endLine: start + Math.max(count, 1) - 1 });
-      }
-    }
-    await finish(tools);
-  };
   let died = false;
   const dying = factory(async (tools, prompt) => {
     if (!died) {
@@ -792,6 +819,42 @@ test("resume: a run continued from its round-0 checkpoint fans round 1 out over 
     } finally {
       try { again.memory.close(); } catch { /* already closed by the test */ }
     }
+  } finally {
+    try { ctx.memory.close(); } catch { /* closed by the test */ }
+    repo.cleanup();
+  }
+});
+
+test("resume: a round 1 planned anew from the round-0 checkpoint leaves the failed slices of the attempt that died in it behind — a review whose every slice then succeeds is not incomplete (dogfood F-364)", async () => {
+  const repo = sliceRepo();
+  const dbPath = path.join(repo.dir, "memory.sqlite");
+  const ctx = await createAppContext(repo.dir, { noSyncIndex: true, dbPath });
+  // Every slice's reviewer session fails to start, on both its attempts: the fan-out fails the round, and the failure path records every slice as failed beside a checkpoint that counts no round.
+  const failing = factory(sliceReviewer, reject, false);
+  failing.createSession = async (config) => {
+    if (config.systemRole === "code reviewer") throw new Error("provider down");
+    assert.fail("no other session is reached while every slice fails");
+  };
+  try {
+    await assert.rejects(findIssues({ ...ctx, factory: failing, options: { slices: "auto" } }), /provider down/);
+    const failed = ctx.memory.findings.latestRun("change");
+    assert.equal(failed.status, "failed");
+    const stored = ctx.memory.checkpoints.load(failed.id);
+    assert.equal(stored.checkpoint.round, 0, "round 1 never completed");
+    assert.equal(stored.checkpoint.loop.sliceFailures.length, 3, "and the attempt's failed slices were kept with it");
+    assert.equal(stored.resumable, true);
+    ctx.memory.store.run("UPDATE review_runs SET updated_at = ? WHERE id = ?", Date.now() - RESUME_HEARTBEAT_STALE_MS, failed.id);
+
+    // The resumed segment plans round 1 again and runs every slice; none fails now.
+    const second = factory(sliceReviewer, reject, false);
+    const after = await findIssues({ ...ctx, factory: second, options: { slices: "auto", resume: { selector: failed.id } } });
+    assert.equal(after.runId, failed.id);
+    assert.equal(after.resumed, true);
+    assert.ok(second.sessions.length >= 2, `round 1 ran one session per slice: ${second.sessions.length}`);
+    assert.equal(after.incomplete, false, "the slices of the attempt that died are not this segment's failures");
+    assert.deepEqual(after.rounds[0].slices?.failed, []);
+    assert.deepEqual(after.sliceFailures, [], "and no failed slice is in the run's outcome");
+    assert.equal(ctx.memory.findings.runById(failed.id).status, "completed");
   } finally {
     try { ctx.memory.close(); } catch { /* closed by the test */ }
     repo.cleanup();

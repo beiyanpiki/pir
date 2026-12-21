@@ -167,6 +167,15 @@ test("receipts (#52, dogfood F-46): text results record the run id via the 'run 
     });
     updateReceiptFromResult(jobId2, "No confirmed findings.\n");
     assert.equal(findReceipts(jobId2)[0].receipt.runId, null);
+
+    // A resumed run's line carries a parenthetical after the id: the id is still the id (ADR 0029).
+    const jobId3 = "job-textoutput3";
+    writeSubmissionReceipt({
+      kind: "audit", origin: ORIGIN_A, jobId: jobId3, projectId: PID, base: null,
+      head: "h".repeat(40), argv: ["audit"],
+    });
+    updateReceiptFromResult(jobId3, "stopped: work units completed\nrun id: run-text-456 (continued with --resume; the lines above describe the whole run, earlier segments included)\n");
+    assert.equal(findReceipts(jobId3)[0].receipt.runId, "run-text-456");
   } finally {
     restore();
   }

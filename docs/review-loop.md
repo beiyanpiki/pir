@@ -160,9 +160,11 @@ exists:
 - **Identity.** Base and head, the model and the verifier model, the thinking
   level, the language packs with their activation, the project-rules hash
   and the user background's hash must be the run's own. Any difference
-  refuses the resume whole (exit 2), naming each field and both values. The
-  pir build may differ: that is reported in a progress line, and the resume
-  goes on.
+  refuses the resume whole (exit 2), naming each field and both values. Only
+  a flag asks: `PIR_MODEL` and `PIR_VERIFIER_MODEL` in the resuming shell are
+  not read, so the run keeps the models it started with unless `--model` or
+  `--verify-model` names another. The pir build may differ: that is reported
+  in a progress line, and the resume goes on.
 - **Standing.** The decision the loop would make at the top of its next
   round, made on the restored state. A resume that would stop at once is
   refused with the loop's own reason and the limit that moves it.

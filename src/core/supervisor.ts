@@ -1023,7 +1023,12 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
     // F-314); one decided against stays out of the report (dogfood F-288).
     state.pending = state.pending.filter((candidate) => {
       const row = candidate.rowId === undefined ? null : deps.memory.findings.get(candidate.rowId);
-      if (row === null || row.status === "candidate") return true;
+      if (row === null) return true;
+      if (row.status === "candidate") {
+        // Still queued, it is verified this segment — and the verdict it becomes carries its priority, as the row (which the verdict never rewrites) carries the user's (dogfood F-365).
+        candidate.severity = row.severity as (typeof candidate)["severity"];
+        return true;
+      }
       if (row.status === "confirmed") state.verified.push({ ...candidate, status: "confirmed", severity: row.severity as VerifiedFinding["severity"], memoryMatches: [] });
       return false;
     });
@@ -1150,7 +1155,8 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
   const sliceFanout = resume && state.round > 0 ? null : prepareSliceFanout(changeSet, structure?.context ?? null, options.slices);
   // Every hunk of a diff delivered in parts is covered by delivery alone (ADR 0004 Part I as amended, dogfood F-258, F-259): a part's session reads its own part, and that must not pass for a review of a failed part's lines — its own sessions' read no more than a sibling's — nor of a remainder no slice was spare for.
   for (const { path, hunkIndex } of sliceFanout?.deliveryOnlyHunks ?? []) changeCoverage.markDeliveryOnly(path, hunkIndex);
-  const sliceFailures: SliceFailure[] = loop?.sliceFailures ?? [];
+  // The failures of the attempt that died inside round 1 are not this segment's: round 1 planned anew runs every slice again, and kept, they would end a review whose every slice then succeeded as `incomplete` — with nothing left for a resume to pick up (dogfood F-364).
+  const sliceFailures: SliceFailure[] = resume && state.round === 0 ? [] : loop?.sliceFailures ?? [];
   // Run checkpoint (run-checkpoint.ts): the latest safe point a `--resume` may
   // continue from. Rewritten at every round boundary and at every terminal
   // path, so a process that dies loses at most the round it was in.
