@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { parseJsonArray, parseJsonObject, type SourceAnchor } from "../core/types.js";
-import type { FindingEvidence, MemoryMatch, VerifiedFinding } from "../findings/types.js";
+import { buildIdentity } from "../findings/identity.js";
+import type { CandidateFinding, FindingEvidence, MemoryMatch, VerifiedFinding } from "../findings/types.js";
 import type { SqliteStore } from "./sqlite-store.js";
 
 export interface FindingRow {
@@ -245,6 +246,65 @@ export class FindingStore {
       Date.now(),
       id,
     );
+  }
+
+  /**
+   * Every finding row a run wrote, in the order it wrote them: an audit's
+   * candidates become rows the moment they are found, so its rows ARE its
+   * candidate and verdict lists (ADR 0029 Part II).
+   */
+  listByRun(runId: string): FindingRow[] {
+    return this.store.all<Record<string, unknown>>(
+      "SELECT * FROM findings WHERE project_id = ? AND run_id = ? ORDER BY created_at ASC, display_id ASC",
+      this.projectId,
+      runId,
+    ).map(rawToRow);
+  }
+
+  /**
+   * Rebuild the candidate a finding row was persisted from (ADR 0029 Part II).
+   * A resumed audit re-verifies the rows still pending instead of discovering
+   * them again. The identity is rebuilt from the row's own fields and must
+   * reproduce the fingerprint the row carries — dedup and issue memory key on
+   * it, so a row that does not is refused rather than guessed at.
+   */
+  toCandidate(row: FindingRow): CandidateFinding {
+    const identity = buildIdentity({
+      ...(row.featureKey === null ? {} : { featureKey: row.featureKey }),
+      ...(row.entityKey === null ? {} : { entityKey: row.entityKey }),
+      category: row.category,
+      claim: row.claim,
+      trigger: row.trigger,
+    });
+    if (identity.fingerprint !== row.fingerprint) {
+      throw new Error(`finding ${row.displayId} cannot be rebuilt: its fingerprint does not reproduce from its claim, trigger, category and keys`);
+    }
+    return {
+      displayId: row.displayId,
+      title: row.title,
+      claim: row.claim,
+      trigger: row.trigger,
+      category: row.category,
+      severity: row.severity as CandidateFinding["severity"],
+      ...(row.featureKey === null ? {} : { featureKey: row.featureKey }),
+      ...(row.entityKey === null ? {} : { entityKey: row.entityKey }),
+      anchors: this.anchors(row),
+      evidence: this.evidence(row.id),
+      round: row.round,
+      identity,
+    };
+  }
+
+  /** The verdict a finding row carries, rebuilt as the verified finding it recorded (ADR 0029 Part II). */
+  toVerified(row: FindingRow): VerifiedFinding {
+    return {
+      ...this.toCandidate(row),
+      status: row.status as VerifiedFinding["status"],
+      ...(row.verifierRationale === null ? {} : { verifierRationale: row.verifierRationale }),
+      ...(row.rejectionGround === null ? {} : { rejectionGround: row.rejectionGround as VerifiedFinding["rejectionGround"] }),
+      memoryMatches: this.memoryMatches(row),
+      ...(row.confidence === null ? {} : { confidence: row.confidence }),
+    };
   }
 
   /**

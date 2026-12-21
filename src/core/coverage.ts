@@ -181,4 +181,32 @@ export class CoverageLedger {
       unitId, state: unit.state, reason: unit.reason, ownedPaths: unit.ownedPaths,
     }));
   }
+
+  /**
+   * The ledger a resumed audit continues (ADR 0029 Part II): a fresh ledger
+   * over the same snapshot and plan, its unit states carried from the rows an
+   * earlier segment persisted (`audit_work_units`). The file records follow
+   * from the unit states, as they do during a run. A persisted row whose unit
+   * is not in `units` — a different plan — is refused, not dropped.
+   */
+  static restore(
+    snapshot: RepoSnapshot,
+    rangesByFile: Map<string, OwnedRange[]>,
+    units: ReviewWorkUnit[],
+    persisted: ReadonlyArray<{ unitId: string; state: string; reason?: string | null }>,
+  ): CoverageLedger {
+    const ledger = new CoverageLedger(snapshot, rangesByFile, units);
+    const states: readonly string[] = ["pending", "in-progress", "reviewed", "blocked", "failed"];
+    for (const row of persisted) {
+      if (row.state === "pending") continue;
+      if (!ledger.units.has(row.unitId)) {
+        throw new Error(`audit ledger cannot be restored: unit ${row.unitId} is not one of the planned units`);
+      }
+      if (!states.includes(row.state)) {
+        throw new Error(`audit ledger cannot be restored: unit ${row.unitId} has state ${JSON.stringify(row.state)}`);
+      }
+      ledger.markUnit(row.unitId, row.state as UnitState, row.reason ?? undefined);
+    }
+    return ledger;
+  }
 }
