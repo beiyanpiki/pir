@@ -199,12 +199,12 @@ const resumeStanding = {
   suggested: { maxRounds: 18 }, looksLive: false,
 };
 
-async function stoppedRun(page, resume, runOver = {}) {
+async function stoppedRun(page, resume, runOverrides = {}) {
   await page.route("**/api/runs/*/*", (route) => {
     const url = new URL(route.request().url());
     if (url.pathname.split("/").length > 5) return route.fallback();
     route.fulfill({ json: detail(url.pathname.split("/")[4], {
-      run: run({ runId: runA, status: "incomplete", incomplete: true, stoppedBecause: "max rounds reached (12)", finishedAt: 3, lastUpdatedAt: 3, ...runOver }),
+      run: run({ runId: runA, status: "incomplete", incomplete: true, stoppedBecause: "max rounds reached (12)", finishedAt: 3, lastUpdatedAt: 3, ...runOverrides }),
       resume,
     }) });
   });
@@ -344,4 +344,20 @@ test("the dialog opens on the standing the run stopped with last: stopped again 
   await expect(dialog.getByLabel("Max rounds")).toHaveValue("27");
   await expect(dialog.getByText(`pir find --resume ${runA} --max-rounds 27`, { exact: true })).toBeVisible();
   await expect(dialog.getByText("Fix the fields to build the command")).toHaveCount(0);
+});
+
+test("a stopped audit's Resume… dialog builds `pir audit --resume`, with no rounds to raise", async ({ page }) => {
+  await stoppedRun(page, {
+    ...resumeStanding, mode: "audit", stoppedBecause: "token budget exhausted (85000000 tokens)", roundsUsed: 3, pendingCandidates: 0,
+    limits: { ...resumeStanding.limits, maxRounds: null, maxTokens: 100_000_000 }, suggested: { maxTokens: 150_000_000 },
+  }, { mode: "audit", base: null, stoppedBecause: "token budget exhausted (85000000 tokens)" });
+  await expect(page.getByText("This review stopped before completion")).toBeVisible();
+  await page.getByRole("button", { name: "Resume…" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toBeVisible();
+  // `audit --max-rounds` is refused by the CLI, so the audit's dialog has no rounds field; the token ceiling opens raised.
+  await expect(dialog.getByLabel("Max rounds")).toHaveCount(0);
+  await expect(dialog.getByLabel("Max tokens")).toHaveValue("150000000");
+  await expect(dialog.getByText(`pir audit --resume ${runA} --max-tokens 150000000`, { exact: true })).toBeVisible();
+  await expect(dialog.getByText(`pir find --resume`, { exact: false })).toHaveCount(0);
 });

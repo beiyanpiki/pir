@@ -7,6 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { Memory } from "../../dist/memory/index.js";
 import { computeProjectIdentity } from "../../dist/memory/identity.js";
 import { runDetail } from "../../dist/server/web-store.js";
+import { buildIdentity } from "../../dist/findings/identity.js";
 import { createTempGitRepo } from "../fixtures/helpers.js";
 
 // ADR 0029: the web UI is GET-only, so its part in a resume is to report the
@@ -66,6 +67,7 @@ test("web-store resume: a run stopped at its round limit reports what it carries
     const view = f.detail(run.id);
     assert.deepEqual(view, {
       resumable: true,
+      mode: "change",
       reason: null,
       complete: false,
       stoppedBecause: "max rounds reached (12)",
@@ -100,7 +102,7 @@ test("web-store resume: a run whose heartbeat is fresh looks live; once stale it
   }
 });
 
-test("web-store resume: a completed run, a completion-stopped one, a capped one and an audit say why they cannot be continued", async () => {
+test("web-store resume: a completed run, a completion-stopped one and a capped one say why they cannot be continued", async () => {
   const f = await fixture();
   try {
     const complete = f.memory.findings.createRun({ base: "b".repeat(40), head: "h".repeat(40) });
@@ -122,12 +124,36 @@ test("web-store resume: a completed run, a completion-stopped one, a capped one 
     f.memory.checkpoints.save(capped.id, checkpoint({ round: 1, stoppedBecause: "max findings reached (10)", loop: { ...checkpoint().loop, needsReview: false, pending: [] } }), false);
     assert.equal(f.detail(capped.id).resumable, false);
     assert.equal(f.detail(capped.id).reason, "its reviewer signaled completion; what it left unfinished is not work a resume picks up", "the reason follows the run's status, as the refusal does");
+  } finally {
+    f.cleanup();
+  }
+});
 
+test("web-store resume: an audit stopped on its token ceiling is continued by its own command; one with nothing left says so", async () => {
+  const f = await fixture();
+  try {
     const audit = f.memory.findings.createRun({ base: null, head: "h".repeat(40), mode: "audit" });
-    f.memory.findings.finishRun(audit.id, { rounds: 1, candidates: 0, confirmed: 0, rejected: 0, uncertain: 0, status: "incomplete", notes: "token budget exhausted (12 tokens); 3 files unreviewed" });
-    f.memory.checkpoints.save(audit.id, checkpoint({ mode: "audit", stoppedBecause: "token budget exhausted (12 tokens)", limits: { ...LIMITS, maxRounds: null, maxTokens: 100 }, loop: { review: { round: 1, dryRounds: 0, focus: [], investigationFeedback: [], rounds: [], stoppedBecause: "token budget exhausted (12 tokens)" }, errors: { verificationErrors: 0, uncertaintyReasons: {} }, unitSummaries: {} } }), true);
-    assert.equal(f.detail(audit.id).resumable, false);
-    assert.equal(f.detail(audit.id).reason, "audit resume is not built yet — start a new audit");
+    f.memory.findings.finishRun(audit.id, { rounds: 1, candidates: 0, confirmed: 0, rejected: 0, uncertain: 0, status: "incomplete", notes: "token budget exhausted (85 tokens); 3 files unreviewed" });
+    f.memory.checkpoints.save(audit.id, checkpoint({ mode: "audit", stoppedBecause: "token budget exhausted (85 tokens)", limits: { ...LIMITS, maxRounds: null, maxTokens: 100 }, budget: { ...checkpoint().budget, spentTokens: 85 }, loop: { review: { round: 1, dryRounds: 0, focus: [], investigationFeedback: [], rounds: [], stoppedBecause: "token budget exhausted (85 tokens)" }, errors: { verificationErrors: 0, uncertaintyReasons: {} }, unitSummaries: {} } }), true);
+    // An audit's queued candidates are finding rows; the view counts them there (dogfood F-355).
+    f.memory.findings.insert({
+      title: "Divide by zero", claim: "Snapshot defect: division by zero in calc", trigger: "zero input",
+      category: "correctness", severity: "P1", entityKey: "calc.add",
+      anchors: [{ path: "src/b/calc.ts", startLine: 1 }], evidence: [{ kind: "code", path: "src/b/calc.ts", startLine: 1, excerpt: "export const add" }],
+      round: 1, identity: buildIdentity({ entityKey: "calc.add", category: "correctness", claim: "Snapshot defect: division by zero in calc", trigger: "zero input" }),
+      status: "candidate", memoryMatches: [],
+    }, audit.id);
+    const view = f.detail(audit.id);
+    assert.equal(view.resumable, true, "ADR 0029 Part II: an audit is continued from its rows and its checkpoint");
+    assert.equal(view.pendingCandidates, 1, "read from the run's rows: the dialog says what the audit carries over");
+    assert.equal(view.mode, "audit", "the dialog builds `pir audit --resume` from this");
+    assert.deepEqual(view.suggested, { maxTokens: 150 }, "the token ceiling raised; an audit has no rounds to raise");
+
+    const drained = f.memory.findings.createRun({ base: null, head: "h".repeat(40), mode: "audit" });
+    f.memory.findings.finishRun(drained.id, { rounds: 1, candidates: 0, confirmed: 0, rejected: 0, uncertain: 0, status: "incomplete", notes: "reviewer signaled completion; 1 file blocked" });
+    f.memory.checkpoints.save(drained.id, checkpoint({ mode: "audit", stoppedBecause: "reviewer signaled completion", limits: { ...LIMITS, maxRounds: null }, loop: { review: { round: 1, dryRounds: 0, focus: [], investigationFeedback: [], rounds: [], stoppedBecause: "reviewer signaled completion" }, errors: { verificationErrors: 0, uncertaintyReasons: {} }, unitSummaries: {} } }), false);
+    assert.equal(f.detail(drained.id).resumable, false);
+    assert.equal(f.detail(drained.id).reason, "no work unit is left to run and no candidate awaits verification", "the refusal's words");
   } finally {
     f.cleanup();
   }

@@ -4,8 +4,8 @@
 
 Accepted (2026-12-21). Part I — the change review, `pir find --resume` — is
 delivered by #197 (the run checkpoint) and the PR that adds the flag. Part II
-— the audit — follows under the same rules and is recorded here when it
-lands.
+— the audit, `pir audit --resume` — applies the same rules to the audit's
+own durable state.
 
 This supersedes the no-go of [ADR 0016](0016-invocation-inputs-outputs-and-long-runs.md)
 Part II. That part's revisit condition — a user or automation request to
@@ -99,29 +99,28 @@ records that the run was given one (`ruleFlag`), and only then does a
 resume ask for the same file again.
 
 **3. Limits are cumulative, and what a resume does not raise it inherits.**
-The rounds and tokens a run already spent count against the `--max-rounds`
-and `--max-tokens` of the resumed segment: a ceiling that silently restarted
-would be no ceiling. Every other limit — the findings cap, the verifications
-per round, the verifier concurrency, the confidence threshold — is the run's
-own unless the flag raises it. An absent flag is never the default: a run
-started with `--max-rounds 12` and resumed bare still has twelve rounds, not
-two. A round is spent when it completed: a run that fails inside a round
-keeps that round unspent, and its resume runs it again under its own
-number, as it does for a process that died inside a round — the tokens the
-failed round spent stay spent (dogfood F-331); a checkpoint written
-before that fix, by a build that counted the failed round, is read as the
-counter now reads — the rounds that completed (dogfood F-383). A round run again starts
-clean: one resumed from the round-0 checkpoint plans round 1 anew, and when
-the fan-out runs, the slices that failed in the attempt that died inside it
-are not this segment's failures — a review whose every slice then succeeds
-is not incomplete (dogfood F-364). They go with the fan-out, not with the
-restore: a round-0 checkpoint can carry a queued candidate too — a slice
-that settled before a sibling's session died — and a round 1 that drains
-the queue runs no fan-out; there the failed slice stands as the run's
-failure, as it would had the run never stopped (dogfood F-408). The wall
-clock is the
-exception, because it measures one process and a resumed run is a new one:
-it restarts, under the length the run started with.
+The rounds and tokens a run already spent count against the `--max-rounds` and
+`--max-tokens` of the resumed segment: a ceiling that silently restarted would
+be no ceiling. Every other limit — the findings cap, the verifications per
+round, the verifier concurrency, the confidence threshold — is the run's own
+unless the flag raises it. An absent flag is never the default: a run started
+with `--max-rounds 12` and resumed bare still has twelve rounds, not two. A
+round is spent when it completed: a run that fails inside a round keeps that
+round unspent, and its resume runs it again under its own number, as it does
+for a process that died inside a round — the tokens the failed round spent
+stay spent (dogfood F-331), and an audit's failed unit attempt likewise; a
+checkpoint written before that fix, by a build that counted the failed round,
+is read as the counter now reads — the rounds that completed (dogfood F-383).
+A round run again starts clean: one resumed from the round-0 checkpoint plans
+round 1 anew, and when the fan-out runs, the slices that failed in the attempt
+that died inside it are not this segment's failures — a review whose every
+slice then succeeds is not incomplete (dogfood F-364). They go with the
+fan-out, not with the restore: a round-0 checkpoint can carry a queued
+candidate too — a slice that settled before a sibling's session died — and a
+round 1 that drains the queue runs no fan-out; there the failed slice stands
+as the run's failure, as it would had the run never stopped (dogfood F-408).
+The wall clock is the exception, because it measures one process and a resumed
+run is a new one: it restarts, under the length the run started with.
 
 **4. Nothing starts when nothing can be done.** The decision at the top of
 every round — stop, a coverage pass, or another round — is one function, and
@@ -228,7 +227,8 @@ the run, and needs the same pir version to read the checkpoint.
 standing and offer the command that continues it: the run detail's `resume`
 field reads the checkpoint (`resumable`, why not, what the run carries
 over, the limits it ran under and the limits suggested), and the Run detail
-page's Resume… dialog builds `pir find --resume` from it — asking for an
+page's Resume… dialog builds `pir find --resume` from it — `pir audit
+--resume` for an audit, which has no rounds to raise — asking for an
 explicit `--rule` or `--background` the run started with, which decision 2
 keeps as a hash — for this checkout or for this server, without changing an
 endpoint's method or starting anything. Not for this server where the draft
@@ -289,9 +289,10 @@ segments together, as the manifest written beside it does.
   first budget rather than a guess that has to be right the first time:
   raise it and continue, and the rounds already paid for are kept.
 - A process that dies mid-round loses that round and nothing else — in its
-  first round too, because the checkpoint is written before the first
-  session. The next resume continues from the last round boundary once the
-  heartbeat is ten minutes old, or at once with `--resume-force`.
+  first round too, and inside an audit's first unit, because the checkpoint is
+  written before the first session. The next resume continues from the last
+  round boundary once the heartbeat is ten minutes old, or at once with
+  `--resume-force`.
 - Every run writes one more row per round boundary. It is as large as the
   run's candidate list, which a change review keeps in full; it is local
   state and is not part of memory sync.
@@ -343,3 +344,117 @@ segments together, as the manifest written beside it does.
   resume inherits and must raise.
 - `src/core/resume.ts`, `src/core/run-checkpoint.ts` and `findIssues` in
   `src/core/supervisor.ts`; `docs/review-loop.md` for the behavior.
+
+
+## Part II — `audit --resume <run-id>`
+
+### Context
+
+An audit is the other half of the request this ADR answers: a long,
+budget-bounded review that stops with work left. Its durable state already
+exists in pieces — the work-unit and file-coverage ledger rows
+(`audit_work_units`, `audit_file_coverage`), the target recorded on the run
+row (`review_runs.target`: snapshot commit, tree, scope version, planner
+version, scope), and finding rows written the moment a candidate is found and
+updated in place with its verdict. What no row kept is the loop's own
+carry-over — the round history, the focus and prior summary, the error
+counters, the per-unit retry summaries, the tokens spent — which #197 put in
+the run checkpoint. Part II applies Part I's rules to those pieces, and
+ADR 0016 Part II's state table decides what each durable state means on
+resume.
+
+### Decision
+
+**1. Rows are the state; the checkpoint is the carry-over.** A resumed audit
+rebuilds its review state from the run's finding rows: every row is a
+candidate for the dedup baseline, the rows still `candidate` are the pending
+queue, and the rows that carry a verdict are the verified list
+(`FindingStore.toCandidate` / `toVerified`; the identity is rebuilt from the
+row's own fields and its fingerprint must reproduce, or the row is refused
+rather than guessed at, because dedup and issue memory key on it). The
+restored queue is ordered most severe first, as every discovery path orders
+the one it found: the rows stand in discovery order, and which candidate a
+ceiling lets in must not depend on where the run stopped (dogfood F-373).
+The coverage ledger is restored from the persisted unit rows
+(`CoverageLedger.restore`): the file records follow from the unit states, as
+they do during a run. The round history, the focus and prior summary, the
+investigation feedback, the error counters, the per-unit summaries and the
+budget come from the checkpoint; the queue and the attempts come from the
+unit rows.
+
+**2. Identity is the snapshot and its scope.** The snapshot commit is the
+identity's `head`; a `--head` given must resolve to that commit. The recorded
+target supplies the scope (`--path`/`--skip`) the snapshot and plan are
+rebuilt from — a `--path` or `--skip` given must match it, and a scope flag
+left out is inherited. The rebuilt snapshot must carry the recorded tree and
+scope version, and this pir's planner must be the recorded planner version:
+rows and unit ids describe the plan that wrote them, so a plan that now plans
+differently is refused rather than read against the old rows. The model,
+verifier model, thinking level and language packs are Part I's comparison; a
+different pir build is reported only.
+
+**3. The state table is ADR 0016 Part II's.** A `reviewed` unit is reused, not
+scheduled. A `pending` unit — no row yet — is scheduled. An `in-progress` unit
+is scheduled again from the start; its attempt counts. A `failed` unit runs
+again only while its attempts are under the cap
+(`DEFAULT_MAX_UNIT_ATTEMPTS`); past it, it stays failed, as the run's own
+semantics would have left it. A `blocked` unit stays blocked. Pending
+candidate rows are verified against their own rows, never discovered again; a
+row that already carries a verdict is returned as it stands — a decision made
+with `pir feedback` between the two segments is the user's — and a candidate's
+verdict updates that row in place, under the same display id. Attempts are
+carried per unit from the unit rows, so the cap spans the resume boundary —
+and an attempt is on its row from the moment its session opens (`in-progress`,
+under its number), not from its end: a process killed mid-session runs no
+failure path, and the row written at the start is what the resume counts
+(dogfood F-405).
+
+**4. Nothing starts when nothing can be done.** `auditLoopStop` — the findings
+cap, then the budget — is the loop's own top-of-iteration decision, shared
+with the preflight; a resume that would stop there at once is refused with
+the limit that moves it. A run with no candidate queued and no unit the state
+table would schedule has nothing to continue and is refused too — unless
+its row still says `running`: then its process died after its last unit's
+checkpoint and before it wrote the run down, and the resumed segment runs
+no session and writes the run down, as Part I does for a change review
+(dogfood F-343). A unit interrupted on its last allowed attempt has none
+left: it is not scheduled again, and stands as failed from the resume on
+(dogfood F-376). An
+incomplete audit is written resumable only when `auditHasResumableWork` says a
+resume would have something to do — a queued candidate, or a unit pending,
+in-progress, or failed with attempts left; one whose units are all reviewed,
+blocked or failed past the cap is not a run `latest` names. The liveness
+rules, the conditional reopen and the heartbeat gating are Part I's, as is
+the wall clock that restarts.
+
+**5. One run id, the whole run's accounting.** The resumed segment reopens the
+run's own row and records itself in the checkpoint's `resumes[]` and the
+manifest; rounds, usage and duration are the whole run's. Only the current
+segment's transcript refs are mapped to finding ids at a terminal path: an
+earlier segment's refs that reached one carry their `findingIdMap`, computed
+with its own runtime ids, which a later segment cannot reproduce — and the
+refs of a segment whose process was killed carry none, since no terminal path
+wrote it and the runtime ids it would have mapped died with that process. The JSON adds
+`run.resumed`, `run.limits` and `resume` — `pir audit --resume <run-id>` with
+the limit that stopped the audit raised — and the text report prints the same
+command as a `resume:` line; exit codes do not change. An audit has no round
+limit, and `--max-rounds` stays refused with `--resume`.
+
+### Consequences
+
+- A long audit's token ceiling can be a first budget: raise it and continue,
+  and the units already reviewed are not paid for again.
+- A failed unit gets its second attempt across a resume when the process died
+  before giving it one; a blocked unit stays blocked, as its verdict — the
+  reviewer declared completion without the owned reads — says.
+- A resumed unit runs on the current build's prompts and the project's
+  current memory pack; the build change is reported, the inputs the report
+  rests on are unchanged (ADR 0016 Part II's caveat on mutable context).
+
+### References
+
+- [ADR 0016](0016-invocation-inputs-outputs-and-long-runs.md), Part II — the
+  identity and state protocol and the state table this part follows.
+- `src/core/supervisor.ts` (`auditIssues`), `src/core/coverage.ts`
+  (`CoverageLedger.restore`), `src/memory/finding-store.ts` (`listByRun`,
+  `toCandidate`, `toVerified`); `docs/review-loop.md` for the behavior.

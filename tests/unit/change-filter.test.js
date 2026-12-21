@@ -11,7 +11,9 @@ import {
   applyChangeFilter,
   classifyEntry,
   diffBodyBytes,
+  includeScopeKey,
   normalizeIncludePath,
+  scopeSetKey,
   selectChangeFile,
   selectChangeFile as select,
 } from "../../dist/changes/filter.js";
@@ -233,4 +235,13 @@ test("applyChangeFilter: metadata and churn stay, hunks go, clean change sets pa
   // Past the cap the diff body is withheld as it always was.
   const withheld = applyChangeFilter({ ...changeSet, files: [diffOfBytes("src/huge.ts", MAX_DIFF_FILE_BYTES + 1)] }).files[0];
   assert.deepEqual([withheld.excluded, withheld.hunks.length, withheld.oversized], [true, 0, undefined]);
+});
+
+test("includeScopeKey / scopeSetKey: what a scope selects, not how it was spelled (dogfood F-377)", () => {
+  assert.equal(includeScopeKey(["src/a/", "./src/b", "src/a"]), includeScopeKey(["src/b", "src/a"]));
+  assert.equal(includeScopeKey(["."]), includeScopeKey([]), "`.` and no path select every file");
+  assert.equal(includeScopeKey(["."]), includeScopeKey(["./"]));
+  assert.notEqual(includeScopeKey(["src/a"]), includeScopeKey(["src/a/b"]), "a directory is not its subdirectory");
+  assert.equal(scopeSetKey(["b/**", "a/**", "a/**"]), scopeSetKey(["a/**", "b/**"]));
+  assert.notEqual(scopeSetKey(["a/**"]), scopeSetKey([]));
 });

@@ -93,7 +93,8 @@ test("find --resume: an incomplete result prints the command that continues it, 
     await usage(["find", "--uncommitted", "--resume-force"], /--resume continues the run's own range, and --uncommitted starts a review of the working tree — remove one/);
     await usage(["find", "--resume", "latest", "--angles", "security"], /--resume continues past round 1, the only round --angles and --slices shape — remove them/);
     await usage(["find", "--resume", "latest", "--slices", "off"], /the only round --angles and --slices shape/);
-    await usage(["audit", "--resume", "latest"], /an audit that stopped cannot be resumed yet/);
+    // An audit resume is its own mode (ADR 0029 Part II): a project with no audit run that stopped with work left names none.
+    await usage(["audit", "--resume", "latest"], /no audit can be resumed in this project/);
     await usage(["summarize", "--resume", "latest"], /--resume shapes a find\/audit run; summarize runs one session with no such knobs/);
     await usage(["find", "--resume", "nope"], /unknown run: nope is not a run of this project/);
     await usage(["find", "--resume", "latest", "--max-rounds", "1"], /has already run 1 round\(s\), and rounds are cumulative across a resume: --max-rounds must be above 1 \(try --max-rounds 3\)/);

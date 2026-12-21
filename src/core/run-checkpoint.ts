@@ -243,3 +243,18 @@ export function isFindLoopState(value: unknown): value is FindLoopState {
   return known.every((candidate) => isRecord(candidate) && isRecord(candidate.identity) && typeof candidate.identity.fingerprint === "string")
     && value.verified.every((finding) => isRecord(finding) && isRecord(finding.identity) && typeof finding.identity.fingerprint === "string");
 }
+
+/**
+ * Whether a stored loop state is one an audit resume can go on to use: the
+ * carry-over the loop reads, the error counters, and the per-unit retry
+ * summaries the next attempt is told about.
+ */
+export function isAuditLoopState(value: unknown): value is AuditLoopState {
+  if (!isRecord(value)) return false;
+  const { review, errors, unitSummaries } = value;
+  if (!isRecord(review) || typeof review.round !== "number" || typeof review.dryRounds !== "number") return false;
+  if (!Array.isArray(review.focus) || !Array.isArray(review.investigationFeedback) || !Array.isArray(review.rounds)) return false;
+  if (!isRecord(errors) || typeof errors.verificationErrors !== "number" || !isRecord(errors.uncertaintyReasons)) return false;
+  if (!isRecord(unitSummaries)) return false;
+  return Object.values(unitSummaries).every((summary) => typeof summary === "string");
+}

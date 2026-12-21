@@ -342,3 +342,20 @@ test("resolveResume: a run whose reviewer signaled completion has nothing to con
     /is complete: there is nothing to continue, and its findings stand as they are$/,
   );
 });
+
+test("resolveResume: an audit's given head must be its own snapshot commit, and one with nothing left says so", async () => {
+  const stored = checkpoint({ mode: "audit", identity: identity({ mode: "audit", base: null }), limits: limits({ maxRounds: null }) });
+  const row = runRow({ mode: "audit", base: null, status: "incomplete" });
+  // Given and different: refused, naming both sides.
+  await assert.rejects(
+    resolveResume(memoryWith({ stored, row }), request({ mode: "audit", given: { head: BASE } })),
+    /head differs from the run's: run .* audits commit [0-9a-f]{40}, the request names [0-9a-f]{40}/,
+  );
+  // Given and equal: accepted.
+  assert.equal((await resolveResume(memoryWith({ stored, row }), request({ mode: "audit", given: { head: HEAD } }))).run.id, RUN);
+  // An incomplete audit with no work unit left to run and no candidate waiting has nothing a resume continues.
+  await assert.rejects(
+    resolveResume(memoryWith({ stored, row, resumable: false }), request({ mode: "audit" })),
+    /has nothing a resume can continue: no work unit is left to run and no candidate awaits verification — start a new audit$/,
+  );
+});

@@ -215,6 +215,10 @@ export function renderAuditResultText(input: {
   /** Q4: effective --min-confidence threshold with `lowConfidenceFindings`. */
   minConfidence?: number;
   lowConfidenceFindings?: FindingView[];
+  /** ADR 0029 Part II: the command that continues this run, the limit that stopped it raised — present only when a resume has something to pick up. */
+  resume?: string | null;
+  /** ADR 0029 Part II: this output continues an earlier segment of the run (`--resume`); the rounds and usage shown are the whole run's. */
+  resumed?: boolean;
 }): string {
   const lines: string[] = [];
   if (input.degraded) {
@@ -238,10 +242,12 @@ export function renderAuditResultText(input: {
     lines.push(`audit incomplete: ${input.incompleteReasons.join("; ")}`);
     lines.push('coverage is process accounting — "reviewed" means the allotted review sessions completed, not a guarantee that every defect was found');
   }
+  if (input.resume) lines.push(`resume: ${input.resume}`);
   if (input.pendingCandidates) {
     lines.push(`pending: ${input.pendingCandidates} candidates were not verified; inspect with findings list --status candidate`);
   }
-  if (input.runId) lines.push(`run id: ${input.runId}`);
+  // The audit report prints no round or usage lines to point back at: what it prints is the whole run's (dogfood F-353).
+  if (input.runId) lines.push(`run id: ${input.runId}${input.resumed ? " (continued with --resume; the lines above describe the whole run, earlier segments included)" : ""}`);
   if (input.transcriptDir) {
     lines.push(`transcripts: ${input.transcriptDir}`);
   }
