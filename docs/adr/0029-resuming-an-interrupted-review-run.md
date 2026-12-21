@@ -80,9 +80,12 @@ range and the models first: it needs nothing but the checkpoint, so a resume
 with the wrong `--head` or `--model` is refused before a change set is
 built. `compareResumeIdentity` then checks what has to be resolved to be
 known — the packs at head, the rules, the background — and this is the last
-check before the run row is touched. A resumed run inherits the inputs its
-flags do not name — its range, its models, its language packs — and a flag
-is what asks for another: an environment variable is not one.
+check before the run row is touched. A resumed run inherits what its flags
+do not name and what can be inherited — its range, its models and its
+limits; its thinking level and its language packs are resolved again from
+the resuming shell and the checkout at head, and a resume is refused when
+they differ from the run's. A flag is what asks for another input: an
+environment variable is not one.
 `PIR_VERIFIER_MODEL` is not read on a resume, so a shell that exports
 another verifier model continues the run under the run's own, and only
 `--verify-model` is refused as asking for another (dogfood F-363); the
