@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, useRef } from "react";
 import { Link, useParams } from "react-router-dom";
 import {
   Alert,
@@ -50,8 +50,15 @@ export function RunDetailPage() {
   // only said "open" would carry a dialog opened on one run over to the next one navigated to, with the first run's
   // draft (dogfood F-404). Which run it was opened on is what the state holds.
   const [resumeOpenFor, setResumeOpenFor] = useState<string | null>(null);
-  const resumeOpen = resumeOpenFor === `${projectId}/${runId}`;
-  const openResume = (): void => setResumeOpenFor(`${projectId}/${runId}`);
+  // It closes for good when the page leaves that run: coming back to it is not asking again (dogfood F-474).
+  const here = `${projectId}/${runId}`;
+  const seenRunRef = useRef(here);
+  if (seenRunRef.current !== here) {
+    seenRunRef.current = here;
+    if (resumeOpenFor !== null) setResumeOpenFor(null);
+  }
+  const resumeOpen = resumeOpenFor === here;
+  const openResume = (): void => setResumeOpenFor(here);
   const closeResume = (): void => setResumeOpenFor(null);
   const { get, update } = useQueryState({ tab: "overview" });
   const tab = pickTab(get("tab"));

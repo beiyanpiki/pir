@@ -263,10 +263,20 @@ test("the Resume… dialog is open for the run it was opened on: a page that mov
   await expect(page.getByRole("dialog").getByText(`pir find --resume ${runA} --max-rounds 18`, { exact: true })).toBeVisible();
 
   // The route's other params, under the one page instance.
-  await page.evaluate((url) => { history.pushState({}, "", url); dispatchEvent(new PopStateEvent("popstate")); }, `/runs/${projectA}/${runB}`);
+  const moveTo = async (run) => {
+    await page.evaluate((url) => { history.pushState({}, "", url); dispatchEvent(new PopStateEvent("popstate")); }, `/runs/${projectA}/${run}`);
+  };
+  await moveTo(runB);
   await expect(page.getByText(/Stop reason: max rounds reached \(9\)\. Confirmed findings remain valid/)).toBeVisible();
-  // No dialog for a run the user did not ask to resume; its own action opens one for it.
+  // No dialog for a run the user did not ask to resume.
   await expect(page.getByRole("dialog")).toHaveCount(0);
+  // Back on the first run, its dialog is not open either: leaving the run closed it, and returning is not asking again (dogfood F-474).
+  await moveTo(runA);
+  await expect(page.getByText(/Stop reason: max rounds reached \(12\)\. Confirmed findings remain valid/)).toBeVisible();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  // The other run's own action opens one for it.
+  await moveTo(runB);
+  await expect(page.getByText(/Stop reason: max rounds reached \(9\)\. Confirmed findings remain valid/)).toBeVisible();
   await page.getByRole("button", { name: "Resume…" }).click();
   await expect(page.getByRole("dialog").getByText(new RegExp(`^pir find --resume ${runB} --max-rounds \\d+$`))).toBeVisible();
 });
