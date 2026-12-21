@@ -244,6 +244,23 @@ function runConfigShow(t, repo, extraEnv = {}) {
   });
 }
 
+test("the checkpoint's identity says whether an explicit --rule was given: the repository's own rule file resolves again by itself (ADR 0029, dogfood F-326)", async () => {
+  const f = await fixture();
+  const prompts = [];
+  try {
+    writeRule(path.join(f.repo.dir, ".pir", "rule.json"), { rules: [{ path: "src/**", guidance: "REPO-LAYER" }] });
+    const outcome = await findIssues({ ...f.ctx, factory: capturingFactory(prompts), options: { maxRounds: 1 } });
+    const identity = f.ctx.memory.checkpoints.load(outcome.runId).checkpoint.identity;
+    assert.notEqual(identity.projectRulesHash, null, "the hash covers the layer that applied");
+    assert.equal(identity.ruleFlag, false, "and no --rule is needed to resolve it again");
+
+    const explicit = path.join(f.repo.dir, "explicit-rule.json");
+    writeRule(explicit, { rules: [{ path: "src/**", guidance: "EXPLICIT" }] });
+    const withFlag = await findIssues({ ...f.ctx, factory: capturingFactory(prompts), options: { maxRounds: 1, ruleFile: explicit } });
+    assert.equal(f.ctx.memory.checkpoints.load(withFlag.runId).checkpoint.identity.ruleFlag, true, "an explicit rule file is the run's own to repeat");
+  } finally { f.cleanup(); }
+});
+
 test("config show reports the repository rule layer for --cwd, additively in --json", async (t) => {
   const repo = createTempGitRepo("pir-b5-config-");
   t.after(() => repo.cleanup());

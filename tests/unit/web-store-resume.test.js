@@ -136,12 +136,28 @@ test("web-store resume: a run that started with a rule file or a user background
   const f = await fixture();
   try {
     const run = f.memory.findings.createRun({ base: "b".repeat(40), head: "h".repeat(40) });
-    f.memory.checkpoints.save(run.id, checkpoint({ identity: { ...checkpoint().identity, projectRulesHash: "ab12cd34ef56", backgroundSha256: "9876fedcba54" } }), true);
+    f.memory.checkpoints.save(run.id, checkpoint({ identity: { ...checkpoint().identity, projectRulesHash: "ab12cd34ef56", ruleFlag: true, backgroundSha256: "9876fedcba54" } }), true);
     const view = f.detail(run.id);
     // The checkpoint keeps both only as hashes (ADR 0029 decision 2): the dialog asks for the same --rule and --background again (dogfood F-274).
     assert.equal(view.needsRule, true);
     assert.equal(view.needsBackground, true);
     assert.equal(view.resumable, true, "nothing about the standing changes: only the command grows");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("web-store resume: a run whose rules came from the repository's or the user's own rule file needs no --rule again (dogfood F-326)", async () => {
+  const f = await fixture();
+  try {
+    const run = f.memory.findings.createRun({ base: "b".repeat(40), head: "h".repeat(40) });
+    // The hash covers every layer that applied; only an explicit --rule is one a resume cannot resolve again by itself.
+    f.memory.checkpoints.save(run.id, checkpoint({ identity: { ...checkpoint().identity, projectRulesHash: "ab12cd34ef56", ruleFlag: false } }), true);
+    assert.equal(f.detail(run.id).needsRule, false, "a plain resume resolves the same layers and matches the hash");
+
+    // A checkpoint from before the fact was recorded: asked, as before — the hash alone cannot say.
+    f.memory.checkpoints.save(run.id, checkpoint({ identity: { ...checkpoint().identity, projectRulesHash: "ab12cd34ef56" } }), true);
+    assert.equal(f.detail(run.id).needsRule, true);
   } finally {
     f.cleanup();
   }

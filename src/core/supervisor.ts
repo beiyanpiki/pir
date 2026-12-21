@@ -1164,7 +1164,8 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
   // path, so a process that dies loses at most the round it was in.
   const identity = captureRunIdentity({
     mode: "change", base, head, model: options.model, verifierModel: options.verifierModel, plugins: languagePacks.active,
-    projectRulesHash: manifestProjectRules?.hash ?? null, backgroundSha256: background?.sha256 ?? null,
+    projectRulesHash: manifestProjectRules?.hash ?? null, ruleFlag: manifestProjectRules?.layers.some((layer) => layer.layer === "flag") ?? false,
+    backgroundSha256: background?.sha256 ?? null,
   });
   const limits: RunLimits = {
     maxRounds, maxTokens, maxWallClockMs: maxWallClockMs ?? null, maxFindings,

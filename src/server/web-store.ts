@@ -664,7 +664,8 @@ function resumeFor(db: DatabaseSync, row: RawRunRow, runId: string, now: number)
     limits: checkpoint.limits,
     suggested,
     looksLive,
-    needsRule: checkpoint.identity.projectRulesHash !== null,
+    // Only an explicit `--rule` is the run's own to repeat: the repository's and the user's rule files resolve again by themselves, and giving one as `--rule` would be refused for differing (dogfood F-326). A checkpoint from before the fact was recorded is asked, as before.
+    needsRule: checkpoint.identity.ruleFlag ?? checkpoint.identity.projectRulesHash !== null,
     needsBackground: checkpoint.identity.backgroundSha256 !== null,
   };
 }
