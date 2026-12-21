@@ -375,7 +375,14 @@ The stream of a run the process does not hold closes with `unavailable`,
 unless it is asked to wait (`waitForResume=1`): a page left open on a run
 that stopped with something to continue is answered `waiting`, and the stream
 then carries the first event of the segment that resumes the run in this
-process (ADR 0029).
+process (ADR 0029). A run still executing elsewhere is not waited for — its
+checkpoint says resumable from its first write, and the page asks only for a
+run that is not running. A resumed segment's sequence is shifted past the
+segment before it, and that base outlives the registry's buffer: evicted with
+the grace, the events of a run long ended are gone, the base stays. A
+connection that opens after a resume began is answered with the running
+segment's replay and `ready`; the page takes that replay's trailing segment
+for what it is, live, and reopens the run on it.
 
 ## Structural context and language packs
 
