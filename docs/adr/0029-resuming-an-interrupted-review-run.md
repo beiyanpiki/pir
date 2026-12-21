@@ -99,30 +99,28 @@ records that the run was given one (`ruleFlag`), and only then does a
 resume ask for the same file again.
 
 **3. Limits are cumulative, and what a resume does not raise it inherits.**
-The rounds and tokens a run already spent count against the `--max-rounds`
-and `--max-tokens` of the resumed segment: a ceiling that silently restarted
-would be no ceiling. Every other limit — the findings cap, the verifications
-per round, the verifier concurrency, the confidence threshold — is the run's
-own unless the flag raises it. An absent flag is never the default: a run
-started with `--max-rounds 12` and resumed bare still has twelve rounds, not
-two. A round is spent when it completed: a run that fails inside a round
-keeps that round unspent, and its resume runs it again under its own
-number, as it does for a process that died inside a round — the tokens the
-failed round spent stay spent (dogfood F-331), and an audit's failed unit
-attempt likewise; a checkpoint written
-before that fix, by a build that counted the failed round, is read as the
-counter now reads — the rounds that completed (dogfood F-383). A round run again starts
-clean: one resumed from the round-0 checkpoint plans round 1 anew, and when
-the fan-out runs, the slices that failed in the attempt that died inside it
-are not this segment's failures — a review whose every slice then succeeds
-is not incomplete (dogfood F-364). They go with the fan-out, not with the
-restore: a round-0 checkpoint can carry a queued candidate too — a slice
-that settled before a sibling's session died — and a round 1 that drains
-the queue runs no fan-out; there the failed slice stands as the run's
-failure, as it would had the run never stopped (dogfood F-408). The wall
-clock is the
-exception, because it measures one process and a resumed run is a new one:
-it restarts, under the length the run started with.
+The rounds and tokens a run already spent count against the `--max-rounds` and
+`--max-tokens` of the resumed segment: a ceiling that silently restarted would
+be no ceiling. Every other limit — the findings cap, the verifications per
+round, the verifier concurrency, the confidence threshold — is the run's own
+unless the flag raises it. An absent flag is never the default: a run started
+with `--max-rounds 12` and resumed bare still has twelve rounds, not two. A
+round is spent when it completed: a run that fails inside a round keeps that
+round unspent, and its resume runs it again under its own number, as it does
+for a process that died inside a round — the tokens the failed round spent
+stay spent (dogfood F-331), and an audit's failed unit attempt likewise; a
+checkpoint written before that fix, by a build that counted the failed round,
+is read as the counter now reads — the rounds that completed (dogfood F-383).
+A round run again starts clean: one resumed from the round-0 checkpoint plans
+round 1 anew, and when the fan-out runs, the slices that failed in the attempt
+that died inside it are not this segment's failures — a review whose every
+slice then succeeds is not incomplete (dogfood F-364). They go with the
+fan-out, not with the restore: a round-0 checkpoint can carry a queued
+candidate too — a slice that settled before a sibling's session died — and a
+round 1 that drains the queue runs no fan-out; there the failed slice stands
+as the run's failure, as it would had the run never stopped (dogfood F-408).
+The wall clock is the exception, because it measures one process and a resumed
+run is a new one: it restarts, under the length the run started with.
 
 **4. Nothing starts when nothing can be done.** The decision at the top of
 every round — stop, a coverage pass, or another round — is one function, and

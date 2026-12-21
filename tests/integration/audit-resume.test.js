@@ -557,6 +557,41 @@ test("audit resume: a process that died after its last unit, before it wrote the
   }
 });
 
+test("audit resume: a resume that finds the run written down between its read and its reopen is refused — no unit runs, no finding is written twice (dogfood F-425)", async () => {
+  const f = await fixture();
+  const memory = f.ctx.memory;
+  const finishRun = memory.findings.finishRun.bind(memory.findings);
+  try {
+    memory.findings.finishRun = () => { throw new Error("process died before writing the run down"); };
+    await assert.rejects(auditIssues({ ...f.ctx, factory: factory(coverAndFinish, confirmVerifier), options: { maxTokens: 1_000 } }), /process died before writing the run down/);
+    memory.findings.finishRun = finishRun;
+    const runId = memory.findings.latestRun("audit").id;
+    memory.store.run("UPDATE review_runs SET updated_at = ? WHERE id = ?", Date.now() - RESUME_HEARTBEAT_STALE_MS, runId);
+
+    // Between this resume's read and its reopen another process ran a whole segment and wrote the run down — its checkpoint, then its row. The reopen is synchronous, so the window is entered through it.
+    const reopen = memory.findings.reopenRun.bind(memory.findings);
+    let overtaken = false;
+    memory.findings.reopenRun = (...args) => {
+      if (overtaken) return reopen(...args);
+      overtaken = true;
+      const current = memory.checkpoints.load(runId);
+      memory.checkpoints.save(runId, { ...current.checkpoint, resumes: [...(current.checkpoint.resumes ?? []), { segment: 1 }] }, false);
+      memory.findings.finishRun(runId, { rounds: 2, candidates: 0, confirmed: 0, rejected: 0, uncertain: 0, status: "completed" });
+      return reopen(...args);
+    };
+    // The row is `completed` now — a status the liveness test never refuses — and the checkpoint is the other process's.
+    await assert.rejects(
+      auditIssues({ ...f.ctx, factory: idleFactory(), options: { maxTokens: 1_000, resume: { selector: runId } } }),
+      (error) => error instanceof ResumeRefusedError && /was written down since it was read — another process continued it/.test(error.message),
+    );
+    assert.equal(memory.findings.runById(runId).status, "completed", "the late resume touched nothing");
+    assert.equal(memory.findings.list().length, 0, "and wrote no finding row over the other's run");
+  } finally {
+    memory.findings.finishRun = finishRun;
+    f.cleanup();
+  }
+});
+
 test("audit resume: the run-end event of a resumed segment carries the run's duration, as its report does (dogfood F-296)", async () => {
   const f = await fixture();
   // The first segment takes a measurable time, so a duration that leaves it out is told apart.

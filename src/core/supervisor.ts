@@ -2257,8 +2257,12 @@ export async function auditIssues(deps: AuditDeps): Promise<AuditOutcome> {
     if (state.pending.length === 0 && queue.length === 0 && resume.run.status !== "running") {
       throw new ResumeRefusedError(`run ${run.id} has nothing a resume can continue: no work unit is left to schedule and no candidate awaits verification — start a new audit`);
     }
-    // One process per run: the reopen takes the row only where no live heartbeat defends it, and says so where one does.
-    if (!deps.memory.findings.reopenRun(run.id, flags.resume?.force === true ? null : Date.now() - RESUME_HEARTBEAT_STALE_MS)) {
+    // One process per run: the reopen takes the row only where no live heartbeat defends it and nothing wrote the run since it was read, and says so where either does (dogfood F-425) — the change review's rule, for an audit.
+    const unchanged = (): boolean => deps.memory.checkpoints.isUnchanged(run.id, resume.checkpointText);
+    if (!deps.memory.findings.reopenRun(run.id, flags.resume?.force === true ? null : Date.now() - RESUME_HEARTBEAT_STALE_MS, unchanged)) {
+      if (!unchanged()) {
+        throw new ResumeRefusedError(`run ${run.id} was written down since it was read — another process continued it; read it again with the same command to continue from where that left it`);
+      }
       throw new ResumeRefusedError(`run ${run.id} looks live — its heartbeat is fresh, so another process may be continuing it; if the one that started it is gone, pass --resume-force`);
     }
     holdsRun = true;
