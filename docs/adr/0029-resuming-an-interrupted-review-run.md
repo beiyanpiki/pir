@@ -10,7 +10,8 @@ own durable state.
 This supersedes the no-go of [ADR 0016](0016-invocation-inputs-outputs-and-long-runs.md)
 Part II. That part's revisit condition — a user or automation request to
 continue an interrupted run — has fired, for a change review rather than an
-audit. Its protocol is kept as it was written: identity compared field by
+audit; the audit's resume follows under the same decision, as Part II
+records. Its protocol is kept as it was written: identity compared field by
 field and refused whole, limits cumulative, the wall clock restarted, an
 explicit flag and never an implicit continuation.
 
@@ -60,7 +61,7 @@ which part came from which.
 | --- | --- | --- |
 | base, head | the resolved commits | refused |
 | model | the spec after the flag > `PIR_MODEL` > pi settings precedence | refused |
-| verifier model | `--verify-model` > `PIR_VERIFIER_MODEL`; neither named means the reviewer's model | refused |
+| verifier model | `--verify-model` > `PIR_VERIFIER_MODEL`; neither named records none, and the verifier sessions then use the reviewer's model | refused — a resume naming a model for a run that recorded none names another |
 | thinking level | pi's startup setting | refused |
 | language packs | `name@version:activation` | refused |
 | project rules | the canonical hash of what applied, and whether an explicit `--rule` was among it | refused |
@@ -341,6 +342,23 @@ segments together, as the manifest written beside it does.
   day pir is updated, for a difference that changes wording rather than
   inputs.
 
+### Revisit conditions
+
+- **A run from before checkpoints is to be continued.** The finding rows of
+  a run this record predates — and `run.json` where transcripts were on —
+  carry no carry-over, no coverage ledger and no per-role usage. Importing
+  them is a decision of its own: a resume that started from an import would
+  say so, and its token ceiling would have to be given explicitly.
+- **The web tier is asked to start a resume.** The dialog builds the
+  command and the tier stays read-only; submitting it from the page reopens
+  that boundary, together with the server's token model.
+- **A resume is refused for an input the run cannot reproduce.** The
+  identity is compared field by field and only the build is let through; a
+  refusal that names a default the provider moved, or a pack re-versioned,
+  is the case for recording more of the input, not for comparing less.
+- **If any fires:** a separate decision, keeping the checkpoint the only
+  source of a resume and one run's id one identity.
+
 ### References
 
 - [ADR 0016](0016-invocation-inputs-outputs-and-long-runs.md), Part II — the
@@ -457,6 +475,13 @@ limit, and `--max-rounds` stays refused with `--resume`.
 - A resumed unit runs on the current build's prompts and the project's
   current memory pack; the build change is reported, the inputs the report
   rests on are unchanged (ADR 0016 Part II's caveat on mutable context).
+
+### Revisit conditions
+
+- **A resumed audit refuses more than it continues.** The state mapping is
+  read off the ledger; if resumed audits keep stopping at a scope or an
+  identity refusal that selects the same work — a `--skip` spelled another
+  way is the known one — the comparison gives way before the operator does.
 
 ### References
 

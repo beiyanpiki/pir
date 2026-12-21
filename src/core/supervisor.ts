@@ -177,9 +177,12 @@ export interface FindOutcome {
   /**
    * ADR 0029 Part I: a resume would be accepted for this run — it stopped
    * incomplete with work a resume can pick up: discovery still open
-   * (`needsReview`) or candidates queued. A run whose reviewer signaled
-   * completion with an empty queue has nothing, however it stopped and
-   * whatever it is incomplete for: the preflight stops it at once.
+   * (`needsReview`), candidates queued, or diff no session has read whose
+   * coverage pass a ceiling refused. Work left is one thing and a resume that
+   * stops at once another: a run at its round cap with discovery open is
+   * resumable, and a bare resume of it is refused until the rounds are raised.
+   * A run whose reviewer signaled completion with an empty queue and the diff
+   * read has nothing, however it stopped and whatever it is incomplete for.
    */
   resumable: boolean;
   /** ADR 0029 Part I: this invocation continued an earlier segment of the run (`--resume`); false for a run that started here. */
