@@ -50,6 +50,17 @@ test("resume command: token and findings ceilings, and raising a ceiling to unli
   assert.equal(command(raised), `pir find --resume ${RUN_ID} --max-rounds 20 --max-tokens 500 --max-findings unlimited`, "a stable order, every changed limit at once");
 });
 
+test("resume command: a run stopped by its reviewer's completion needs no rounds — a coverage pass follows (dogfood F-299)", () => {
+  // Complete with diff left unread: the checkpoint says resumable, the ceiling that refused the pass is raised, and the rounds stand.
+  const view = resume({ stoppedBecause: "reviewer signaled completion", roundsUsed: 2, tokensSpent: 85_000_000, pendingCandidates: 0, limits: { ...LIMITS, maxRounds: 2, maxTokens: 85_000_000 }, suggested: { maxTokens: 127_500_000 } });
+  assert.equal(initialResumeDraft(view).maxRounds, "2");
+  assert.deepEqual(resumeFlags(view, initialResumeDraft(view)), { flags: ["--max-tokens", "127500000"], errors: [] }, "the round limit at the rounds already used is not an error: the pass bypasses it");
+  assert.equal(command(view), `pir find --resume ${RUN_ID} --max-tokens 127500000`);
+  // Any other stop at its round cap is refused for its rounds, as the preflight refuses it.
+  const capped = resume({ stoppedBecause: "max findings reached (10)", roundsUsed: 12, suggested: { maxFindings: 20 } });
+  assert.deepEqual(resumeFlags(capped, initialResumeDraft(capped)).errors, ["max rounds must be above the 12 already run"]);
+});
+
 test("resume command: --resume-force rides along for a run that looks live", () => {
   const live = resume({ looksLive: true, stoppedBecause: null, roundsUsed: 1, limits: { ...LIMITS, maxRounds: 2 }, suggested: {} });
   const draft = initialResumeDraft(live);

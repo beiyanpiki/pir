@@ -37,7 +37,8 @@ function LimitField({ label, hint, value, onChange, width = 176, multiline = fal
  * started with, which a resume cannot inherit — and copy it for a terminal —
  * for this checkout or for this server.
  */
-export function ResumeDialog({ open, onClose, runId, resume }: { open: boolean; onClose: () => void; runId: string; resume: RunResumeView }) {
+/** `complete`: the run stands complete with diff left unread — a ceiling refused its coverage pass — and the resume reads the rest. */
+export function ResumeDialog({ open, onClose, runId, resume, complete = false }: { open: boolean; onClose: () => void; runId: string; resume: RunResumeView; complete?: boolean }) {
   const [draft, setDraft] = useState<ResumeDraft>(() => initialResumeDraft(resume));
   const { flags, errors } = resumeFlags(resume, draft);
   const local = resumeCommandFor(runId, flags);
@@ -54,7 +55,9 @@ export function ResumeDialog({ open, onClose, runId, resume }: { open: boolean; 
     >
       <Space orientation="vertical" size={12} style={{ width: "100%" }}>
         <Typography.Paragraph style={{ marginBottom: 0 }}>
-          This run stopped before completion{resume.stoppedBecause ? `: ${resume.stoppedBecause}` : " (its process died without a verdict)"}. It carries over{" "}
+          {complete
+            ? "This run is complete, with diff no session read: a ceiling refused its coverage pass. Its findings stand; the resume reads the rest. It carries over "
+            : `This run stopped before completion${resume.stoppedBecause ? `: ${resume.stoppedBecause}` : " (its process died without a verdict)"}. It carries over `}
           {resume.roundsUsed} round{resume.roundsUsed === 1 ? "" : "s"}, {resume.usageComplete ? "" : "about "}
           {fmtCount(resume.tokensSpent)} tokens and {resume.pendingCandidates} pending candidate{resume.pendingCandidates === 1 ? "" : "s"}. The web UI never
           starts a review: copy a command and run it in a terminal.

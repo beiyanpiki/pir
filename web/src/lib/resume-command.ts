@@ -78,7 +78,8 @@ export function resumeFlags(resume: RunResumeView, draft: ResumeDraft): { flags:
   if (draft.maxRounds.trim() !== "") {
     const rounds = parseLimit(draft.maxRounds);
     if (rounds === undefined || rounds === null) errors.push("max rounds must be a positive whole number");
-    else if (rounds <= resume.roundsUsed) errors.push(`max rounds must be above the ${resume.roundsUsed} already run`);
+    // The preflight's own rule: a run stopped by its reviewer's completion runs a coverage pass next, which bypasses the round limit, so its rounds need no raise (ADR 0029 decision 4; dogfood F-299).
+    else if (resume.stoppedBecause !== "reviewer signaled completion" && rounds <= resume.roundsUsed) errors.push(`max rounds must be above the ${resume.roundsUsed} already run`);
     else if (changed(rounds, limits?.maxRounds)) flags.push("--max-rounds", String(rounds));
   }
   if (draft.maxTokens.trim() !== "") {

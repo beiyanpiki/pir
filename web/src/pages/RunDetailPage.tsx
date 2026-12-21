@@ -149,6 +149,10 @@ export function RunDetailPage() {
       ? (coverage.data.summary.hunksTotal > 0 ? Math.round((coverage.data.summary.hunksCovered / coverage.data.summary.hunksTotal) * 100) : null)
       : (coverage.data.summary.filesInScope > 0 ? Math.round((coverage.data.summary.filesReviewed / coverage.data.summary.filesInScope) * 100) : null)
     : null;
+  // What a ceiling kept from every session: a complete run whose coverage pass was refused (ADR 0029).
+  const unreadDiff = coverage.data?.available && coverage.data.mode === "change" && coverage.data.summary.hunksTotal > 0
+    ? `${coverage.data.summary.hunksTotal - coverage.data.summary.hunksCovered} of ${coverage.data.summary.hunksTotal} diff hunks`
+    : null;
   // A connected stream on a run that is not executing is a watch for its resume, not a live review: the server replays the ended segment and says ready.
   const connection = live.connection === "open" && !running ? "watching" : live.connection;
   const connectionNote = running && connection !== "open" && connection !== "connecting";
@@ -263,8 +267,28 @@ export function RunDetailPage() {
           }
         />
       )}
+      {!running && !projectedRun.incomplete && detail.data.resume?.resumable && (
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 12 }}
+          title="Diff of this change reached no session"
+          description={
+            <Space orientation="vertical" size={4}>
+              <span>{`The review is complete and its findings stand, but a ceiling refused the coverage pass for ${unreadDiff ?? "part of the diff"}. A resume reads the rest under the run's own id.`}</span>
+              <Space size={8} wrap>
+                <Button size="small" onClick={() => setResumeOpen(true)}>Resume…</Button>
+                <span>The dialog builds the command with the ceiling raised.</span>
+              </Space>
+              {connection === "watching" && (
+                <span className="pir-muted">This page is watching for it: it follows the run as soon as its command continues it on this server.</span>
+              )}
+            </Space>
+          }
+        />
+      )}
       {detail.data.resume?.resumable && (
-        <ResumeDialog open={resumeOpen} onClose={() => setResumeOpen(false)} runId={runId} resume={detail.data.resume} />
+        <ResumeDialog open={resumeOpen} onClose={() => setResumeOpen(false)} runId={runId} resume={detail.data.resume} complete={!projectedRun.incomplete} />
       )}
       <SliceFailuresAlert detail={projectedDetail} rounds={projection.rounds} />
 

@@ -251,3 +251,31 @@ test("a run that started with a user background asks for it again before any com
   await dialog.getByLabel("Background text").fill("This change is one step of the billing rollout.");
   await expect(dialog.getByText(`pir find --resume ${runA} --max-rounds 18 --background 'This change is one step of the billing rollout.'`, { exact: true })).toBeVisible();
 });
+
+test("a complete run with diff left unread offers Resume… from an info alert, on the ceiling that refused the coverage pass", async ({ page }) => {
+  // The run stands complete and its findings stand; a ceiling kept the coverage pass from the diff no session read, and the checkpoint says resumable (ADR 0029, dogfood F-299).
+  const unread = { mode: "change", available: true, summary: { hunksTotal: 5, hunksCovered: 4, filesTotal: 2, filesCovered: 2, files: [{ path: "web/src/x.ts", covered: 4, total: 5 }] }, files: [{ path: "web/src/x.ts", covered: 4, total: 5 }] };
+  await page.route("**/api/runs/*/*/coverage", (route) => route.fulfill({ json: unread }));
+  await page.route("**/api/runs/*/*", (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.split("/").length > 5) return route.fallback();
+    route.fulfill({ json: detail(url.pathname.split("/")[4], {
+      run: run({ runId: runA, status: "completed", incomplete: false, stoppedBecause: "reviewer signaled completion", finishedAt: 3, lastUpdatedAt: 3, durationMs: 9000 }),
+      resume: {
+        ...resumeStanding, stoppedBecause: "reviewer signaled completion", roundsUsed: 2, tokensSpent: 85_000_000, pendingCandidates: 0,
+        limits: { maxRounds: 2, maxTokens: 85_000_000, maxWallClockMs: null, maxFindings: 10, maxVerificationsPerRound: 8, verifyConcurrency: 1, minConfidence: 0 },
+        suggested: { maxTokens: 127_500_000 },
+      },
+    }) });
+  });
+  await page.goto(`runs/${projectA}/${runA}`);
+  await expect(page.getByText("Diff of this change reached no session")).toBeVisible();
+  await expect(page.getByText(/The review is complete and its findings stand, but a ceiling refused the coverage pass for 1 of 5 diff hunks\. A resume reads the rest under the run's own id\./)).toBeVisible();
+  await expect(page.getByText("This review stopped before completion")).toHaveCount(0);
+  // Complete, so the run is not executing: nothing reads as a live review (the watch itself is live.spec.js's).
+  await expect(page.getByText("Live", { exact: true })).toHaveCount(0);
+  await page.getByRole("button", { name: "Resume…" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByText(`pir find --resume ${runA} --max-tokens 127500000`, { exact: true })).toBeVisible();
+  await expect(dialog.getByText(/This run is complete, with diff no session read: a ceiling refused its coverage pass\. Its findings stand; the resume reads the rest\./)).toBeVisible();
+});

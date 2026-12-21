@@ -166,3 +166,20 @@ test("web-store resume: a run without a checkpoint — or an archive without the
     f.cleanup();
   }
 });
+
+test("web-store resume: a completed run whose checkpoint says resumable can be continued — a ceiling refused the coverage pass for diff no session read (dogfood F-299)", async () => {
+  const f = await fixture();
+  try {
+    const run = f.memory.findings.createRun({ base: "b".repeat(40), head: "h".repeat(40) });
+    f.memory.findings.finishRun(run.id, { rounds: 2, candidates: 0, confirmed: 0, rejected: 0, uncertain: 0, status: "completed", notes: "reviewer signaled completion; 0 pending" });
+    f.memory.checkpoints.save(run.id, checkpoint({ round: 2, stoppedBecause: "reviewer signaled completion", limits: { ...LIMITS, maxTokens: 85_000_000 }, loop: { ...checkpoint().loop, needsReview: false, pending: [] } }), true);
+    const view = f.detail(run.id);
+    assert.equal(view.resumable, true, "the checkpoint's word, not the row's status");
+    assert.equal(view.reason, null);
+    assert.equal(view.stoppedBecause, "reviewer signaled completion");
+    assert.equal(view.pendingCandidates, 0);
+    assert.deepEqual(view.suggested, { maxTokens: 127_500_000 }, "the ceiling that refused the pass, and no rounds: a coverage pass bypasses the round limit");
+  } finally {
+    f.cleanup();
+  }
+});
