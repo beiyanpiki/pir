@@ -305,6 +305,13 @@ test("a run whose process died is offered Resume…: its row still says running,
   await expect(page.getByText("This review stopped before completion")).toBeVisible();
   await expect(page.getByText(/Stop reason: not recorded\. Confirmed findings remain valid/)).toBeVisible();
   await expect(page.getByText(/The process running it is gone/)).toBeVisible();
+  // Nothing wrote the run down, so its record says running and not incomplete: the overview's outcome and the details' completeness read the run as the page does — not finished, not complete (dogfood F-454).
+  await expect(page.getByText("Incomplete review")).toBeVisible();
+  await expect(page.getByText("Execution finished")).toHaveCount(0);
+  await page.getByRole("tab", { name: "Details" }).click();
+  await expect(page.locator(".ant-descriptions-item").filter({ hasText: "Completeness" })).toContainText("Incomplete");
+  await expect(page.locator(".ant-descriptions-item").filter({ hasText: "Execution" }).first()).toContainText("Incomplete");
+  await page.getByRole("tab", { name: "Overview" }).click();
   // (That the page watches for the resume is live.spec.js's, with a stream that stays open.)
   await page.getByRole("button", { name: "Resume…" }).click();
   const dialog = page.getByRole("dialog");

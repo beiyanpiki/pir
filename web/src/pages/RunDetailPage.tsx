@@ -86,7 +86,13 @@ export function RunDetailPage() {
   const project = overview.data?.projects.find((candidate) => candidate.projectId === projectId);
 
   const projection = live.projection;
-  const execution = deadProcess && live.events === null
+  // A run whose process died was never written down: nothing finalized its
+  // manifest, so its record says `running` and not incomplete. The page reads
+  // it as the stopped run it is — in the headline and in every part that shows
+  // the record, the overview's outcome and the details' completeness among
+  // them (dogfood F-454) — until a stream delivers its events again.
+  const diedUnwritten = deadProcess && live.events === null;
+  const execution = diedUnwritten
     ? "incomplete"
     : projection.executionState !== "unknown" ? projection.executionState : run?.status ?? "unknown";
   const running = execution === "running";
@@ -110,7 +116,7 @@ export function RunDetailPage() {
         uncertain,
         rounds,
         candidates: counts?.candidates ?? run.candidates,
-        incomplete: projection.end ? projection.end.status === "incomplete" : run.incomplete,
+        incomplete: projection.end ? projection.end.status === "incomplete" : diedUnwritten ? true : run.incomplete,
         stoppedBecause: projection.end?.stoppedBecause ?? run.stoppedBecause,
         durationMs: projection.end?.durationMs ?? duration,
         totalTokens: projection.end?.usage?.totalTokens ?? run.totalTokens,
