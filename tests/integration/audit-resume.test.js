@@ -322,6 +322,30 @@ test("audit resume: a process that died inside its first unit continues from the
   }
 });
 
+test("audit resume: a unit attempt that failed is not a round the audit ran — its checkpoint counts the rounds that completed, and the resume schedules the unit again (dogfood F-331)", async () => {
+  const f = await fixture();
+  let reviewerSessions = 0;
+  const healthy = factory(coverAndFinish, confirmVerifier);
+  const failing = {
+    async createSession(config) {
+      // The second unit's session cannot even be opened — a failure outside the reviewer session, which the audit does not turn into a unit's failed attempt: the attempt has begun and left no round record.
+      if (config.systemRole === "code reviewer" && ++reviewerSessions === 2) throw new Error("session crashed on the second unit");
+      return healthy.createSession(config);
+    },
+  };
+  await assert.rejects(auditIssues({ ...f.ctx, factory: failing, options: { maxTokens: 1_000 } }), /session crashed on the second unit/);
+  const failed = f.ctx.memory.findings.latestRun("audit");
+  assert.equal(failed.status, "failed");
+  const stored = f.ctx.memory.checkpoints.load(failed.id);
+  assert.equal(stored.resumable, true, "a unit is still to run: a resume picks the audit up");
+  assert.equal(stored.checkpoint.round, 1, "one unit finished: the checkpoint counts that, as the one at a unit boundary does");
+
+  const after = await auditIssues({ ...f.ctx, factory: factory(coverAndFinish, confirmVerifier), options: { maxTokens: 1_000, resume: { selector: failed.id } } });
+  assert.equal(after.resumed, true);
+  assert.deepEqual(after.rounds.map((round) => round.round), [1, 2], "the unit whose attempt failed is the resumed segment's own round, not one skipped past");
+  assert.equal(after.units.filter((unit) => unit.state === "reviewed").length, 2);
+});
+
 test("audit resume: the run-end event of a resumed segment carries the run's duration, as its report does (dogfood F-296)", async () => {
   const f = await fixture();
   // The first segment takes a measurable time, so a duration that leaves it out is told apart.

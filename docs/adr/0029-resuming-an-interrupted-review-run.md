@@ -108,7 +108,8 @@ started with `--max-rounds 12` and resumed bare still has twelve rounds, not
 two. A round is spent when it completed: a run that fails inside a round
 keeps that round unspent, and its resume runs it again under its own
 number, as it does for a process that died inside a round — the tokens the
-failed round spent stay spent (dogfood F-331); a checkpoint written
+failed round spent stay spent (dogfood F-331), and an audit's failed unit
+attempt likewise; a checkpoint written
 before that fix, by a build that counted the failed round, is read as the
 counter now reads — the rounds that completed (dogfood F-383). A round run again starts
 clean: one resumed from the round-0 checkpoint plans round 1 anew, and when

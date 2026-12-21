@@ -2385,6 +2385,8 @@ export async function auditIssues(deps: AuditDeps): Promise<AuditOutcome> {
       onProgress({ type: "round-end", round: state.round, message: `unit ${unit.id}: ${dedup.fresh.length} new candidates, ${state.pending.length} pending verification` });
     }
   } catch (error) {
+    // As for a change review (dogfood F-331): the unit attempt or drain that failed left no round record, and a resume schedules it again under its own number — the counter the checkpoint, the row and the event carry is the rounds that completed.
+    state.round = state.rounds.length;
     const failureMessage = error instanceof Error ? error.message : String(error);
     // The verdicts still in flight, the run row and the checkpoint land in
     // one commit: a resume reads them as a pair.
