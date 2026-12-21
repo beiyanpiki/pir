@@ -349,6 +349,8 @@ export type RunEvent =
       findings: Array<{ displayId: string | null; title: string; severity: string; status: string }>;
     })
   | { kind: "ready"; runId: string | null }
+  /** The server holds no events for the run and keeps the stream open for a segment that continues it (`waitForResume=1`). */
+  | { kind: "waiting"; runId: string | null }
   | { kind: "unavailable"; runId: string | null };
 
 // ---------------------------------------------------------------------------

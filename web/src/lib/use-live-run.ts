@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useRunEvents, type SseStatus } from "./hooks";
+import { useRunEvents, type RunEventContext, type SseStatus } from "./hooks";
 import { mergeEvents } from "./live-fold";
 import {
   createLiveRunProjection,
@@ -28,14 +28,17 @@ export function useLiveRun(input: {
   runId: string;
   detail: RunDetail | null;
   enabled: boolean;
+  /** Keep the stream open for a run the server does not hold, to follow it when a resume continues it there. */
+  waitForResume?: boolean;
   reloadDetail: () => void;
 }): LiveRunState {
   const { projectId, runId, detail, enabled, reloadDetail } = input;
+  const waitForResume = input.waitForResume === true;
   const [events, setEvents] = useState<RunEvent[] | null>(null);
   const [projection, setProjection] = useState(() => createLiveRunProjection(runId));
   const [calibrating, setCalibrating] = useState(false);
 
-  const pendingRef = useRef<RunEvent[]>([]);
+  const pendingRef = useRef<Array<{ event: RunEvent; replay: boolean }>>([]);
   const flushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const maxSeqRef = useRef(0);
   const readyRef = useRef(false);
@@ -61,8 +64,8 @@ export function useLiveRun(input: {
     const pending = pendingRef.current;
     if (pending.length === 0) return;
     pendingRef.current = [];
-    setEvents((previous) => mergeEvents(previous ?? [], pending));
-    setProjection((previous) => pending.reduce((state, event) => reduceLiveRunProjection(state, { type: "event", event }), previous));
+    setEvents((previous) => mergeEvents(previous ?? [], pending.map((entry) => entry.event)));
+    setProjection((previous) => pending.reduce((state, { event, replay }) => reduceLiveRunProjection(state, { type: "event", event, replay }), previous));
   }, []);
 
   // A different run owns a different sequence space; reset everything before
@@ -92,7 +95,7 @@ export function useLiveRun(input: {
     setCalibrating(false);
   }, [detail]);
 
-  const onEvent = useCallback((event: RunEvent) => {
+  const onEvent = useCallback((event: RunEvent, { replay }: RunEventContext) => {
     if (event.kind === "ready") {
       // The first ready frame is the initial replay boundary. A later one is a
       // reconnect: pull one REST snapshot to repair anything missed offline.
@@ -100,6 +103,9 @@ export function useLiveRun(input: {
       readyRef.current = true;
       return;
     }
+    // The server holds no events for this run yet and keeps the stream open
+    // for a segment that continues it: nothing to fold or recalibrate.
+    if (event.kind === "waiting") return;
     if (event.kind === "unavailable") {
       calibrate();
       return;
@@ -107,7 +113,7 @@ export function useLiveRun(input: {
     if (event.runId !== runId || event.projectId !== projectId || event.seq <= maxSeqRef.current) return;
     maxSeqRef.current = event.seq;
     if (event.kind === "session-start" && event.sessionKind === "verifier") verifierIdsRef.current.add(event.sessionId);
-    pendingRef.current.push(event);
+    pendingRef.current.push({ event, replay });
     if (flushTimerRef.current === null) flushTimerRef.current = setTimeout(flush, 80);
     if (
       event.kind === "run-end" ||
@@ -118,7 +124,7 @@ export function useLiveRun(input: {
     }
   }, [calibrate, flush, projectId, runId]);
 
-  const connection = useRunEvents(enabled ? runId : null, true, onEvent);
+  const connection = useRunEvents(enabled ? runId : null, true, onEvent, { waitForResume });
 
   useEffect(() => {
     setProjection((previous) => reduceLiveRunProjection(previous, { type: "connection", state: connection }));

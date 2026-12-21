@@ -76,6 +76,7 @@ const CONNECTION: Record<SseStatus, { status: "success" | "processing" | "warnin
   idle: { status: "default", label: "Not observing" },
   connecting: { status: "processing", label: "Connecting" },
   open: { status: "success", label: "Live" },
+  watching: { status: "processing", label: "Watching for a resume" },
   unavailable: { status: "warning", label: "Live unavailable" },
   closed: { status: "warning", label: "Reconnecting" },
   error: { status: "warning", label: "Reconnecting" },

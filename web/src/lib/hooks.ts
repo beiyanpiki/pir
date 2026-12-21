@@ -95,17 +95,29 @@ export function useApi<T>(fetcher: (signal: AbortSignal) => Promise<T>, deps: un
   return { data, error, errorStatus, loading, stale: settledKey !== resourceKey, reload };
 }
 
-export type SseStatus = "idle" | "connecting" | "open" | "unavailable" | "closed" | "error" | "unauthorized";
+/** `watching`: the server holds no events for the run and keeps the stream open for a segment that continues it. */
+export type SseStatus = "idle" | "connecting" | "open" | "watching" | "unavailable" | "closed" | "error" | "unauthorized";
+
+export interface RunEventContext {
+  /** True for the frames a connection sends before its `ready` marker: the run's buffered history, not what happens now. */
+  replay: boolean;
+}
+
+export interface RunEventOptions {
+  /** Ask the server to keep the stream open for a run it does not hold yet, instead of answering `unavailable`. */
+  waitForResume?: boolean;
+}
 
 /**
  * Server-sent events over fetch-streaming, with reconnect and no 401 retry
- * loop. The callback receives every replayed and live event; ordering and
- * run identity remain the caller's responsibility.
+ * loop. The callback receives every replayed and live event, told apart;
+ * ordering and run identity remain the caller's responsibility.
  */
 export function useRunEvents(
   runId: string | null,
   enabled: boolean,
-  onEvent: (event: RunEvent) => void,
+  onEvent: (event: RunEvent, context: RunEventContext) => void,
+  options: RunEventOptions = {},
 ): SseStatus {
   const [status, setStatus] = useState<SseStatus>("idle");
   const onEventRef = useRef(onEvent);
@@ -114,6 +126,7 @@ export function useRunEvents(
   const location = useLocation();
   const locationRef = useRef(location);
   locationRef.current = location;
+  const waitForResume = options.waitForResume === true;
 
   useEffect(() => {
     if (!enabled || runId === null) {
@@ -137,7 +150,8 @@ export function useRunEvents(
         setStatus("connecting");
         try {
           const token = getToken();
-          const response = await fetch(`/api/events?runId=${encodeURIComponent(runId)}`, {
+          const query = `runId=${encodeURIComponent(runId)}${waitForResume ? "&waitForResume=1" : ""}`;
+          const response = await fetch(`/api/events?${query}`, {
             headers: token ? { authorization: `Bearer ${token}` } : {},
             signal: controller.signal,
           });
@@ -158,6 +172,8 @@ export function useRunEvents(
             .pipeThrough(new EventSourceParserStream())
             .getReader();
           attempts = 0;
+          let readySeen = false;
+          let watching = false;
           for (;;) {
             const { done, value } = await reader.read();
             if (done) break;
@@ -168,15 +184,29 @@ export function useRunEvents(
             try {
               const event = JSON.parse(frame.data) as RunEvent;
               if (event.kind === "ready") {
+                readySeen = true;
+                watching = false;
                 setStatus("open");
-                onEventRef.current(event);
+                onEventRef.current(event, { replay: false });
+              } else if (event.kind === "waiting") {
+                readySeen = true;
+                watching = true;
+                setStatus("watching");
+                onEventRef.current(event, { replay: false });
               } else if (event.kind === "unavailable") {
                 setStatus("unavailable");
-                onEventRef.current(event);
+                onEventRef.current(event, { replay: false });
                 await reader.cancel();
                 return;
               } else {
-                onEventRef.current(event);
+                // A segment that began before the server could say it was
+                // waiting is already live.
+                if (watching) {
+                  watching = false;
+                  readySeen = true;
+                  setStatus("open");
+                }
+                onEventRef.current(event, { replay: !readySeen });
               }
             } catch {
               // Ignore malformed frames; the next event resynchronizes.
@@ -200,7 +230,7 @@ export function useRunEvents(
       active = false;
       controller.abort();
     };
-  }, [runId, enabled, navigate]);
+  }, [runId, enabled, navigate, waitForResume]);
 
   return status;
 }

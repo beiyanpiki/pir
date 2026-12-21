@@ -109,8 +109,8 @@ export function createLiveFold(): LiveFold {
 
   const append = (events: RunEvent[]): DerivedSession[] => {
     for (const event of events) {
-      // Control frames (ready/unavailable) carry no seq and are not foldable.
-      if (event.kind === "ready" || event.kind === "unavailable") continue;
+      // Control frames (ready/waiting/unavailable) carry no seq and are not foldable.
+      if (event.kind === "ready" || event.kind === "waiting" || event.kind === "unavailable") continue;
       if (event.seq <= cursor) continue;
       cursor = event.seq;
 

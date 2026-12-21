@@ -414,6 +414,11 @@ export class LiveRegistry {
     };
   }
 
+  /** Whether this process holds the run — running, or ended and still replayable. */
+  has(runId: string): boolean {
+    return this.runs.has(runId);
+  }
+
   /** Buffered replay followed by live delivery for one run (or all runs). */
   subscribe(runId: string | null, listener: RunEventListener): { replay: RunEvent[]; unsubscribe: () => void } {
     // Copy without spread-apply: push(...events) passes every element as a

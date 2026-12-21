@@ -30,7 +30,7 @@ export function useLiveSessions(events: RunEvent[] | null, key: string): Derived
     const batch: RunEvent[] = [];
     let cursor = state.cursor;
     for (const event of events) {
-      if (event.kind === "ready" || event.kind === "unavailable") continue;
+      if (event.kind === "ready" || event.kind === "waiting" || event.kind === "unavailable") continue;
       if (event.seq <= cursor) continue;
       cursor = event.seq;
       batch.push(event);

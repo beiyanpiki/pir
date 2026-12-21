@@ -420,3 +420,22 @@ test("a resumed segment resets the run's live state and continues its sequence",
     registry.dispose();
   }
 });
+
+test("a run the registry does not hold: has() says so, and a subscriber hears the segment that starts it", () => {
+  const registry = new LiveRegistry({ endedRunGraceMs: 60_000, pruneIntervalMs: 60_000 });
+  const runId = "stopped-run";
+  try {
+    assert.equal(registry.has(runId), false);
+    const delivered = [];
+    const { replay, unsubscribe } = registry.subscribe(runId, (event) => delivered.push(event));
+    assert.deepEqual(replay, [], "nothing to replay for a run this process never saw");
+    emitRunEventForTest(runStart(runId));
+    assert.equal(registry.has(runId), true);
+    assert.deepEqual(delivered.map((event) => event.kind), ["run-start"], "a subscriber is told of the first event: nothing is lost between subscribing and the start");
+    unsubscribe();
+    emitRunEventForTest(runEnd(runId));
+    assert.equal(registry.has(runId), true, "an ended run stays held — replayable — through its grace");
+  } finally {
+    registry.dispose();
+  }
+});

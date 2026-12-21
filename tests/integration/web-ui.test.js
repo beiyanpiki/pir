@@ -357,3 +357,39 @@ test("web ui: project search, memory, feedback and fingerprint comparison stay r
   }
   assert.equal((await fetch(`${base}/api/projects/${'b'.repeat(64)}/memory`, { headers: auth })).status, 404);
 });
+
+test("web ui: a stream asked to wait for a run the server does not hold stays open for the segment that continues it", async (t) => {
+  const { base } = await withWebServer(t);
+  const auth = { authorization: `Bearer ${WEB_TOKEN}` };
+  const runId = "stopped-run-1";
+  const decoder = new TextDecoder();
+  const stream = await fetch(`${base}/api/events?runId=${runId}&waitForResume=1`, { headers: auth, signal: AbortSignal.timeout(10_000) });
+  assert.equal(stream.status, 200);
+  const reader = stream.body.getReader();
+  const readUntil = async (pattern) => {
+    let text = "";
+    while (!pattern.test(text)) {
+      const { done, value } = await reader.read();
+      assert.equal(done, false, `the stream ended before ${pattern}: ${text}`);
+      text += decoder.decode(value, { stream: true });
+    }
+    return text;
+  };
+
+  // Nothing to replay and no refusal: the stream says it is waiting, and stays open.
+  const opening = await readUntil(/"kind":"waiting"/);
+  assert.match(opening, /"kind":"waiting","runId":"stopped-run-1"/);
+  assert.doesNotMatch(opening, /"kind":"(ready|unavailable)"/);
+
+  // The run is resumed into this process: its events arrive on the same stream, its start first.
+  const event = (kind, seq, extra) => ({ kind, runId, projectId: PROJECT_ID, seq, ts: Date.now(), ...extra });
+  emitRunEventForTest(event("run-start", 1, { mode: "change", base: null, head: "h", model: "prov/m" }));
+  emitRunEventForTest(event("session-start", 2, { sessionId: "reviewer-2-x", sessionKind: "reviewer", role: "code reviewer", model: "prov/m", round: 2, prompt: "p" }));
+  const live = await readUntil(/"kind":"session-start"/);
+  assert.match(live, /"kind":"run-start"/);
+  assert.match(live, /"round":2/);
+  emitRunEventForTest(event("run-end", 3, { status: "completed", stoppedBecause: "done", durationMs: 5, counts: { rounds: 2, candidates: 0, confirmed: 0, rejected: 0, uncertain: 0, pending: 0 }, findings: [] }));
+  const ended = await readUntil(/"kind":"run-end"/);
+  assert.match(ended, /"status":"completed"/);
+  await reader.cancel();
+});

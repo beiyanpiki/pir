@@ -371,6 +371,11 @@ only if that variable is unset. Compose passes an empty value by default,
 so recording there requires an explicit `PIR_TRANSCRIPTS=1`.
 Runs executing in the same serve process stream live; local CLI or extension
 runs appear as historical records when their state is accessible to the server.
+The stream of a run the process does not hold closes with `unavailable`,
+unless it is asked to wait (`waitForResume=1`): a page left open on a run
+that stopped with something to continue is answered `waiting`, and the stream
+then carries the first event of the segment that resumes the run in this
+process (ADR 0029).
 
 ## Structural context and language packs
 

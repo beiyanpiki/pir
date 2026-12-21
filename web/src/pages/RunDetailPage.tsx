@@ -60,16 +60,22 @@ export function RunDetailPage() {
   const coverage = useApi<CoverageView>((signal) => apiGet<CoverageView>(`/api/runs/${projectId}/${runId}/coverage`, signal), [projectId, runId], { identity: [projectId, runId] });
 
   const run = detail.data?.run;
+  // A stopped run with something to continue is observed too (ADR 0029): its
+  // stream waits for the segment that resumes it — run from the dialog's
+  // `--server` command, it continues in this serve process.
+  const resumable = detail.data?.resume?.resumable === true;
   const liveEnabled = Boolean(run && run.status === "running" && run.finishedAt === null)
-    || Boolean(detail.data?.live !== undefined && detail.data.live !== null && detail.data.live.end === null);
-  const live = useLiveRun({ projectId, runId, detail: detail.data, enabled: liveEnabled, reloadDetail: detail.reload });
+    || Boolean(detail.data?.live !== undefined && detail.data.live !== null && detail.data.live.end === null)
+    || resumable;
+  const live = useLiveRun({ projectId, runId, detail: detail.data, enabled: liveEnabled, waitForResume: resumable, reloadDetail: detail.reload });
   const liveSessions = useLiveSessions(live.events, `${projectId}/${runId}`);
   const workflow = useMemo(() => workflowSessions(live.events, detail.data?.sessions ?? []), [live.events, detail.data?.sessions]);
-  const now = useNow(liveEnabled ? 1_000 : 0);
   const project = overview.data?.projects.find((candidate) => candidate.projectId === projectId);
 
   const projection = live.projection;
   const execution = projection.executionState !== "unknown" ? projection.executionState : run?.status ?? "unknown";
+  const running = execution === "running";
+  const now = useNow(running ? 1_000 : 0);
   const counts = projection.counts ?? detail.data?.live?.end?.counts ?? null;
   const rounds = Math.max(projection.round, counts?.rounds ?? 0, run?.rounds ?? 0);
   const confirmed = counts?.confirmed ?? run?.confirmed ?? 0;
@@ -78,7 +84,7 @@ export function RunDetailPage() {
   const pending = counts?.pending ?? detail.data?.manifest?.rounds?.at(-1)?.pending ?? null;
   const duration = run
     ? projection.end?.durationMs
-      ?? (liveEnabled ? Math.max(0, now - run.startedAt) : run.durationMs ?? (run.finishedAt ? run.finishedAt - run.startedAt : null))
+      ?? (running ? Math.max(0, now - run.startedAt) : run.durationMs ?? (run.finishedAt ? run.finishedAt - run.startedAt : null))
     : null;
   const projectedRun: RunSummary | null = run
     ? {
@@ -133,7 +139,6 @@ export function RunDetailPage() {
   // The headline follows the stage, not the narration: retry lines and
   // announcements ride `phase: "info"` and would otherwise read "In progress · info".
   const latestStage = stageProgress(live.events);
-  const running = execution === "running";
   const title = run.base
     ? `${shortSha(run.base, 8)}…${shortSha(run.head, 8)}`
     : `Snapshot ${shortSha(run.head, 10)}`;
@@ -240,10 +245,15 @@ export function RunDetailPage() {
             <Space orientation="vertical" size={4}>
               <span>{`Stop reason: ${projectedRun.stoppedBecause || "not recorded"}. Confirmed findings remain valid; pending candidates and unread coverage are not a clean result.`}</span>
               {detail.data.resume && (detail.data.resume.resumable ? (
-                <Space size={8} wrap>
-                  <Button size="small" type="primary" onClick={() => setResumeOpen(true)}>Resume…</Button>
-                  <span>Continue this run from its checkpoint under its own id — the dialog builds the command to run in a terminal.</span>
-                </Space>
+                <>
+                  <Space size={8} wrap>
+                    <Button size="small" type="primary" onClick={() => setResumeOpen(true)}>Resume…</Button>
+                    <span>Continue this run from its checkpoint under its own id — the dialog builds the command to run in a terminal.</span>
+                  </Space>
+                  {live.connection === "watching" && (
+                    <span className="pir-muted">This page is watching for it: it follows the run as soon as its command continues it on this server.</span>
+                  )}
+                </>
               ) : (
                 <span>This run cannot be resumed: {detail.data.resume.reason}.</span>
               ))}

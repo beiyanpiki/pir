@@ -227,11 +227,17 @@ over, the limits it ran under and the limits suggested), and the Run detail
 page's Resume… dialog builds `pir find --resume` from it — asking for a
 `--rule` or `--background` the run started with, which decision 2 keeps as
 a hash — for this checkout or for this server, without changing an
-endpoint's method or starting anything. The live view is told the same way: a resumed segment's
-`run-start` resets the live registry's state for the run and shifts the
-segment's events past the previous sequence, and the client projection
-reopens the run it had folded ended — rounds kept, the ended record
-cleared.
+endpoint's method or starting anything.
+
+The live view follows. A resumed segment's `run-start` resets the live
+registry's state for the run and shifts the segment's events past the previous
+sequence, and a page open on the run reopens it in its projection — rounds
+kept, the ended record cleared. A page opened while the run lay stopped would
+learn nothing from a stream that closes at once: its request asks the events
+stream to wait (`waitForResume=1`), the server answers `waiting` instead of
+`unavailable` and holds the stream for the segment that continues the run in
+its process, and the page goes live from that segment's first event. A
+`run-start` that is a connection's replay is history and reopens nothing.
 
 ### Consequences
 

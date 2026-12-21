@@ -152,7 +152,7 @@ export function RunOverview({
           <Space size={20} wrap>
             <Statistic title="Tokens" value={run.totalTokens === null ? "—" : fmtCount(run.totalTokens)} />
             <Statistic title="Cost" value={run.cost === null ? "—" : fmtCost(run.cost)} />
-            <Statistic title="Observed" value={connection === "open" ? "Live" : connection === "connecting" ? "Connecting" : "REST snapshot"} styles={{ content: { fontSize: 16 } }} />
+            <Statistic title="Observed" value={connection === "open" ? "Live" : connection === "connecting" ? "Connecting" : connection === "watching" ? "Watching" : "REST snapshot"} styles={{ content: { fontSize: 16 } }} />
           </Space>
         </Card>
       </Col>
