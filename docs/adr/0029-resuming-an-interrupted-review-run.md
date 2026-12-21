@@ -105,7 +105,12 @@ that moves it: *has already run 12 round(s) … `--max-rounds` must be above
 reviewer's completion is refused the same way when nothing is left: what it
 left unfinished — a verifier error, a failed slice — is not work a resume
 picks up, and with an empty queue and a read diff its checkpoint is written
-not resumable, so `latest` does not name it either. Diff no session has read
+not resumable, so `latest` does not name it either. The one completed review
+a resume takes is one whose process died after its last round boundary,
+before it wrote the run down: its row still says `running`, its findings
+exist nowhere but in that boundary's checkpoint, and a refusal would leave
+them there for good — the resumed segment runs no session and writes the run
+down (dogfood F-343). Diff no session has read
 is work: the loop's next step for an empty queue is a coverage pass (ADR
 0025), and a run whose ceiling refused it is written resumable and prints
 the command that raises the ceiling — the reviewer's completion outranks the
