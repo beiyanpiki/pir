@@ -94,7 +94,9 @@ test("audit resume: a budget-stopped audit continues under its own id; reviewed 
     await tools("finish_round").execute({ summary: `covered ${owned.join(", ")}`, nextFocus: [], needsMoreRounds: false });
   }, confirmVerifier);
   try {
-    const before = await auditIssues({ ...f.ctx, factory: first, options: { maxTokens: 1 } });
+    // Started under a wall clock too: one more limit a resume inherits, as a length (dogfood F-350).
+    const before = await auditIssues({ ...f.ctx, factory: first, options: { maxTokens: 1, maxWallClockMs: 3_600_000 } });
+    assert.equal(before.limits.maxWallClockMs, 3_600_000);
     assert.equal(before.stoppedBecause, "token budget exhausted (12 tokens)");
     assert.equal(before.incomplete, true);
     assert.equal(reviewerRuns, 1, "the ceiling stopped the audit after its first unit");
@@ -106,9 +108,11 @@ test("audit resume: a budget-stopped audit continues under its own id; reviewed 
     assert.equal(before.resumed, false);
     assert.equal(before.limits.maxTokens, 1);
 
-    // Resumed with a ceiling that lets the rest of the audit run.
+    // Resumed with a ceiling that lets the rest of the audit run; the wall clock the run started with is inherited as a length, as every other limit is (dogfood F-350).
     const second = factory(coverAndFinish, confirmVerifier);
     const after = await auditIssues({ ...f.ctx, factory: second, options: { maxTokens: 1_000, resume: { selector: before.runId } } });
+    assert.equal(after.limits.maxWallClockMs, 3_600_000, "the resumed segment runs under the run's own wall clock, measured afresh");
+    assert.equal(f.ctx.memory.checkpoints.load(after.runId).checkpoint.limits.maxWallClockMs, 3_600_000, "and the checkpoint it writes keeps it for a later segment");
 
     assert.equal(after.runId, before.runId, "one run, one id");
     assert.equal(after.resumed, true);
@@ -324,6 +328,7 @@ test("audit resume: a process that died inside its first unit continues from the
 
 test("audit resume: a unit attempt that failed is not a round the audit ran — its checkpoint counts the rounds that completed, and the resume schedules the unit again (dogfood F-331)", async () => {
   const f = await fixture();
+  try {
   let reviewerSessions = 0;
   const healthy = factory(coverAndFinish, confirmVerifier);
   const failing = {
@@ -344,6 +349,35 @@ test("audit resume: a unit attempt that failed is not a round the audit ran — 
   assert.equal(after.resumed, true);
   assert.deepEqual(after.rounds.map((round) => round.round), [1, 2], "the unit whose attempt failed is the resumed segment's own round, not one skipped past");
   assert.equal(after.units.filter((unit) => unit.state === "reviewed").length, 2);
+  } finally { f.cleanup(); }
+});
+
+test("audit resume: a process that died after its last unit, before it wrote the run down, has the run written down by the resume — no session, no refusal (dogfood F-343)", async () => {
+  const f = await fixture();
+  const memory = f.ctx.memory;
+  const finishRun = memory.findings.finishRun.bind(memory.findings);
+  try {
+    // Both units are reviewed and the last one's checkpoint is written; the process then dies inside the terminal transaction, before the run's final status is.
+    memory.findings.finishRun = () => { throw new Error("process died before writing the run down"); };
+    await assert.rejects(auditIssues({ ...f.ctx, factory: factory(coverAndFinish, confirmVerifier), options: { maxTokens: 1_000 } }), /process died before writing the run down/);
+    memory.findings.finishRun = finishRun;
+    const runId = memory.findings.latestRun("audit").id;
+    assert.equal(memory.findings.runById(runId).status, "running", "the row never learned the audit was over");
+    const stored = memory.checkpoints.load(runId);
+    assert.equal(stored.resumable, true, "the last unit's checkpoint says the audit may be continued");
+    memory.store.run("UPDATE review_runs SET updated_at = ? WHERE id = ?", Date.now() - RESUME_HEARTBEAT_STALE_MS, runId);
+
+    // Every unit is reviewed and nothing is queued: on a row still running, that is the crash, and the run is written down rather than refused.
+    const after = await auditIssues({ ...f.ctx, factory: idleFactory(), options: { maxTokens: 1_000, resume: { selector: runId } } });
+    assert.equal(after.resumed, true);
+    assert.equal(after.incomplete, false);
+    assert.equal(after.units.filter((unit) => unit.state === "reviewed").length, 2);
+    assert.equal(memory.findings.runById(runId).status, "completed");
+    assert.equal(memory.checkpoints.load(runId).resumable, false, "written down, the audit is a complete one: nothing is left to continue");
+  } finally {
+    memory.findings.finishRun = finishRun;
+    f.cleanup();
+  }
 });
 
 test("audit resume: the run-end event of a resumed segment carries the run's duration, as its report does (dogfood F-296)", async () => {

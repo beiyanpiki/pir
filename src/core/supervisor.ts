@@ -956,6 +956,8 @@ function resumedAuditOptions(flags: AuditOptions, plan: ResumePlan<AuditCheckpoi
     maxVerificationsPerRound: limits.maxVerificationsPerRound,
     verifyConcurrency: limits.verifyConcurrency,
     minConfidence: limits.minConfidence,
+    // Inherited as a length and measured afresh by the new process, as a change review's is (dogfood F-350).
+    maxWallClockMs: limits.maxWallClockMs ?? undefined,
     pluginMode: flags.pluginMode ?? options.pluginMode,
     manualPlugins: flags.manualPlugins ?? options.manualPlugins,
   };
@@ -2236,7 +2238,8 @@ export async function auditIssues(deps: AuditDeps): Promise<AuditOutcome> {
         tokensSpent: budget.tokenEstimate, usageComplete: budget.usageComplete, reported: reportedCount(state),
       }));
     }
-    if (state.pending.length === 0 && queue.length === 0) {
+    // The one refusal that is none (dogfood F-343): an audit whose units are all done, on a row still `running`. Its process died after the last unit's checkpoint and before it wrote the run down; refused, the run could never be written down. The resumed segment runs no session — its loop stops at once — and the terminal path writes the run down.
+    if (state.pending.length === 0 && queue.length === 0 && resume.run.status !== "running") {
       throw new ResumeRefusedError(`run ${run.id} has nothing a resume can continue: no work unit is left to schedule and no candidate awaits verification — start a new audit`);
     }
     // One process per run: the reopen takes the row only where no live heartbeat defends it, and says so where one does.
