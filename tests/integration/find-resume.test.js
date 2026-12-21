@@ -668,6 +668,42 @@ test("resume: a process that died after its last round boundary, before it wrote
   } finally { f.cleanup(); }
 });
 
+test("resume: of two resumes that read a stopped run before either took it, the one that arrives after the other has written the run down is refused — no finding is written twice (dogfood F-425)", async () => {
+  const f = await fixture();
+  const completing = factory(async (tools) => { await record(tools, 0); await finish(tools); }, async (tools) => {
+    await submitVerdictWithEvidence(tools, { verdict: "confirmed", rationale: "The arithmetic is wrong at src/counter.ts:1" }, "src/counter.ts");
+  });
+  try {
+    // The state the test above leaves: the round boundary's checkpoint written, the row still running, the finding nowhere but in the checkpoint.
+    const memory = f.ctx.memory;
+    const finishRun = memory.findings.finishRun.bind(memory.findings);
+    memory.findings.finishRun = () => { throw new Error("process died before writing the run down"); };
+    await assert.rejects(findIssues({ ...f.ctx, factory: completing, options: { maxRounds: 3 } }), /process died before writing the run down/);
+    memory.findings.finishRun = finishRun;
+    const runId = memory.findings.latestRun("change").id;
+    memory.store.run("UPDATE review_runs SET updated_at = ? WHERE id = ?", Date.now() - RESUME_HEARTBEAT_STALE_MS, runId);
+
+    // A resume that read the run first, standing between its read and its reopen. In that window another process ran a whole segment and wrote the run down — its checkpoint, then its row — the order two processes produce (the reopen is synchronous, so the window is entered here rather than by a second process).
+    const reopen = memory.findings.reopenRun.bind(memory.findings);
+    let overtaken = false;
+    memory.findings.reopenRun = (...args) => {
+      if (overtaken) return reopen(...args);
+      overtaken = true;
+      const current = memory.checkpoints.load(runId);
+      memory.checkpoints.save(runId, { ...current.checkpoint, resumes: [...(current.checkpoint.resumes ?? []), { segment: 1 }] }, false);
+      memory.findings.finishRun(runId, { rounds: 1, candidates: 1, confirmed: 1, rejected: 0, uncertain: 0, status: "completed" });
+      return reopen(...args);
+    };
+    // The row is `completed` now — a status the liveness test never refuses — and the checkpoint is the other process's.
+    await assert.rejects(
+      findIssues({ ...f.ctx, factory: idleFactory(), options: { maxRounds: 3, resume: { selector: runId } } }),
+      refused(/was written down since it was read — another process continued it/),
+    );
+    assert.equal(memory.findings.list().length, 0, "the late resume wrote no finding row over the other's run");
+    assert.equal(memory.findings.runById(runId).status, "completed");
+  } finally { f.cleanup(); }
+});
+
 test("resume: a priority the user moved between the segments is the resumed verdict's too (dogfood F-349)", async () => {
   const f = await fixture();
   const first = factory(async (tools) => { await record(tools, 0, "P2"); await finish(tools, ["the counter's callers"]); }, async (tools) => {

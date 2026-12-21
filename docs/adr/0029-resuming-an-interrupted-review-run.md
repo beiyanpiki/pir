@@ -162,7 +162,13 @@ latest` names the project's most recent run that can be continued now: a
 over, and `--resume-force` is what lets `latest` take it. The test is
 made in the reopen's own `UPDATE` — `status != 'running' OR updated_at` no
 newer than the cutoff — so two resumes that pass the earlier read together
-still cannot both take the run. The resumed segment sends no heartbeat of
+still cannot both take the run. That test sees a live process only. A run
+the other resume has already written down is `completed`, `incomplete` or
+`failed`, which the `UPDATE` takes like any stopped run: the reopen also
+compares the checkpoint against the one the resume read, byte for byte, in
+the same immediate transaction as the `UPDATE` — every path that writes a
+run down rewrites it — and a resume that finds another text is refused as
+overtaken, `--resume-force` or not (dogfood F-425). The resumed segment sends no heartbeat of
 its own before its reopen succeeds: one sent earlier would make a dead
 process's row look live to the very resume trying to take it.
 

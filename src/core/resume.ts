@@ -70,6 +70,8 @@ export interface ResumeRequest<S extends RunCheckpoint> {
 export interface ResumePlan<S extends RunCheckpoint> {
   run: ReviewRunRow;
   checkpoint: S;
+  /** The checkpoint as stored when the plan was resolved: the reopen takes the run only while it is still exactly this (dogfood F-425). */
+  checkpointText: string;
   /** The stop policy the resumed segment runs under. */
   limits: RunLimits;
   /** The model ids the segment asks for: the request's where it named one, else the run's own. */
@@ -184,6 +186,7 @@ export async function resolveResume<S extends RunCheckpoint>(memory: Memory, req
   return {
     run,
     checkpoint,
+    checkpointText: row.text,
     limits,
     model: request.given.model ?? identity.model ?? undefined,
     verifierModel: request.given.verifierModel ?? identity.verifierModel ?? undefined,

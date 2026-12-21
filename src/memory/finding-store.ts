@@ -389,9 +389,19 @@ export class FindingStore {
    * UPDATE itself, so two resumes that pass an earlier read together still
    * cannot both take the run. `null` reopens unconditionally — the
    * caller was told the first process is gone (`--resume-force`).
+   *
+   * That test sees a live process only. A run the other resume has already
+   * written down is `completed`, `incomplete` or `failed`, and matches the
+   * UPDATE like any stopped run — so the loser of two resumes reopened a
+   * run from a snapshot older than the winner's whole segment, and wrote its
+   * findings a second time (dogfood F-425). `unchanged` closes that: called
+   * inside one immediate transaction with the UPDATE, it says whether the
+   * run is still as the caller read it (its checkpoint, byte for byte —
+   * every path that writes a run down rewrites it); when it does not, the
+   * reopen reports false and touches nothing, `--resume-force` or not.
    */
-  reopenRun(runId: string, notLiveSince: number | null = null): boolean {
-    const changed = notLiveSince === null
+  reopenRun(runId: string, notLiveSince: number | null = null, unchanged?: () => boolean): boolean {
+    const take = (): number => notLiveSince === null
       ? this.store.runCount(
         "UPDATE review_runs SET status = 'running', finished_at = NULL, notes = NULL, updated_at = ? WHERE id = ? AND project_id = ?",
         Date.now(),
@@ -405,7 +415,8 @@ export class FindingStore {
         this.projectId,
         notLiveSince,
       );
-    return changed > 0;
+    if (!unchanged) return take() > 0;
+    return this.store.transaction(() => (unchanged() ? take() : 0) > 0, { immediate: true });
   }
 
   /**

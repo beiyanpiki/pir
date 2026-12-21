@@ -200,3 +200,31 @@ test("reopenRun: a row whose heartbeat is still fresh is not taken, unless the c
     f.cleanup();
   }
 });
+
+test("reopenRun: a run written down since the caller read it is not taken from the older snapshot — the checkpoint is the proof, force or not (ADR 0029, dogfood F-425)", () => {
+  const f = open();
+  try {
+    const run = f.findings.createRun({ base: "b", head: "h" });
+    f.checkpoints.save(run.id, payload(0), true);
+    const read = f.checkpoints.load(run.id);
+    assert.equal(typeof read.text, "string", "the row carries its payload as stored");
+    const unchanged = () => f.checkpoints.isUnchanged(run.id, read.text);
+    assert.equal(f.checkpoints.isUnchanged(run.id, read.text), true, "nothing wrote the run since it was read");
+    assert.equal(f.findings.reopenRun(run.id, null, unchanged), true, "so it is taken");
+
+    // The other resume finishes its segment and writes the run down: its checkpoint first, then its row — the row's status is one the liveness test never refuses.
+    f.checkpoints.save(run.id, payload(1, { resumes: [{ segment: 2 }] }), false);
+    f.findings.finishRun(run.id, { rounds: 1, candidates: 0, confirmed: 0, rejected: 0, uncertain: 0, status: "completed" });
+    assert.equal(f.checkpoints.isUnchanged(run.id, read.text), false, "the checkpoint is another one now");
+    assert.equal(f.findings.reopenRun(run.id, null, unchanged), false, "a resume that read the run before that does not reopen it, --resume-force or not");
+    assert.equal(f.findings.runById(run.id).status, "completed", "and does not so much as touch the row");
+
+    // Read again after the other resume: the run's current state is what is taken.
+    const again = f.checkpoints.load(run.id);
+    assert.equal(f.findings.reopenRun(run.id, Date.now() - 60_000, () => f.checkpoints.isUnchanged(run.id, again.text)), true);
+    assert.equal(f.findings.runById(run.id).status, "running");
+    assert.equal(f.checkpoints.isUnchanged(run.id, again.text), true, "the reopen rewrites the row, not the checkpoint");
+  } finally {
+    f.cleanup();
+  }
+});
