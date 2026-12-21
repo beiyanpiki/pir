@@ -361,3 +361,48 @@ test("a page that folded a run's segment, back on a serve process that has since
   send(0, liveRunEnd(3));
   await expect(page.getByRole("heading", { name: "Review finished" })).toBeVisible();
 });
+
+const endedSegment = (sessionId) => [
+  liveRunStart(1),
+  { kind: "session-start", seq: 2, ts: 1, runId: liveRun, projectId: projectA, sessionId, sessionKind: "reviewer", role: "code reviewer", model: "fixture/model", round: 1, prompt: "The ended segment's reviewer." },
+  { kind: "session-block", seq: 3, ts: 1, runId: liveRun, projectId: projectA, sessionId, block: { type: "text", text: "The ended segment's last words." } },
+  { kind: "run-end", seq: 4, ts: 2, runId: liveRun, projectId: projectA, status: "incomplete", stoppedBecause: "max rounds reached (1)", durationMs: 9000, counts: { rounds: 1, candidates: 1, confirmed: 0, rejected: 0, uncertain: 0, pending: 1 }, findings: [] },
+  { kind: "ready", runId: liveRun },
+];
+
+test("the timeline of a page that folded a run's segment is the resumed segment's own once the waiting stream starts the sequence over (ADR 0029, dogfood F-400)", async ({ page }) => {
+  // The first process holds the ended segment, with a session the page folds — its transcript too — past seq 4.
+  opening = endedSegment("old-reviewer");
+  const phaseRef = { phase: "stopped" };
+  await page.route("**/api/runs/*/*", (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.split("/").length > 5) return route.fallback();
+    route.fulfill({ json: detailFor(phaseRef.phase) });
+  });
+  await page.goto(`runs/${projectA}/${liveRun}?tab=workflow`);
+  await expect(page.locator(".wf-session")).toHaveCount(1);
+  await expect(page.locator(".wf-prompt")).toContainText("The ended segment's reviewer.");
+  await expect(page.locator(".wf-thread")).toContainText("The ended segment's last words.");
+
+  // The stream drops and comes back to a restarted process, which holds nothing for the run: it answers `waiting`.
+  opening = null;
+  streams.filter((stream) => !stream.destroyed && !stream.writableEnded)[0].destroy();
+  await expect.poll(() => streams.filter((stream) => !stream.destroyed && !stream.writableEnded).length).toBe(1);
+  await expect.poll(() => streams.length).toBe(2);
+  await expect(page.getByText("No review sessions recorded for this run")).toBeVisible();
+  phaseRef.phase = "running";
+  // The resumed segment starts its own sequence — seq 1 to 5, numbers the page folded before the restart.
+  send(0, liveRunStart(1));
+  send(0, { kind: "session-start", seq: 2, ts: Date.now(), runId: liveRun, projectId: projectA, sessionId: "new-reviewer", sessionKind: "reviewer", role: "code reviewer", model: "fixture/model", round: 2, prompt: "The resumed segment's reviewer." });
+  send(0, { kind: "session-block", seq: 3, ts: Date.now(), runId: liveRun, projectId: projectA, sessionId: "new-reviewer", block: { type: "toolCall", id: "new-call", name: "read_file", arguments: { path: "web/src/App.tsx" } } });
+  send(0, { kind: "session-tool-result", seq: 4, ts: Date.now(), runId: liveRun, projectId: projectA, sessionId: "new-reviewer", toolCallId: "new-call", name: "read_file", isError: false, result: "export const app = true", truncated: false });
+  // The rail lists the session either way — a recompute over the events. Its transcript comes from the fold, which started over with the segment.
+  await expect(page.locator(".wf-prompt")).toContainText("The resumed segment's reviewer.");
+  await expect(page.locator(".wf-prompt")).not.toContainText("The ended segment's reviewer.");
+  await expect(page.locator(".wf-tool-name")).toContainText("read_file");
+  // Past the cursor the page had before, the ended segment's session does not come back either.
+  send(0, { kind: "session-end", seq: 5, ts: Date.now(), runId: liveRun, projectId: projectA, sessionId: "new-reviewer", usage: { totalTokens: 100, cost: 0.01 } });
+  await expect(page.locator(".wf-end")).toContainText("Session complete");
+  await expect(page.locator(".wf-session")).toHaveCount(1);
+  await expect(page.locator(".wf-thread")).not.toContainText("The ended segment's last words.");
+});

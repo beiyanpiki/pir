@@ -23,6 +23,14 @@ export function useLiveSessions(events: RunEvent[] | null, key: string): Derived
 
   useEffect(() => {
     if (events === null) {
+      // No events are this page's any more: the stream is waiting for the
+      // segment that resumes the run, and that segment is another process's
+      // — numbered from 1 again (dogfood F-358). The cursor and the fold
+      // start over with it: kept, every event of the new segment up to the
+      // old cursor would be dropped as already seen, its session-starts
+      // included, and the sessions of the old one would come back with the
+      // first event past it (dogfood F-400).
+      stateRef.current = { key, cursor: 0, fold: createLiveFold() };
       setSessions([]);
       return;
     }
