@@ -114,8 +114,13 @@ export function RunDetailPage() {
   // executing and went on saying it had stopped, offering Resume… for a run a
   // resume refuses as live. What the page cannot see execute, it says executes
   // elsewhere; the record is all it will get, and it goes on reading it.
+  // A segment the stream showed starting since the page's last end is on this
+  // server whatever a record from before it says: read between the row's
+  // reopening and the segment's arrival in the registry, the record carries
+  // no copy of it — and would have the page disown a stream that is live.
   const registry = detail.data?.live;
-  const elsewhere = executing && !(registry !== null && registry !== undefined && registry.end === null);
+  const liveSegment = projection.runStartedAt !== null && projection.runStartedAt > (projection.end?.ts ?? 0);
+  const elsewhere = executing && !liveSegment && !(registry !== null && registry !== undefined && registry.end === null);
   const ended = elsewhere ? null : projection.end;
   const execution = diedUnwritten
     ? "incomplete"
