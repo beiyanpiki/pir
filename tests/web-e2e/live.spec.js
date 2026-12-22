@@ -66,7 +66,7 @@ test.afterEach(async () => {
   await new Promise((resolve) => sseServer?.close(resolve) ?? resolve());
 });
 
-test("live progress recalibrates counts and keeps connection separate from execution", async ({ page }) => {
+test("live progress recalibrates counts, keeps connection separate from execution, and keeps the end it folds — a run that ends on the page is not waited for", async ({ page }) => {
   await page.goto(`runs/${projectA}/${liveRun}?tab=overview`);
   await expect(page.getByRole("heading", { name: "Review in progress" })).toBeVisible();
   await expect(page.getByText("Live", { exact: true }).first()).toBeVisible();
@@ -79,6 +79,11 @@ test("live progress recalibrates counts and keeps connection separate from execu
   send(0, { kind: "run-end", seq: 2, ts: Date.now(), runId: liveRun, projectId: projectA, status: "completed", stoppedBecause: "reviewer signaled completion", durationMs: 1000, counts: { rounds: 1, candidates: 1, confirmed: 2, rejected: 0, uncertain: 0, pending: 0 }, findings: [] });
   await expect(page.getByRole("heading", { name: "Review finished" })).toBeVisible();
   await expect(page.locator(".ant-statistic").filter({ hasText: "Confirmed" }).first()).toContainText("2");
+  // The record the page reads again still says running — the row it read before the end, older than the end it folded. That is not a run executing elsewhere: the page keeps its end, and opens no stream with the wait, whose `waiting` frame would undo it.
+  await page.waitForTimeout(1_200);
+  await expect(page.getByRole("heading", { name: "Review finished" })).toBeVisible();
+  await expect(page.locator(".ant-statistic").filter({ hasText: "Confirmed" }).first()).toContainText("2");
+  expect(streams.length).toBe(1);
 });
 
 test("a failed observation stream does not mark a running review interrupted", async ({ page }) => {

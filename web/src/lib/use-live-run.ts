@@ -192,7 +192,22 @@ export function useLiveRun(input: {
   // it watches may be continued elsewhere by then — its record says running,
   // which is no reason to wait, for a resume on this server — and a stream
   // that reconnected without the wait would be refused, and the watch with it.
-  const connection = useRunEvents(enabled ? runId : null, true, onEvent, { waitForResume: waitForResume || watchingRef.current });
+  //
+  // A record that says the run executes is news the stream has not shown only
+  // when it is newer than the end the page folded: the row was written again
+  // after that end — reopened by a resume, in another process or about to
+  // arrive here. A record no newer than the folded end is the one from before
+  // it, and says nothing: a page whose run has just ended on its own stream
+  // reads the row it read before, still `running`, and must not take the run
+  // for executing elsewhere — asked to wait on the strength of it, its stream
+  // reopened with the wait, and the `waiting` frame undid the end it had
+  // folded (the sweep's CI, on the first live browser test).
+  const current = detailRef.current;
+  const executing = current !== null && current.run.status === "running" && current.run.finishedAt === null && !isDeadProcess(current);
+  const reopenedSince = (record: RunDetail | null, state: LiveRunProjection): boolean =>
+    (record?.run.lastUpdatedAt ?? 0) > (state.end?.ts ?? Number.NEGATIVE_INFINITY);
+  const following = watchingRef.current && executing && reopenedSince(current, projection);
+  const connection = useRunEvents(enabled ? runId : null, true, onEvent, { waitForResume: waitForResume || following });
 
   useEffect(() => {
     setProjection((previous) => reduceLiveRunProjection(previous, { type: "connection", state: connection }));
@@ -218,12 +233,10 @@ export function useLiveRun(input: {
   // segment that continues the run arrives on its stream, or until the run has
   // nothing left to continue.
   const streamUp = connection === "open" || connection === "watching";
-  const current = detailRef.current;
-  const executing = current !== null && current.run.status === "running" && current.run.finishedAt === null && !isDeadProcess(current);
   const stoppedOrDead = projection.executionState !== "running" || isDeadProcess(current);
   if (streamUp && stoppedOrDead) watchingRef.current = true;
   if (!executing && current?.resume?.resumable !== true) watchingRef.current = false;
-  const waiting = streamUp && (stoppedOrDead || watchingRef.current);
+  const waiting = streamUp && (stoppedOrDead || (watchingRef.current && executing && reopenedSince(current, projection)));
   useEffect(() => {
     if (!waiting) return;
     const timer = setInterval(() => calibrate(), WATCHING_POLL_MS);
