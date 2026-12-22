@@ -2,7 +2,7 @@
 name: pir
 description: "Code review with the pir CLI: a reviewer→verifier agent loop with repository memory (SQLite) that reports only verified findings. Trigger when the user asks to review code / a diff / recent changes, find bugs introduced by a change (评审代码, 代码审查, 检查改动), gate a branch on findings, or mentions pir. Covers install (npx from GitHub), local vs remote mode, first-run config, the JSON protocol, feedback/memory commands, and troubleshooting."
 metadata:
-  version: "0.3.1"
+  version: "0.4.0"
 ---
 
 # pir — verified code review from the CLI
@@ -22,6 +22,7 @@ when reality changes.
 - Pre-merge gating: exit code `1` when findings ≥ `--fail-on P1`
 - Teaching the reviewer: "this warning is intentional" → `pir feedback`
 - Checking past findings: `pir findings list`
+- Picking up a review or an audit that stopped before it finished (`--resume`)
 
 Do **not** use for style-only linting or auto-fixing — pir does neither by
 design. The CLI itself never posts PR comments; posting Gitea review comments
@@ -139,7 +140,8 @@ pir memory refresh            # after large refactors
 
 | Command | Purpose |
 |---|---|
-| `pir find [--base B --head H --uncommitted --model M --fail-on SEV --max-findings N]` | review a range; `--model provider/model` overrides the default. `--max-findings` (default 10) caps reported findings — a ceiling, not a target |
+| `pir find [--base B --head H --uncommitted --model M --fail-on SEV --max-findings N] [--resume <id\|latest> [--resume-force]]` | review a range; `--model provider/model` overrides the default. `--max-findings` (default 10) caps reported findings — a ceiling, not a target. `--resume` continues a run that stopped incomplete |
+| `pir audit [--path P] [--resume <id\|latest> [--resume-force]]` | full-repo audit of the committed HEAD snapshot; `--resume` continues one that stopped |
 | `pir findings [list [--status s]]` / `pir findings show F-12` | stored findings |
 | `pir feedback <id> <decision> [--note …]` | decisions: `expected` `accepted-risk` `wont-fix` `false-positive` (+ `priority P0-P3`) |
 | `pir verify-fix <id>` | verifier checks a reported fix |
@@ -154,7 +156,7 @@ pir memory refresh            # after large refactors
 
 Reviews run LLM sessions and consume tokens of the configured model. `find` has no default token ceiling — rounds and `--max-findings` are what bound a run — so pass `--max-tokens N` when a run must stay inside a token budget, and don't loop `find` unattended. `--max-rounds` bounds discovery and verification rounds only: coverage passes that deliver still-unread diff hunks are scheduled separately, until the diff is covered or a budget stops them. A large change — over 48,000 diff characters, or over 24 files with at least 12,000 — is reviewed in slices instead: round 1 runs one reviewer session per slice, at most 4 at a time, each with its files' diff in its prompt, and a slice whose session fails twice leaves the run `incomplete` naming it rather than failing the review — only a round in which every slice fails fails it; `--slices off` restores one general session. Every slice records candidates for its own files, so a large change can reach `--max-findings` with candidates left pending (`incomplete`): raise it, or pass `--max-findings unlimited`, when every candidate must be verified.
 
-A `find` that stops **incomplete** — `--max-rounds` or `--max-tokens` reached, `--max-findings` reached with candidates still queued or discovery still open — is **not a clean review**: candidates stayed unverified and diff may be unread. (A capped run whose queue had already drained, whose reviewer had signaled completion and whose diff is read ends complete; nothing is left to continue.) Do not report an incomplete one as a review, and do not start a new run, which spends the rounds again: continue it with the `resume:` command the result prints (`pir find --resume <run-id> --max-rounds N`, or `--resume latest`; ADR 0029). An incomplete result that prints no command has nothing a resume picks up — a verifier error or a failed slice, with the reviewer done and the diff read — and is reported as it is. Limits are cumulative for a resumed run — raise the one that stopped it. The run's range, model, thinking level and language packs are inherited; a `--rule` or `--background` it started with is kept only as a hash, so pass the same one again — the printed command already does. A complete run whose ceiling refused the coverage pass for diff no session read prints the command too: its review stands, and the command continues it to read the rest. A refusal (exit 2) names its reason: a differing input, a limit still spent, a run with nothing left to continue, or a heartbeat under ten minutes old (`--resume-force` only when that process is known to be gone). An `audit` that stops can likewise be continued with `pir audit --resume <run-id> --max-tokens N` (ADR 0029 Part II): units already reviewed are not run again and its token ceiling is cumulative.
+A `find` that stops **incomplete** — `--max-rounds` or `--max-tokens` reached, `--max-findings` reached with candidates still queued or discovery still open — is **not a clean review**: candidates stayed unverified and diff may be unread. (A capped run whose queue had already drained, whose reviewer had signaled completion and whose diff is read ends complete; nothing is left to continue.) Do not report an incomplete one as a review, and do not start a new run, which spends the rounds again: continue it with the `resume:` command the result prints (`pir find --resume <run-id> --max-rounds N`, or `--resume latest`; ADR 0029) — in `--json` output that command is `data.resume`, `null` when nothing is left to continue, and `data.run.resumed` marks a result that continues an earlier segment. An incomplete result that prints no command has nothing a resume picks up — a verifier error or a failed slice, with the reviewer done and the diff read — and is reported as it is. Limits are cumulative for a resumed run — raise the one that stopped it. The run's range, models and limits are inherited. Its thinking level and language packs are resolved again from this shell and the checkout at head: a resume is refused when either differs from the run's. An explicit `--rule` or `--background` the run started with is kept only as a hash, so pass the same one again — the printed command already does; the repository's own rule files resolve again by themselves. A complete run whose ceiling refused the coverage pass for diff no session read prints the command too: its review stands, and the command continues it to read the rest. A refusal (exit 2) names its reason: a differing input, a limit still spent, a run with nothing left to continue, or a heartbeat under ten minutes old (`--resume-force` only when that process is known to be gone). An `audit` that stops is continued the same way, with the command its result prints — `pir audit --resume <run-id>` with the limit that stopped it raised, its tokens or `--max-findings` (ADR 0029 Part II): units already reviewed are not run again, and its limits are cumulative. Remote: the same command, forwarded as sent — the server must run a pir that knows `--resume`, and a run submitted with a one-off `--server` takes the flag again, since the printed command carries no routing.
 
 ## Troubleshooting
 
@@ -168,7 +170,7 @@ A `find` that stops **incomplete** — `--max-rounds` or `--max-tokens` reached,
 | `codegraph` warnings | harmless; file-level review without the structural index |
 | remote command times out (`UND_ERR_HEADERS_TIMEOUT`) | audits are async by default; for other long commands raise `PIR_REMOTE_TIMEOUT` (seconds, `0` = unlimited) or set `PIR_REMOTE_ASYNC=1` |
 | `stopped: max rounds reached (N)` / `review incomplete` | not a clean review: continue it with the printed `resume:` command (`pir find --resume <run-id>` with the limits it names raised) instead of rerunning from scratch; one that prints none has nothing a resume picks up — report it as incomplete |
-| `--resume` refused (exit 2) | the message names it: a differing input (pass the run's own `--model`/`--background`/`--rule`), a limit still spent (raise it above what the run already used), nothing left to continue, or a heartbeat under 10 min old — `--resume-force` only if that process is gone |
+| `--resume` refused (exit 2) | the message names it: a differing input (pass the run's own `--model`/`--background`/`--rule`, or resolve the thinking level and language packs the run started with), a limit still spent (raise it above what the run already used), nothing left to continue, or a heartbeat under 10 min old — `--resume-force` only if that process is gone |
 | "where is my audit output?" | `pir jobs list` → `pir jobs fetch <id>` (a serve restart loses pending job ids; findings persist in the project db) |
 
 Deep references: `docs/for-llm.md` (deployment + JSON contract),
