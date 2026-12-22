@@ -10,7 +10,8 @@ own durable state.
 This supersedes the no-go of [ADR 0016](0016-invocation-inputs-outputs-and-long-runs.md)
 Part II. That part's revisit condition — a user or automation request to
 continue an interrupted run — has fired, for a change review rather than an
-audit. Its protocol is kept as it was written: identity compared field by
+audit; the audit's resume follows under the same decision, as Part II
+records. Its protocol is kept as it was written: identity compared field by
 field and refused whole, limits cumulative, the wall clock restarted, an
 explicit flag and never an implicit continuation.
 
@@ -59,7 +60,8 @@ which part came from which.
 | Input | Recorded in the checkpoint | Differs at resume |
 | --- | --- | --- |
 | base, head | the resolved commits | refused |
-| model, verifier model | the spec after the flag > `PIR_MODEL` > pi settings precedence | refused |
+| model | the spec after the flag > `PIR_MODEL` > pi settings precedence | refused |
+| verifier model | `--verify-model` > `PIR_VERIFIER_MODEL`; neither named records none, and the verifier sessions then use the reviewer's model | refused — a resume naming a model for a run that recorded none names another |
 | thinking level | pi's startup setting | refused |
 | language packs | `name@version:activation` | refused |
 | project rules | the canonical hash of what applied, and whether an explicit `--rule` was among it | refused |
@@ -78,25 +80,29 @@ range and the models first: it needs nothing but the checkpoint, so a resume
 with the wrong `--head` or `--model` is refused before a change set is
 built. `compareResumeIdentity` then checks what has to be resolved to be
 known — the packs at head, the rules, the background — and this is the last
-check before the run row is touched. A resumed run inherits every input its
-flags do not name, and a flag is what asks for another — an environment
-variable is not one. `PIR_VERIFIER_MODEL` is not read on a resume: a shell
-that exports another verifier model continues the run under the run's own,
-and only `--verify-model` is refused as asking for another (dogfood
-F-363); the limits' own variables, `PIR_VERIFY_CONCURRENCY` and
-`PIR_MIN_CONFIDENCE`, are not either (dogfood F-380). The reviewer's model
-is the run's own the same way — with one case a resume cannot inherit: a
-run that has no model of its own started on the provider's default, and a
-shell that now resolves one (`PIR_MODEL`, a pi default) would run its
-next rounds on another. That resume is refused, naming the model and the
-way out, which is the shell's: unset it (dogfood F-381). So a resume
-needs no flags but the ones it raises and the
-two it cannot inherit, the project rules and the background, which the
-command it prints repeats (decision 7). An explicit `--rule` is the one
-input a resume cannot resolve again by itself — the repository's and the
-user's own rule files are found again where they were — so the identity
-records that the run was given one (`ruleFlag`), and only then does a
-resume ask for the same file again.
+check before the run row is touched. A resumed run inherits what its flags
+do not name and what can be inherited — its range, its models and its
+limits; its thinking level and its language packs are resolved again from
+the resuming shell and the checkout at head, and a resume is refused when
+they differ from the run's. A flag is what asks for another input: an
+environment variable is not one.
+`PIR_VERIFIER_MODEL` is not read on a resume, so a shell that exports
+another verifier model continues the run under the run's own, and only
+`--verify-model` is refused as asking for another (dogfood F-363); the
+limits' own variables, `PIR_VERIFY_CONCURRENCY` and `PIR_MIN_CONFIDENCE`,
+are not either (dogfood F-380). The reviewer's model is the run's own the
+same way — with one case a resume cannot inherit: a run that has no model
+of its own started on the provider's default, and a shell that now resolves
+one (`PIR_MODEL`, a pi default) would run its next rounds on another. That
+resume is refused, naming the model and the way out, which is the shell's:
+unset it (dogfood F-381). Two inputs are kept only as hashes in the
+checkpoint, never as text or a path — the user background and an explicit
+`--rule` — so a run started with either needs the same flag again with the
+same text or the same rule file, or the resume is refused. Of those, only an
+explicit `--rule` could be mistaken for one that resolves again — the
+repository's and the user's own rule files are found again where they were —
+so the identity records that the run was given one (`ruleFlag`), and only
+then does a resume ask for the same file again.
 
 **3. Limits are cumulative, and what a resume does not raise it inherits.**
 The rounds and tokens a run already spent count against the `--max-rounds` and
@@ -137,7 +143,9 @@ a resume takes is one whose process died after its last round boundary,
 before it wrote the run down: its row still says `running`, its findings
 exist nowhere but in that boundary's checkpoint, and a refusal would leave
 them there for good — the resumed segment runs no session and writes the run
-down (dogfood F-343). Diff no session has read
+down (dogfood F-343). What tells that crash is the review being over — its
+reviewer done, nothing queued — not the loop's wording of the stop, which
+at the findings cap is the cap (dogfood F-372). Diff no session has read
 is work: the loop's next step for an empty queue is a coverage pass (ADR
 0025), and a run whose ceiling refused it is written resumable and prints
 the command that raises the ceiling — the reviewer's completion outranks the
@@ -216,8 +224,8 @@ incomplete one, or a complete one with diff left unread. The loop's top-of-round
 decision moved into the function the preflight shares; what it decides for
 a run that started here did not move. `--resume` is refused with
 `--uncommitted` (a resumed run reviews the range it started with),
-`--angles` and `--slices` (they shape round 1, which is over), and
-`--preview`. Remotely it is forwarded as sent, like any flag: the server
+`--angles` and `--slices` (a resume keeps the fan-out the run started with —
+from the round-0 checkpoint it plans one itself), and `--preview`. Remotely it is forwarded as sent, like any flag: the server
 continues the run from its own project memory, which must therefore hold
 the run, and needs the same pir version to read the checkpoint.
 
@@ -234,7 +242,10 @@ keeps as a hash — for this checkout or for this server, without changing an
 endpoint's method or starting anything. Not for this server where the draft
 names a file on the operator's machine (`--rule`, `--background-file`), which
 the CLI will not forward: there the dialog offers the local command and says
-why. `resume.complete` says of a
+why. A page waiting for the resume reads the record again from time to
+time, and ignores an end older than the start the stream showed it: a run
+continued elsewhere is not watched forever, nor ended twice on the page.
+`resume.complete` says of a
 resumable run that it stands complete with diff no session read, read from
 the row's own status: a failed run without a transcript manifest reads as
 not incomplete from a page's side, and is neither complete nor a refused
@@ -333,6 +344,23 @@ segments together, as the manifest written beside it does.
 - **Refuse on a different build.** It would make every resume fail on the
   day pir is updated, for a difference that changes wording rather than
   inputs.
+
+### Revisit conditions
+
+- **A run from before checkpoints is to be continued.** The finding rows of
+  a run this record predates — and `run.json` where transcripts were on —
+  carry no carry-over, no coverage ledger and no per-role usage. Importing
+  them is a decision of its own: a resume that started from an import would
+  say so, and its token ceiling would have to be given explicitly.
+- **The web tier is asked to start a resume.** The dialog builds the
+  command and the tier stays read-only; submitting it from the page reopens
+  that boundary, together with the server's token model.
+- **A resume is refused for an input the run cannot reproduce.** The
+  identity is compared field by field and only the build is let through; a
+  refusal that names a default the provider moved, or a pack re-versioned,
+  is the case for recording more of the input, not for comparing less.
+- **If any fires:** a separate decision, keeping the checkpoint the only
+  source of a resume and one run's id one identity.
 
 ### References
 
@@ -450,6 +478,13 @@ limit, and `--max-rounds` stays refused with `--resume`.
 - A resumed unit runs on the current build's prompts and the project's
   current memory pack; the build change is reported, the inputs the report
   rests on are unchanged (ADR 0016 Part II's caveat on mutable context).
+
+### Revisit conditions
+
+- **A resumed audit refuses more than it continues.** The state mapping is
+  read off the ledger; if resumed audits keep stopping at a scope or an
+  identity refusal that selects the same work — a `--skip` spelled another
+  way is the known one — the comparison gives way before the operator does.
 
 ### References
 

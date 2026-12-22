@@ -134,21 +134,26 @@ Usage:
                       checkpoint, one whose heartbeat looks live, or one
                       that would stop at once.
                       Cannot be combined with --uncommitted, --angles or
-                      --slices — round 1 is over. Remote: forwarded as sent;
-                      the server continues the run from its own memory and
-                      needs the same pir version
+                      --slices — the run's own options. A resume reads flags
+                      only: no limit and no verifier model is taken from the
+                      environment (PIR_VERIFY_CONCURRENCY, PIR_MIN_CONFIDENCE,
+                      PIR_VERIFIER_MODEL). Remote: forwarded as sent; the
+                      server continues the run from its own memory and needs
+                      the same pir version
   --resume-force      continue a run whose heartbeat still looks live — only
                       when the process that started it is known to be gone.
                       Skips that one check and nothing else; needs --resume
   --verify-concurrency <n>
                       parallel verifier sessions during each verification
                       drain (1-8, default 1; PIR_VERIFY_CONCURRENCY env
-                      applies when the flag is absent)
+                      applies when the flag is absent, for a run that starts
+                      here — a resume reads flags only)
   --min-confidence <x>
                       bucket confirmed findings whose verifier confidence is
                       below this 0-1 threshold into a separate low-confidence
                       section (default 0 = off; PIR_MIN_CONFIDENCE env applies
-                      when the flag is absent). Bucketing only: nothing is
+                      when the flag is absent, for a run that starts here — a
+                      resume reads flags only). Bucketing only: nothing is
                       deleted or dropped from the findings list
   --fail-on <sev>     exit 1 when a finding with severity >= sev is reported
                       (P0|P1|P2|P3|none, default none)
@@ -163,7 +168,8 @@ ${MODEL_TIMEOUT_HELP}
   --verify-model <id> separate verifier model (Q5): reviewer sessions keep
                       --model, verifier sessions resolve this id
                       (<provider>/<model> or fuzzy; PIR_VERIFIER_MODEL env
-                      applies when the flag is absent). An unresolvable id is
+                      applies when the flag is absent, for a run that starts
+                      here — a resume reads flags only). An unresolvable id is
                       a hard session error, never a silent fallback
   --angles <list>     experimental (angle fan-out): round 1 fans out one specialized
                       reviewer session per angle (default off). Built-ins:
@@ -262,9 +268,12 @@ ${MODEL_TIMEOUT_HELP}
                       spent count against --max-tokens: raise the limit that
                       stopped the run; every other limit is inherited. Units
                       already reviewed are not run again; a unit interrupted
-                      mid-run, or failed with attempts left under the cap, is
-                      scheduled; a blocked unit stays blocked; pending
-                      candidates are verified, not discovered again.
+                      mid-run or failed is scheduled while its attempts are
+                      under the cap — one interrupted on its last attempt is
+                      written failed, not run again; a blocked unit stays
+                      blocked; pending candidates are verified, not discovered
+                      again. A resume reads flags only: no limit and no
+                      verifier model is taken from the environment.
                       \`latest\` is the project's most recent audit that can be
                       continued now. Refused (exit 2): a completed audit, one
                       with nothing left to run or verify, one whose heartbeat
@@ -279,17 +288,20 @@ ${MODEL_TIMEOUT_HELP}
   --verify-concurrency <n>
                       parallel verifier sessions during each verification
                       drain (1-8, default 1; PIR_VERIFY_CONCURRENCY env
-                      applies when the flag is absent)
+                      applies when the flag is absent, for a run that starts
+                      here — a resume reads flags only)
   --min-confidence <x>
                       bucket confirmed findings whose verifier confidence is
                       below this 0-1 threshold into a separate low-confidence
                       section (default 0 = off; PIR_MIN_CONFIDENCE env applies
-                      when the flag is absent). Bucketing only: nothing is
+                      when the flag is absent, for a run that starts here — a
+                      resume reads flags only). Bucketing only: nothing is
                       deleted or dropped from the findings list
   --verify-model <id> separate verifier model (Q5): reviewer sessions keep
                       --model, verifier sessions resolve this id
                       (<provider>/<model> or fuzzy; PIR_VERIFIER_MODEL env
-                      applies when the flag is absent). An unresolvable id is
+                      applies when the flag is absent, for a run that starts
+                      here — a resume reads flags only). An unresolvable id is
                       a hard session error, never a silent fallback
   --fail-on <sev>     same gate as find (P0|P1|P2|P3|none, default none)
   --format <fmt>      stdout format: text (default), json or sarif (SARIF 2.1.0
@@ -1181,8 +1193,8 @@ export function maxTokensFlag(flags: Map<string, string | boolean>): number | nu
  * `--resume <run-id|latest>` with `--resume-force` (ADR 0029 Part I): the
  * stopped change review `find` continues instead of starting one. Only what
  * cannot shape a continued run is refused here — `--uncommitted` has its own
- * range, and `--angles`/`--slices` shape round 1, which is over by the time
- * a run can be resumed. Whether the run may be continued at all — its
+ * range, and `--angles`/`--slices` are the run's own: a resume keeps the
+ * options the run started with. Whether the run may be continued at all — its
  * inputs, its heartbeat, whether anything is left to do — is decided by the
  * supervisor before any session exists, and reported as a usage error too.
  */
@@ -1198,7 +1210,7 @@ export function resumeFlag(flags: Map<string, string | boolean>): { selector: st
     throw new UsageError("invalid --resume: a run id or `latest` is required");
   }
   if (flags.has("--angles") || flags.has("--slices")) {
-    throw new UsageError("--resume continues past round 1, the only round --angles and --slices shape — remove them");
+    throw new UsageError("--resume continues a run with the options it started with, and --angles and --slices are among them — remove them");
   }
   return { selector: raw.trim(), force: flags.get("--resume-force") === true };
 }

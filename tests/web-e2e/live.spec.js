@@ -66,7 +66,7 @@ test.afterEach(async () => {
   await new Promise((resolve) => sseServer?.close(resolve) ?? resolve());
 });
 
-test("live progress recalibrates counts and keeps connection separate from execution", async ({ page }) => {
+test("live progress recalibrates counts, keeps connection separate from execution, and keeps the end it folds — a run that ends on the page is not waited for", async ({ page }) => {
   await page.goto(`runs/${projectA}/${liveRun}?tab=overview`);
   await expect(page.getByRole("heading", { name: "Review in progress" })).toBeVisible();
   await expect(page.getByText("Live", { exact: true }).first()).toBeVisible();
@@ -79,6 +79,11 @@ test("live progress recalibrates counts and keeps connection separate from execu
   send(0, { kind: "run-end", seq: 2, ts: Date.now(), runId: liveRun, projectId: projectA, status: "completed", stoppedBecause: "reviewer signaled completion", durationMs: 1000, counts: { rounds: 1, candidates: 1, confirmed: 2, rejected: 0, uncertain: 0, pending: 0 }, findings: [] });
   await expect(page.getByRole("heading", { name: "Review finished" })).toBeVisible();
   await expect(page.locator(".ant-statistic").filter({ hasText: "Confirmed" }).first()).toContainText("2");
+  // The record the page reads again still says running — the row it read before the end, older than the end it folded. That is not a run executing elsewhere: the page keeps its end, and opens no stream with the wait, whose `waiting` frame would undo it.
+  await page.waitForTimeout(1_200);
+  await expect(page.getByRole("heading", { name: "Review finished" })).toBeVisible();
+  await expect(page.locator(".ant-statistic").filter({ hasText: "Confirmed" }).first()).toContainText("2");
+  expect(streams.length).toBe(1);
 });
 
 test("a failed observation stream does not mark a running review interrupted", async ({ page }) => {
@@ -225,6 +230,14 @@ function detailFor(phase) {
   if (phase === "running") {
     return { ...base, run: { ...base.run, status: "running", finishedAt: null, durationMs: null, lastUpdatedAt: 20000 }, resume: { ...stoppedStanding, resumable: false, looksLive: true }, live: { runId: liveRun, projectId: projectA, mode: "change", base: "c".repeat(40), head: "d".repeat(40), model: null, startedAt: 1, lastEventAt: 20000, sessions: [], events: [], end: null } };
   }
+  if (phase === "reopening") {
+    // The dialog's `--server` command has reopened the row; the segment that continues the run has not reached this server's registry yet.
+    return { ...base, run: { ...base.run, status: "running", incomplete: false, stoppedBecause: null, finishedAt: null, durationMs: null, lastUpdatedAt: 19000 }, resume: { ...stoppedStanding, stoppedBecause: null, looksLive: true } };
+  }
+  if (phase === "elsewhere") {
+    // Continued from a terminal: the row runs again with a fresh heartbeat, and this server holds nothing of the segment — only the record tells the page.
+    return { ...base, run: { ...base.run, status: "running", incomplete: false, stoppedBecause: null, finishedAt: null, durationMs: null, lastUpdatedAt: 20000 }, resume: { ...stoppedStanding, stoppedBecause: null, looksLive: true } };
+  }
   if (phase === "completed") {
     return { ...base, run: { ...base.run, status: "completed", incomplete: false, stoppedBecause: "reviewer signaled completion", finishedAt: 21000, lastUpdatedAt: 21000, durationMs: 12000, runVerdict: "correct", rounds: 2, confirmed: 1 }, resume: { ...stoppedStanding, resumable: false, reason: "the run is complete — there is nothing to continue", stoppedBecause: "reviewer signaled completion", pendingCandidates: 0, suggested: {} } };
   }
@@ -321,6 +334,30 @@ test("a page watching a stopped run whose stream drops before the resume began f
   await expect(page.getByRole("heading", { name: "Review finished" })).toBeVisible();
   await expect(page.locator(".ant-statistic").filter({ hasText: "Confirmed" }).first()).toContainText("1");
   await expect(page.getByText("Watching for a resume")).toHaveCount(0);
+});
+
+test("a page that read the reopened row before its segment reached this server goes live when the segment arrives: the record from before says nothing (dogfood F-499)", async ({ page }) => {
+  const phaseRef = { phase: "stopped" };
+  await page.route("**/api/runs/*/*", (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.split("/").length > 5) return route.fallback();
+    route.fulfill({ json: detailFor(phaseRef.phase) });
+  });
+  await page.goto(`runs/${projectA}/${liveRun}?tab=overview`);
+  await expect(page.getByText("This page is watching for it")).toBeVisible();
+  // The dialog's `--server` command reopens the row, and a read of the record lands in the moment before the segment's start reaches this server's registry: the record says running and carries no copy of the segment.
+  phaseRef.phase = "reopening";
+  const read = page.waitForResponse((response) => new URL(response.url()).pathname === `/api/runs/${projectA}/${liveRun}`);
+  await page.getByRole("button", { name: "Refresh run" }).click();
+  await read;
+  await expect(page.getByRole("heading", { name: "Review in progress" })).toBeVisible();
+  await expect(page.getByText("Live unavailable")).toBeVisible();
+  // The segment arrives on the page's own stream: the page is live, whatever the record from before said.
+  send(0, liveRunStart(1));
+  send(0, { kind: "progress", seq: 2, ts: Date.now(), runId: liveRun, projectId: projectA, phase: "verify", round: 2, message: "Verifying F-102", roundInfo: { round: 2, candidates: 0, fresh: 0, confirmed: 0, rejected: 0, uncertain: 1, pending: 0, summary: "Verifying", reviewerRan: false } });
+  await expect(page.getByRole("heading", { name: "In progress · verify" })).toBeVisible();
+  await expect(page.getByText("Live", { exact: true }).first()).toBeVisible();
+  await expect(page.getByText("Live observation is not connected")).toHaveCount(0);
 });
 
 test("a run still executing elsewhere is not said to be watched: its stream is not asked to wait for a resume (dogfood F-330)", async ({ page }) => {
@@ -433,6 +470,34 @@ test("a run whose process died is watched like a stopped one, and follows the se
   await resumeAndFollow(page, phaseRef, 1);
 });
 
+test("a page watching a run whose process died reads its record again too — read executing again in another process, then finished there, it follows the run to its end (dogfood F-459, F-490)", async ({ page }) => {
+  await page.clock.install();
+  const phaseRef = { phase: "stopped" };
+  await page.route("**/api/runs/*/*", (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.split("/").length > 5) return route.fallback();
+    // Killed mid-round, as the F-401 test's run: the row still says running, and the page reads it as one to resume and to watch.
+    const stopped = detailFor("stopped");
+    route.fulfill({ json: phaseRef.phase === "stopped"
+      ? { ...stopped, run: { ...stopped.run, status: "running", incomplete: false, stoppedBecause: null, finishedAt: null, durationMs: null }, resume: { ...stoppedStanding, stoppedBecause: null } }
+      : detailFor(phaseRef.phase) });
+  });
+  await page.goto(`runs/${projectA}/${liveRun}?tab=overview`);
+  await expect(page.getByRole("heading", { name: "Review incomplete" })).toBeVisible();
+  await expect(page.getByText("Watching for a resume")).toBeVisible();
+  // Continued from a terminal, as the dialog's "In this checkout" command does: the row runs again with a fresh heartbeat, and the page reads it as executing — nothing of that segment reaches the waiting stream.
+  phaseRef.phase = "elsewhere";
+  await page.clock.runFor(31_000);
+  await expect(page.getByRole("heading", { name: "Review in progress" })).toBeVisible();
+  await expect(page.getByText("Watching for a resume")).toHaveCount(0);
+  // The watch outlives the facts that started it (dogfood F-490): the page keeps reading the record, and the run's end, reached elsewhere, reaches the page.
+  phaseRef.phase = "completed";
+  await page.clock.runFor(31_000);
+  await expect(page.getByRole("heading", { name: "Review finished" })).toBeVisible();
+  await expect(page.getByText("Watching for a resume")).toHaveCount(0);
+  await expect(page.getByText("This review stopped before completion")).toHaveCount(0);
+});
+
 test("a page opened while the run executed elsewhere — answered `unavailable`, having asked to wait for nothing — watches once it reads that the run stopped: its stream is opened again for the wait (dogfood F-436, F-437)", async ({ page }) => {
   // As pir serve answers a stream that asks for no wait on a run it does not hold: `unavailable`, and the stream ends.
   await page.route("**/api/events?*", (route) => {
@@ -459,7 +524,9 @@ test("a page opened while the run executed elsewhere — answered `unavailable`,
   await expect(page.getByText("This page is watching for it")).toBeVisible();
 });
 
-test("a page that watched a stopped run, then read it executing elsewhere and lost its stream, watches again once it reads that the run stopped: every turn to waiting reopens the stream, not the first alone (dogfood F-464)", async ({ page }) => {
+test("a page that watched a stopped run, then read it executing elsewhere and lost its stream, keeps following it: the reconnection asks to wait as well — only the record will say what becomes of the run (dogfood F-490)", async ({ page }) => {
+  await page.clock.install();
+
   // As pir serve answers a stream that asks for no wait on a run it does not hold: `unavailable`, and the stream ends.
   await page.route("**/api/events?*", (route) => {
     if (new URL(route.request().url()).searchParams.get("waitForResume") === "1") return route.fallback();
@@ -469,8 +536,8 @@ test("a page that watched a stopped run, then read it executing elsewhere and lo
   await page.route("**/api/runs/*/*", (route) => {
     const url = new URL(route.request().url());
     if (url.pathname.split("/").length > 5) return route.fallback();
-    // Stopped, with work to continue; then executing in a terminal, its heartbeat fresh; then stopped again.
-    route.fulfill({ json: phaseRef.phase === "running" ? { ...liveDetail, resume: { ...stoppedStanding, looksLive: true } } : detailFor("stopped") });
+    // Stopped, with work to continue; then executing in a terminal, its heartbeat fresh — this server holds nothing of it; then stopped again.
+    route.fulfill({ json: phaseRef.phase === "running" ? { ...liveDetail, live: null, resume: { ...stoppedStanding, looksLive: true } } : detailFor("stopped") });
   });
   const eventRequests = [];
   page.on("request", (request) => { const url = new URL(request.url()); if (url.pathname === "/api/events") eventRequests.push(url.search); });
@@ -482,20 +549,55 @@ test("a page that watched a stopped run, then read it executing elsewhere and lo
   await page.goto(`runs/${projectA}/${liveRun}?tab=overview`);
   await expect(page.getByText("This page is watching for it")).toBeVisible();
 
-  // The run is continued from a terminal: the page reads it executing elsewhere, and its wait is over.
+  // The run is continued from a terminal, and the page reads it executing elsewhere: it says so. Its watch is not over — nothing of that segment reaches this server.
   phaseRef.phase = "running";
   await refresh();
-  // The stream drops; the reconnection asks for no wait now, and is answered `unavailable`, which ends it for good.
-  streams.filter((stream) => !stream.destroyed && !stream.writableEnded)[0].destroy();
-  await expect.poll(() => eventRequests.some((search) => !search.includes("waitForResume=1"))).toBe(true);
+  await expect(page.getByRole("heading", { name: "Review in progress" })).toBeVisible();
   await expect(page.getByText("Live unavailable")).toBeVisible();
+  // The stream drops. A reconnection that asked for no wait would be answered `unavailable`, which ends it for good — and the watch with it: the page would never read that the run stopped again. It asks to wait, and is answered `waiting`.
+  streams.filter((stream) => !stream.destroyed && !stream.writableEnded)[0].destroy();
+  await expect.poll(() => eventRequests.filter((search) => search.includes("waitForResume=1")).length).toBe(2);
+  // The waiting frame starts the page's sequence over on the record, which says the run is executing: the page says so still, and that it is not connected to it.
+  await expect(page.getByRole("heading", { name: "Review in progress" })).toBeVisible();
+  await expect(page.getByText("Live observation is not connected")).toBeVisible();
+  await expect(page.getByText("This page is watching for it")).toHaveCount(0);
 
-  // The run stops again: the page reads it, and asks to wait — a second time.
+  // The run stops again: the page's own poll reads it, and it is watching already — it never asked for a stream that could not wait.
   phaseRef.phase = "stopped";
-  await refresh();
+  await page.clock.runFor(31_000);
+  await expect(page.getByRole("heading", { name: "Review incomplete" })).toBeVisible();
   await expect(page.getByText("This page is watching for it")).toBeVisible();
-  await expect(page.getByText("Live unavailable")).toHaveCount(0);
-  expect(eventRequests.filter((search) => search.includes("waitForResume=1")).length).toBe(2);
+  expect(eventRequests.some((search) => !search.includes("waitForResume=1"))).toBe(false);
+});
+
+test("a page whose run was continued on its server, and stopped again with work left, asks to wait again: every turn to waiting reopens the stream, not the first alone (dogfood F-464)", async ({ page }) => {
+  const phaseRef = { phase: "stopped" };
+  await page.route("**/api/runs/*/*", (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.split("/").length > 5) return route.fallback();
+    route.fulfill({ json: detailFor(phaseRef.phase) });
+  });
+  const eventRequests = [];
+  page.on("request", (request) => { const url = new URL(request.url()); if (url.pathname === "/api/events") eventRequests.push(url.search); });
+  const recordRead = () => page.waitForResponse((response) => new URL(response.url()).pathname === `/api/runs/${projectA}/${liveRun}`);
+  await page.goto(`runs/${projectA}/${liveRun}?tab=overview`);
+  await expect(page.getByText("This page is watching for it")).toBeVisible();
+  expect(eventRequests.filter((search) => search.includes("waitForResume=1")).length).toBe(1);
+
+  // The dialog's `--server` command continues the run here: the segment arrives on the page's own stream, and the page is live. Its record, read again at the round's end, says running — nothing to wait for now.
+  phaseRef.phase = "running";
+  send(0, liveRunStart(1));
+  const read = recordRead();
+  send(0, { kind: "progress", seq: 2, ts: Date.now(), runId: liveRun, projectId: projectA, phase: "round-end", round: 2, message: "Round 2", roundInfo: { round: 2, candidates: 0, fresh: 0, confirmed: 0, rejected: 0, uncertain: 1, pending: 0, summary: "Verifying", reviewerRan: false } });
+  await expect(page.getByRole("heading", { name: "In progress · round-end" })).toBeVisible();
+  await read;
+
+  // It stops again before completion: the page asks to wait — a second time — and its stream is opened again for the wait.
+  phaseRef.phase = "stopped";
+  send(0, { ...liveRunEnd(3), status: "incomplete", stoppedBecause: "max rounds reached (2)", counts: { rounds: 2, candidates: 1, confirmed: 0, rejected: 0, uncertain: 1, pending: 0 } });
+  await expect.poll(() => eventRequests.filter((search) => search.includes("waitForResume=1")).length).toBe(2);
+  await expect(page.getByRole("heading", { name: "Review incomplete" })).toBeVisible();
+  await expect(page.getByText("This page is watching for it")).toBeVisible();
 });
 
 test("a page that folded a run's segment, back on a serve process that has since restarted and already runs the segment that continues the run, follows it: a run-start newer than the folded end starts the sequence over (ADR 0029, dogfood F-466)", async ({ page }) => {
@@ -561,3 +663,50 @@ test("a page that folded a run's segment follows the segment that continues it i
   send(0, { kind: "session-end", seq: 9, ts: Date.now(), runId: liveRun, projectId: projectA, sessionId: shared, usage: { totalTokens: 100, cost: 0.01 } });
   await expect(page.locator(".wf-end")).toContainText("Session complete");
 });
+
+test("a page waiting for a resume reads the run's record again while it waits — read executing again in another process, it says so and stops offering Resume…; finished there, it is not watched forever (dogfood F-361, F-499)", async ({ page }) => {
+  await page.clock.install();
+  const phaseRef = { phase: "stopped" };
+  await stoppedRunPage(page, phaseRef);
+  // The run is continued from a terminal — the dialog's "In this checkout" command. Half a minute of the page's time passes, and its poll reads the row running again, its heartbeat fresh, while this server holds nothing of the segment: the stream stays waiting.
+  phaseRef.phase = "elsewhere";
+  await page.clock.runFor(31_000);
+  await expect(page.getByRole("heading", { name: "Review in progress" })).toBeVisible();
+  await expect(page.getByText("Live unavailable")).toBeVisible();
+  await expect(page.getByText("Live observation is not connected")).toBeVisible();
+  // Not a run to continue — a resume would be refused as live — and not one the page is watching for.
+  await expect(page.getByRole("button", { name: "Resume…" })).toHaveCount(0);
+  await expect(page.getByText("This review stopped before completion")).toHaveCount(0);
+  await expect(page.getByText("Watching for a resume")).toHaveCount(0);
+  await expect(page.getByText("This page is watching for it")).toHaveCount(0);
+  // It finishes there: nothing reaches the waiting stream; the next poll reads it.
+  phaseRef.phase = "completed";
+  await page.clock.runFor(31_000);
+  await expect(page.getByRole("heading", { name: "Review finished" })).toBeVisible();
+  await expect(page.getByText("Watching for a resume")).toHaveCount(0);
+  await expect(page.getByText("This page is watching for it")).toHaveCount(0);
+});
+
+test("a page that watches a stopped run through the replay of its ended segment — the server still holds it, within its grace — reads the record again too (dogfood F-432)", async ({ page }) => {
+  await page.clock.install();
+  // Inside the registry's grace the server answers the waiting request with the ended segment and `ready`, not `waiting`: the stream is open, and the page is watching all the same.
+  opening = [
+    liveRunStart(1),
+    { kind: "progress", seq: 2, ts: 1, runId: liveRun, projectId: projectA, phase: "round-end", round: 1, message: "round 1", roundInfo: roundOne },
+    { kind: "run-end", seq: 3, ts: 2, runId: liveRun, projectId: projectA, status: "incomplete", stoppedBecause: "max rounds reached (1)", durationMs: 9000, counts: { rounds: 1, candidates: 1, confirmed: 0, rejected: 0, uncertain: 0, pending: 1 }, findings: [] },
+    { kind: "ready", runId: liveRun },
+  ];
+  const phaseRef = { phase: "stopped" };
+  await stoppedRunPage(page, phaseRef);
+  await expect(page.getByText("Live", { exact: true })).toHaveCount(0);
+  // The replay scheduled one read of the record — a `run-end` does. It fires within the first second and lands here,
+  // before the run moves on: left pending, it would reload the record inside the half minute below, and the page
+  // could read the end from it with the poll never run (dogfood F-449).
+  await page.clock.runFor(2_000);
+  await page.waitForTimeout(300);
+  phaseRef.phase = "completed";
+  await page.clock.runFor(31_000);
+  await expect(page.getByRole("heading", { name: "Review finished" })).toBeVisible();
+  await expect(page.getByText("Watching for a resume")).toHaveCount(0);
+});
+

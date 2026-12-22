@@ -338,25 +338,27 @@ test("resume: the run's inputs are the run's own — another range, model, pack 
 });
 
 test("resume: a process that died mid-round is told from a live one by the heartbeat, and the run continues from its last round boundary", async () => {
+  // The fixture and the second context are cleaned up from the first await on, whether an early assertion fails or not (dogfood F-391).
   const f = await fixture();
-  let round = 0;
-  const dying = factory(async (tools) => {
-    round += 1;
-    if (round === 1) {
-      await record(tools, 0);
-      await finish(tools, ["the counter's callers"]);
-      return;
-    }
-    // Round 2's reviewer: the process dies here. Closing the database is the nearest an in-process test comes to a crash — nothing after this lands, not the round and not the run's end.
-    f.ctx.memory.close();
-    throw new Error("process died");
-  }, reject);
-  await assert.rejects(findIssues({ ...f.ctx, factory: dying, options: { maxRounds: 4 } }));
-  assert.equal(round, 2);
-
-  // A new process opens the same project memory.
-  const again = await createAppContext(f.repo.dir, { noSyncIndex: true, dbPath: f.dbPath });
+  let again = null;
   try {
+    let round = 0;
+    const dying = factory(async (tools) => {
+      round += 1;
+      if (round === 1) {
+        await record(tools, 0);
+        await finish(tools, ["the counter's callers"]);
+        return;
+      }
+      // Round 2's reviewer: the process dies here. Closing the database is the nearest an in-process test comes to a crash — nothing after this lands, not the round and not the run's end.
+      f.ctx.memory.close();
+      throw new Error("process died");
+    }, reject);
+    await assert.rejects(findIssues({ ...f.ctx, factory: dying, options: { maxRounds: 4 } }));
+    assert.equal(round, 2);
+
+    // A new process opens the same project memory.
+    again = await createAppContext(f.repo.dir, { noSyncIndex: true, dbPath: f.dbPath });
     const runId = again.memory.findings.latestRun("change").id;
     assert.equal(again.memory.findings.runById(runId).status, "running", "the row never learned that its process was gone");
     const stored = again.memory.checkpoints.load(runId);
@@ -384,7 +386,7 @@ test("resume: a process that died mid-round is told from a live one by the heart
     assert.equal(after.estimatedTokens, 3 * USAGE.totalTokens, "the two sessions the boundary recorded, and the one session after it");
     assert.equal(again.memory.findings.runById(runId).status, "completed");
   } finally {
-    try { again.memory.close(); } catch { /* already closed by the test */ }
+    try { again?.memory.close(); } catch { /* already closed by the test */ }
     f.cleanup();
   }
 
@@ -446,6 +448,7 @@ test("resume latest: a run still being executed, and one whose reviewer signaled
 });
 
 test("resume: a process that died during round 1 continues from the checkpoint written before it (dogfood F-266)", async () => {
+  // The fixture and the second context are cleaned up from the first await on, as the mid-round test's are (dogfood F-446).
   const f = await fixture();
   let first = true;
   const dying = factory(async (tools) => {
@@ -457,9 +460,10 @@ test("resume: a process that died during round 1 continues from the checkpoint w
     }
     await finish(tools);
   }, reject);
-  await assert.rejects(findIssues({ ...f.ctx, factory: dying, options: { maxRounds: 3 } }));
-  const again = await createAppContext(f.repo.dir, { noSyncIndex: true, dbPath: f.dbPath });
+  let again = null;
   try {
+    await assert.rejects(findIssues({ ...f.ctx, factory: dying, options: { maxRounds: 3 } }));
+    again = await createAppContext(f.repo.dir, { noSyncIndex: true, dbPath: f.dbPath });
     const runId = again.memory.findings.latestRun("change").id;
     const stored = again.memory.checkpoints.load(runId);
     assert.ok(stored, "a checkpoint exists although no round finished");
@@ -473,7 +477,7 @@ test("resume: a process that died during round 1 continues from the checkpoint w
     assert.deepEqual(after.rounds.map((round) => round.round), [1], "round 1 ran again, from the start");
     assert.equal(after.incomplete, false);
   } finally {
-    try { again.memory.close(); } catch { /* already closed by the test */ }
+    try { again?.memory.close(); } catch { /* already closed by the test */ }
     f.cleanup();
   }
 });
@@ -512,6 +516,84 @@ test("resume: a queued candidate the user decided between two segments is not ve
     assert.equal(after.runVerdict, "correct", "the run's verdict reads what its rows show: nothing confirmed, nothing queued");
     assert.equal(after.incomplete, false);
   } finally { f.cleanup(); }
+});
+
+test("resume: a queued candidate the user decided against keeps its id in the transcript of the segment that recorded it — the resumed segment's remap over the same round does not drop it (dogfood F-322)", async () => {
+  const f = await fixture();
+  // Round 1 records two candidates and asks for another round: one verification a round confirms the first, and the round limit stops the run with the second queued.
+  const first = factory(async (tools) => { await record(tools, 0); await record(tools, 1); await finish(tools, ["the counter's callers"]); }, async (tools) => {
+    await submitVerdictWithEvidence(tools, { verdict: "confirmed", rationale: "The arithmetic is wrong at src/counter.ts:1" }, "src/counter.ts");
+  });
+  const second = factory(async (tools) => { await finish(tools); }, reject);
+  // A transcript's id map is kept only when transcripts are — whatever the shell that runs the tests says.
+  const savedTranscripts = process.env.PIR_TRANSCRIPTS;
+  process.env.PIR_TRANSCRIPTS = "1";
+  try {
+    const before = await findIssues({ ...f.ctx, factory: first, options: { maxRounds: 1, maxVerificationsPerRound: 1 } });
+    assert.equal(before.stoppedBecause, "max rounds reached (1)");
+    assert.equal(before.findings.length, 1, "one candidate verified");
+    const confirmedId = before.findings[0].displayId;
+    assert.equal(before.pendingCandidates, 1);
+    const queued = f.ctx.memory.findings.list({ status: "candidate" })[0];
+    assert.ok(queued, "the other is queued, its row written as a candidate");
+    const roundOneRef = (runId) => f.ctx.memory.checkpoints.load(runId).checkpoint.sessions.find((session) => session.sessionKind === "reviewer" && session.round === 1);
+    const mappedTo = (runId) => (roundOneRef(runId)?.findingIdMap ?? []).map((entry) => entry.to);
+    assert.ok(roundOneRef(before.runId), "the round's reviewer session is among the run's");
+    assert.deepEqual(new Set(mappedTo(before.runId)), new Set([confirmedId, queued.displayId]), "and its transcript maps an id to each candidate it recorded");
+    // Between the segments the user decides the queued candidate is expected (`pir feedback F-N expected`); its row is the record of that.
+    f.ctx.memory.findings.updateStatus(queued.id, "expected");
+
+    const after = await findIssues({ ...f.ctx, factory: second, options: { maxRounds: 2, resume: { selector: before.runId } } });
+    assert.equal(after.resumed, true);
+    assert.equal(after.findings.some((finding) => finding.id === queued.id), false, "the report leaves the decided candidate out");
+    // The resumed segment writes the run down again, and remaps the round's transcript over the findings it still reports — the confirmed one. The session's map keeps the decided candidate's id.
+    assert.deepEqual(new Set(mappedTo(after.runId)), new Set([confirmedId, queued.displayId]), `the first segment's transcript still maps an id to ${queued.displayId}`);
+  } finally {
+    if (savedTranscripts === undefined) delete process.env.PIR_TRANSCRIPTS; else process.env.PIR_TRANSCRIPTS = savedTranscripts;
+    f.cleanup();
+  }
+});
+
+test("resume: a candidate the user decided against keeps its id through a second resume too — the decided travel in the checkpoint, or the segment after the one that dropped them remaps the old transcripts without them (dogfood F-469)", async () => {
+  const f = await fixture();
+  // As the F-322 test's run, and then a third segment: the second asks for another round and stops at its cap again.
+  const confirmFirst = async (tools) => {
+    await submitVerdictWithEvidence(tools, { verdict: "confirmed", rationale: "The arithmetic is wrong at src/counter.ts:1" }, "src/counter.ts");
+  };
+  const first = factory(async (tools) => { await record(tools, 0); await record(tools, 1); await finish(tools, ["the counter's callers"]); }, confirmFirst);
+  const second = factory(async (tools) => { await finish(tools, ["the counter's callers"]); }, reject);
+  const third = factory(async (tools) => { await finish(tools); }, reject);
+  const savedTranscripts = process.env.PIR_TRANSCRIPTS;
+  process.env.PIR_TRANSCRIPTS = "1";
+  try {
+    const before = await findIssues({ ...f.ctx, factory: first, options: { maxRounds: 1, maxVerificationsPerRound: 1 } });
+    const confirmedId = before.findings[0].displayId;
+    const queued = f.ctx.memory.findings.list({ status: "candidate" })[0];
+    f.ctx.memory.findings.updateStatus(queued.id, "expected");
+    // The checkpoint keeps the candidate under its runtime id, the collector's; the row has the report's.
+    const carriedState = f.ctx.memory.checkpoints.load(before.runId).checkpoint.loop;
+    const queuedPlace = carriedState.pending.find((ref) => ref.rowId === queued.id);
+    const runtimeId = queuedPlace ? carriedState.known[queuedPlace.index]?.displayId : undefined;
+    assert.ok(runtimeId, "the queued candidate is in the checkpoint, with its row");
+    const mappedTo = (runId) => (f.ctx.memory.checkpoints.load(runId).checkpoint.sessions.find((session) => session.sessionKind === "reviewer" && session.round === 1)?.findingIdMap ?? []).map((entry) => entry.to);
+
+    const middle = await findIssues({ ...f.ctx, factory: second, options: { maxRounds: 2, resume: { selector: before.runId } } });
+    assert.equal(middle.resumed, true);
+    assert.equal(middle.stoppedBecause, "max rounds reached (2)", "the second segment stops at its cap, with discovery still open");
+    assert.equal(middle.incomplete, true);
+    // The queue it hands on has no place for the decided candidate; the checkpoint keeps it beside the queue.
+    const carried = f.ctx.memory.checkpoints.load(before.runId).checkpoint.loop.decided ?? [];
+    assert.deepEqual(carried.map((candidate) => candidate.displayId), [runtimeId]);
+
+    const after = await findIssues({ ...f.ctx, factory: third, options: { maxRounds: 3, resume: { selector: before.runId } } });
+    assert.equal(after.resumed, true);
+    assert.equal(after.incomplete, false);
+    assert.equal(after.findings.some((finding) => finding.id === queued.id), false, "the report still leaves the decided candidate out");
+    assert.deepEqual(new Set(mappedTo(after.runId)), new Set([confirmedId, queued.displayId]), `the first segment's transcript still maps an id to ${queued.displayId} once a third segment has written the run down`);
+  } finally {
+    if (savedTranscripts === undefined) delete process.env.PIR_TRANSCRIPTS; else process.env.PIR_TRANSCRIPTS = savedTranscripts;
+    f.cleanup();
+  }
 });
 
 test("resume: a queued candidate the user confirmed between two segments is the report's as confirmed, and is not verified again (dogfood F-314)", async () => {
@@ -751,6 +833,35 @@ test("resume: a priority the user moved on a candidate still queued is the one i
   } finally { f.cleanup(); }
 });
 
+test("resume: a review its reviewer completed at its findings cap, on a row still running, is written down by the resume as well — the cap is how the loop words a complete review, not work left (dogfood F-372)", async () => {
+  const f = await fixture();
+  const completing = factory(async (tools) => { await record(tools, 0); await finish(tools); }, async (tools) => {
+    await submitVerdictWithEvidence(tools, { verdict: "confirmed", rationale: "The arithmetic is wrong at src/counter.ts:1" }, "src/counter.ts");
+  });
+  try {
+    // One finding confirmed under a cap of one, and a reviewer asking for no more rounds: the loop stops at the cap, checked as it always is before completion — and the process dies before the run is written down.
+    const memory = f.ctx.memory;
+    const finishRun = memory.findings.finishRun.bind(memory.findings);
+    memory.findings.finishRun = () => { throw new Error("process died before writing the run down"); };
+    await assert.rejects(findIssues({ ...f.ctx, factory: completing, options: { maxFindings: 1 } }), /process died before writing the run down/);
+    memory.findings.finishRun = finishRun;
+    const runId = memory.findings.latestRun("change").id;
+    assert.equal(memory.findings.runById(runId).status, "running");
+    memory.store.run("UPDATE review_runs SET updated_at = ? WHERE id = ?", Date.now() - RESUME_HEARTBEAT_STALE_MS, runId);
+
+    // Nothing is queued and the reviewer is done: there is no cap to raise and no work a raise would let in. The resume writes the run down, under the cap the run started with.
+    const idle = idleFactory();
+    const after = await findIssues({ ...f.ctx, factory: idle, options: { maxFindings: 1, resume: { selector: runId } } });
+    assert.equal(idle.sessions.length, 0);
+    assert.equal(after.resumed, true);
+    assert.equal(after.stoppedBecause, "max findings reached (1)", "written as the run would have written itself down");
+    assert.equal(after.incomplete, false);
+    assert.deepEqual(after.findings.map((finding) => finding.status), ["confirmed"]);
+    assert.equal(after.runVerdict, "incorrect");
+    assert.equal(memory.findings.runById(runId).status, "completed");
+    assert.equal(memory.checkpoints.load(runId).resumable, false);
+  } finally { f.cleanup(); }
+});
 
 test("resume: a run that stopped at its findings cap with nothing a resume picks up is not resumable (dogfood F-269)", async () => {
   const f = await fixture();
@@ -854,39 +965,40 @@ const sliceReviewer = async (tools, prompt) => {
 test("resume: a run continued from its round-0 checkpoint fans round 1 out over slices as a new run does (dogfood F-302)", async () => {
   const repo = sliceRepo();
   const dbPath = path.join(repo.dir, "memory.sqlite");
-  const ctx = await createAppContext(repo.dir, { noSyncIndex: true, dbPath });
-  let died = false;
-  const dying = factory(async (tools, prompt) => {
-    if (!died) {
-      // The first slice's session: the process dies inside round 1, before any slice is done.
-      died = true;
-      ctx.memory.close();
-      throw new Error("process died");
-    }
-    await sliceReviewer(tools, prompt);
-  }, reject, false);
+  let ctx = null;
   try {
+    ctx = await createAppContext(repo.dir, { noSyncIndex: true, dbPath });
+    let died = false;
+    const dying = factory(async (tools, prompt) => {
+      if (!died) {
+        // The first slice's session: the process dies inside round 1, before any slice is done.
+        died = true;
+        ctx.memory.close();
+        throw new Error("process died");
+      }
+      await sliceReviewer(tools, prompt);
+    }, reject, false);
     await assert.rejects(findIssues({ ...ctx, factory: dying, options: { slices: "auto" } }));
     const again = await createAppContext(repo.dir, { noSyncIndex: true, dbPath });
-    try {
-      const runId = again.memory.findings.latestRun("change").id;
-      assert.equal(again.memory.checkpoints.load(runId).round, 0);
-      again.memory.store.run("UPDATE review_runs SET updated_at = ? WHERE id = ?", Date.now() - RESUME_HEARTBEAT_STALE_MS, runId);
-      const second = factory(sliceReviewer, reject, false);
-      const after = await findIssues({ ...again, factory: second, options: { slices: "auto", resume: { selector: runId } } });
-      assert.equal(after.runId, runId);
-      assert.equal(after.resumed, true);
-      const prompts = second.prompts.filter((prompt) => prompt.role === "code reviewer").map((prompt) => prompt.text);
-      assert.ok(prompts.length >= 2, `round 1 ran one session per slice: ${prompts.length}`);
-      assert.ok(prompts.every((prompt) => /^SLICE \d+ OF \d+:/m.test(prompt)), "every reviewer session of the resumed round 1 is a slice session");
-      assert.equal(after.rounds[0].slices?.total, prompts.length, "the round is recorded as a fan-out");
-      assert.deepEqual(after.rounds[0].slices?.failed, []);
-      assert.equal(after.incomplete, false, "every slice was reviewed as its own: none passed for a review nobody gave");
-    } finally {
-      try { again.memory.close(); } catch { /* already closed by the test */ }
-    }
+      try {
+        const runId = again.memory.findings.latestRun("change").id;
+        assert.equal(again.memory.checkpoints.load(runId).round, 0);
+        again.memory.store.run("UPDATE review_runs SET updated_at = ? WHERE id = ?", Date.now() - RESUME_HEARTBEAT_STALE_MS, runId);
+        const second = factory(sliceReviewer, reject, false);
+        const after = await findIssues({ ...again, factory: second, options: { slices: "auto", resume: { selector: runId } } });
+        assert.equal(after.runId, runId);
+        assert.equal(after.resumed, true);
+        const prompts = second.prompts.filter((prompt) => prompt.role === "code reviewer").map((prompt) => prompt.text);
+        assert.ok(prompts.length >= 2, `round 1 ran one session per slice: ${prompts.length}`);
+        assert.ok(prompts.every((prompt) => /^SLICE \d+ OF \d+:/m.test(prompt)), "every reviewer session of the resumed round 1 is a slice session");
+        assert.equal(after.rounds[0].slices?.total, prompts.length, "the round is recorded as a fan-out");
+        assert.deepEqual(after.rounds[0].slices?.failed, []);
+        assert.equal(after.incomplete, false, "every slice was reviewed as its own: none passed for a review nobody gave");
+      } finally {
+        try { again.memory.close(); } catch { /* already closed by the test */ }
+      }
   } finally {
-    try { ctx.memory.close(); } catch { /* closed by the test */ }
+    try { ctx?.memory.close(); } catch { /* closed by the test */ }
     repo.cleanup();
   }
 });
@@ -894,14 +1006,15 @@ test("resume: a run continued from its round-0 checkpoint fans round 1 out over 
 test("resume: a round 1 planned anew from the round-0 checkpoint leaves the failed slices of the attempt that died in it behind — a review whose every slice then succeeds is not incomplete (dogfood F-364)", async () => {
   const repo = sliceRepo();
   const dbPath = path.join(repo.dir, "memory.sqlite");
-  const ctx = await createAppContext(repo.dir, { noSyncIndex: true, dbPath });
-  // Every slice's reviewer session fails to start, on both its attempts: the fan-out fails the round, and the failure path records every slice as failed beside a checkpoint that counts no round.
-  const failing = factory(sliceReviewer, reject, false);
-  failing.createSession = async (config) => {
-    if (config.systemRole === "code reviewer") throw new Error("provider down");
-    assert.fail("no other session is reached while every slice fails");
-  };
+  let ctx = null;
   try {
+    ctx = await createAppContext(repo.dir, { noSyncIndex: true, dbPath });
+    // Every slice's reviewer session fails to start, on both its attempts: the fan-out fails the round, and the failure path records every slice as failed beside a checkpoint that counts no round.
+    const failing = factory(sliceReviewer, reject, false);
+    failing.createSession = async (config) => {
+      if (config.systemRole === "code reviewer") throw new Error("provider down");
+      assert.fail("no other session is reached while every slice fails");
+    };
     await assert.rejects(findIssues({ ...ctx, factory: failing, options: { slices: "auto" } }), /provider down/);
     const failed = ctx.memory.findings.latestRun("change");
     assert.equal(failed.status, "failed");
@@ -922,7 +1035,7 @@ test("resume: a round 1 planned anew from the round-0 checkpoint leaves the fail
     assert.deepEqual(after.sliceFailures, [], "and no failed slice is in the run's outcome");
     assert.equal(ctx.memory.findings.runById(failed.id).status, "completed");
   } finally {
-    try { ctx.memory.close(); } catch { /* closed by the test */ }
+    try { ctx?.memory.close(); } catch { /* closed by the test */ }
     repo.cleanup();
   }
 });
@@ -1015,4 +1128,26 @@ test("resume: the run-end event of a resumed segment carries the run's duration,
     off();
     f.cleanup();
   }
+});
+
+test("resume: a checkpoint under this pir's own schema that it cannot read is refused as content it cannot read, not as another schema (dogfood F-371)", async () => {
+  const f = await fixture();
+  const idle = idleFactory();
+  try {
+    const before = await findIssues({ ...f.ctx, factory: factory(async (tools) => { await record(tools, 0); await finish(tools, ["the counter's callers"]); }, reject), options: { maxRounds: 1 } });
+    assert.equal(before.resumable, true);
+    // The schema number is this pir's; what is stored under it is not a checkpoint.
+    f.ctx.memory.store.run("UPDATE run_checkpoints SET checkpoint = ? WHERE run_id = ?", "{}", before.runId);
+    await assert.rejects(
+      findIssues({ ...f.ctx, factory: idle, options: { maxRounds: 3, resume: { selector: before.runId } } }),
+      refused(/has a checkpoint this pir cannot read \(schema 1: its content is not a checkpoint this pir can read: truncated, or written under a build that read more into the schema than this one does\)$/),
+    );
+    assert.equal(idle.sessions.length, 0);
+    // One written under another schema is told apart by its number.
+    f.ctx.memory.store.run("UPDATE run_checkpoints SET schema_version = 2 WHERE run_id = ?", before.runId);
+    await assert.rejects(
+      findIssues({ ...f.ctx, factory: idle, options: { maxRounds: 3, resume: { selector: before.runId } } }),
+      refused(/has a checkpoint this pir cannot read \(schema 2: this pir reads schema 1\)$/),
+    );
+  } finally { f.cleanup(); }
 });

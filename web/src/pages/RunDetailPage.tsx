@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, useRef } from "react";
 import { Link, useParams } from "react-router-dom";
 import {
   Alert,
@@ -19,7 +19,7 @@ import { apiGet } from "../lib/api";
 import { fmtCost, fmtCount, fmtDuration, relTime, shortSha } from "../lib/format";
 import { useApi, useNow } from "../lib/hooks";
 import { useQueryState } from "../lib/query";
-import { stageProgress, workflowSessions } from "../lib/live-projection";
+import { isDeadProcess, stageProgress, workflowSessions } from "../lib/live-projection";
 import { useLiveRun } from "../lib/use-live-run";
 import { useLiveSessions } from "../lib/use-live-sessions";
 import type { ActiveRunView, CoverageView, ProjectSummary, RunDetail, RunSummary } from "../lib/types";
@@ -46,7 +46,20 @@ interface Overview { projects: ProjectSummary[]; active: ActiveRunView[] }
 
 export function RunDetailPage() {
   const { projectId = "", runId = "" } = useParams();
-  const [resumeOpen, setResumeOpen] = useState(false);
+  // The dialog is open for a run, not for the page: `/runs/:projectId/:runId` renders one instance, and a state that
+  // only said "open" would carry a dialog opened on one run over to the next one navigated to, with the first run's
+  // draft (dogfood F-404). Which run it was opened on is what the state holds.
+  const [resumeOpenFor, setResumeOpenFor] = useState<string | null>(null);
+  // It closes for good when the page leaves that run: coming back to it is not asking again (dogfood F-474).
+  const here = `${projectId}/${runId}`;
+  const seenRunRef = useRef(here);
+  if (seenRunRef.current !== here) {
+    seenRunRef.current = here;
+    if (resumeOpenFor !== null) setResumeOpenFor(null);
+  }
+  const resumeOpen = resumeOpenFor === here;
+  const openResume = (): void => setResumeOpenFor(here);
+  const closeResume = (): void => setResumeOpenFor(null);
   const { get, update } = useQueryState({ tab: "overview" });
   const tab = pickTab(get("tab"));
   const findingId = get("finding") || null;
@@ -75,7 +88,7 @@ export function RunDetailPage() {
   // (dogfood F-401). The run is one to resume and to watch, not one in
   // progress — until a stream delivers its events again: those are the
   // segment that resumes it, whatever a REST snapshot taken before it said.
-  const deadProcess = restRunning && resumable && detail.data?.resume?.looksLive === false;
+  const deadProcess = isDeadProcess(detail.data);
   const executing = restRunning && !deadProcess;
   const liveEnabled = executing
     || Boolean(detail.data?.live !== undefined && detail.data.live !== null && detail.data.live.end === null)
@@ -92,8 +105,26 @@ export function RunDetailPage() {
   // the record, the overview's outcome and the details' completeness among
   // them (dogfood F-454) — until a stream delivers its events again.
   const diedUnwritten = deadProcess && live.events === null;
+  // The run executes, and not here (dogfood F-499). Continued from a terminal —
+  // the dialog's "In this checkout" command — its row runs again with a fresh
+  // heartbeat, and this server holds nothing of the segment that runs: its
+  // registry never held the run, or still holds the segment that ended. A
+  // stream asked to wait stays waiting, and one that replayed the ended
+  // segment stays open, so a page watching for the resume read the run
+  // executing and went on saying it had stopped, offering Resume… for a run a
+  // resume refuses as live. What the page cannot see execute, it says executes
+  // elsewhere; the record is all it will get, and it goes on reading it.
+  // A segment the stream showed starting since the page's last end is on this
+  // server whatever a record from before it says: read between the row's
+  // reopening and the segment's arrival in the registry, the record carries
+  // no copy of it — and would have the page disown a stream that is live.
+  const registry = detail.data?.live;
+  const liveSegment = projection.runStartedAt !== null && projection.runStartedAt > (projection.end?.ts ?? 0);
+  const elsewhere = executing && !liveSegment && !(registry !== null && registry !== undefined && registry.end === null);
+  const ended = elsewhere ? null : projection.end;
   const execution = diedUnwritten
     ? "incomplete"
+    : elsewhere ? "running"
     : projection.executionState !== "unknown" ? projection.executionState : run?.status ?? "unknown";
   const running = execution === "running";
   const now = useNow(running ? 1_000 : 0);
@@ -104,7 +135,7 @@ export function RunDetailPage() {
   const uncertain = counts?.uncertain ?? run?.uncertain ?? 0;
   const pending = counts?.pending ?? detail.data?.manifest?.rounds?.at(-1)?.pending ?? null;
   const duration = run
-    ? projection.end?.durationMs
+    ? ended?.durationMs
       ?? (running ? Math.max(0, now - run.startedAt) : run.durationMs ?? (run.finishedAt ? run.finishedAt - run.startedAt : null))
     : null;
   const projectedRun: RunSummary | null = run
@@ -116,11 +147,11 @@ export function RunDetailPage() {
         uncertain,
         rounds,
         candidates: counts?.candidates ?? run.candidates,
-        incomplete: projection.end ? projection.end.status === "incomplete" : diedUnwritten ? true : run.incomplete,
-        stoppedBecause: projection.end?.stoppedBecause ?? run.stoppedBecause,
-        durationMs: projection.end?.durationMs ?? duration,
-        totalTokens: projection.end?.usage?.totalTokens ?? run.totalTokens,
-        cost: projection.end?.usage?.cost ?? run.cost,
+        incomplete: ended ? ended.status === "incomplete" : diedUnwritten ? true : run.incomplete,
+        stoppedBecause: ended?.stoppedBecause ?? run.stoppedBecause,
+        durationMs: ended?.durationMs ?? duration,
+        totalTokens: ended?.usage?.totalTokens ?? run.totalTokens,
+        cost: ended?.usage?.cost ?? run.cost,
       }
     : null;
   const projectedDetail: RunDetail | null = detail.data && projectedRun ? { ...detail.data, run: projectedRun } : null;
@@ -180,10 +211,15 @@ export function RunDetailPage() {
     ? `${coverage.data.summary.hunksTotal - coverage.data.summary.hunksCovered} of ${coverage.data.summary.hunksTotal} diff hunks`
     : null;
   // A connected stream on a run that is not executing is a watch for its resume, not a live review: the server replays the ended segment and says ready.
-  const connection = live.connection === "open" && !running ? "watching" : live.connection;
+  // A waiting stream under a run that is executing elsewhere is no observation of it (dogfood F-330, F-361): it reads as not connected, as the stream of a run this server does not hold always did.
+  const connection = elsewhere ? "unavailable"
+    : live.connection === "watching" && running ? "unavailable"
+    : live.connection === "open" && !running ? "watching"
+    : live.connection;
   const connectionNote = running && connection !== "open" && connection !== "connecting";
-  const phaseLabel = projection.end
-    ? projection.end.status === "completed" ? "Review finished" : `Review ${projection.end.status}`
+  const phaseLabel = elsewhere ? "Review in progress"
+    : ended
+    ? ended.status === "completed" ? "Review finished" : `Review ${ended.status}`
     : projection.phase === "done" ? "Review finished"
     : running ? (latestStage?.kind === "progress" ? `In progress · ${latestStage.phase}` : "Review in progress")
     : execution === "completed" ? (verdict !== "unknown" ? `Review finished · ${verdict}` : "Review finished")
@@ -281,7 +317,7 @@ export function RunDetailPage() {
               {detail.data.resume && (detail.data.resume.resumable ? (
                 <>
                   <Space size={8} wrap>
-                    <Button size="small" type="primary" onClick={() => setResumeOpen(true)}>Resume…</Button>
+                    <Button size="small" type="primary" onClick={openResume}>Resume…</Button>
                     <span>Continue this run from its checkpoint under its own id — the dialog builds the command to run in a terminal.</span>
                   </Space>
                   {connection === "watching" && (
@@ -305,7 +341,7 @@ export function RunDetailPage() {
             <Space orientation="vertical" size={4}>
               <span>{`The review is complete and its findings stand, but a ceiling refused the coverage pass for ${unreadDiff ?? "part of the diff"}. A resume reads the rest under the run's own id.`}</span>
               <Space size={8} wrap>
-                <Button size="small" onClick={() => setResumeOpen(true)}>Resume…</Button>
+                <Button size="small" onClick={openResume}>Resume…</Button>
                 <span>The dialog builds the command with the ceiling raised.</span>
               </Space>
               {connection === "watching" && (
@@ -319,7 +355,7 @@ export function RunDetailPage() {
         <ResumeDialog
           key={resumeStandingKey}
           open={resumeOpen}
-          onClose={() => setResumeOpen(false)}
+          onClose={closeResume}
           runId={runId}
           resume={detail.data.resume}
           complete={detail.data.resume.complete === true}

@@ -16,6 +16,11 @@ import { resumeHint } from "../../dist/app/find.js";
 
 const USAGE = { inputTokens: 10, outputTokens: 2, totalTokens: 12 };
 
+// A fresh run's limits are the flags' defaults whatever the shell running the suite exports: a `PIR_VERIFY_CONCURRENCY`
+// or `PIR_MIN_CONFIDENCE` in it would fail the assertions on those defaults for reasons of their own (dogfood F-431).
+// The tests that need a variable set it themselves, and put the shell back.
+for (const name of ["PIR_VERIFY_CONCURRENCY", "PIR_MIN_CONFIDENCE", "PIR_VERIFIER_MODEL"]) delete process.env[name];
+
 function seed() {
   const repo = createTempGitRepo("pir-resume-cli-");
   repo.write("src/counter.ts", "export const next = (n: number) => n + 1;\n");
@@ -91,8 +96,8 @@ test("find --resume: an incomplete result prints the command that continues it, 
     await usage(["find", "--uncommitted", "--resume", "latest"], /--resume continues the run's own range, and --uncommitted starts a review of the working tree — remove one/);
     // A resume's other flag is refused here too, before any snapshot is written (dogfood F-347).
     await usage(["find", "--uncommitted", "--resume-force"], /--resume continues the run's own range, and --uncommitted starts a review of the working tree — remove one/);
-    await usage(["find", "--resume", "latest", "--angles", "security"], /--resume continues past round 1, the only round --angles and --slices shape — remove them/);
-    await usage(["find", "--resume", "latest", "--slices", "off"], /the only round --angles and --slices shape/);
+    await usage(["find", "--resume", "latest", "--angles", "security"], /--resume continues a run with the options it started with, and --angles and --slices are among them — remove them/);
+    await usage(["find", "--resume", "latest", "--slices", "off"], /--angles and --slices are among them — remove them/);
     // An audit resume is its own mode (ADR 0029 Part II): a project with no audit run that stopped with work left names none.
     await usage(["audit", "--resume", "latest"], /no audit can be resumed in this project/);
     await usage(["summarize", "--resume", "latest"], /--resume shapes a find\/audit run; summarize runs one session with no such knobs/);
@@ -298,11 +303,13 @@ test("find --resume: a forwarded invocation refuses --uncommitted before the bun
     assert.equal(await remoteExec("https://pir.invalid", ["--cwd", repo.dir, "find", "--uncommitted", "--resume", "latest", "--json"], {}), 2);
     assert.equal(await remoteExec("https://pir.invalid", ["--cwd", repo.dir, "find", "--uncommitted", "--resume=latest", "--json"], {}), 2, "the = form as well");
     assert.equal(await remoteExec("https://pir.invalid", ["--cwd", repo.dir, "find", "--uncommitted", "--resume-force", "--resume", "latest"], {}), 2, "and --resume-force, a resume's flag too");
+    // The flag as the token it is, not as an entry of the map a value fills: --resume-force never has one, and alone it reached the snapshot (dogfood F-443).
+    assert.equal(await remoteExec("https://pir.invalid", ["--cwd", repo.dir, "find", "--uncommitted", "--resume-force"], {}), 2, "a bare --resume-force");
   } finally {
     process.stderr.write = write;
     globalThis.fetch = originalFetch;
   }
-  assert.equal(said.filter((line) => /--resume continues the run's own range, and --uncommitted starts a review of the working tree — remove one/.test(line)).length, 3, "each says what the executor would have");
+  assert.equal(said.filter((line) => /--resume continues the run's own range, and --uncommitted starts a review of the working tree — remove one/.test(line)).length, 4, "each says what the executor would have");
   assert.equal(fetches, 0, "no request left the machine");
   assert.equal(objects(), objectsBefore, "and no snapshot commit was written into the repository");
   repo.cleanup();

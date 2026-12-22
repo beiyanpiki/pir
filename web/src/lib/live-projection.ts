@@ -18,6 +18,10 @@ export interface LiveRunProjection {
   end: LiveRunEnd | null;
   /** The run stopped with work a resume picks up (the detail's `resume.resumable`): a live `run-start` reopens it. */
   resumable: boolean;
+  /** When the stream last saw the run start; an end the detail carries from before it belongs to the segment that ended (dogfood F-362). */
+  runStartedAt: number | null;
+  /** The end a later finish of the row superseded (dogfood F-432): the registry holds it a while yet, and a record read in that time would hand it back (dogfood F-475). Null once none was. */
+  supersededEndTs: number | null;
   sessions: Array<{
     sessionId: string;
     transcriptFile?: string;
@@ -35,7 +39,7 @@ export type ProjectionAction =
 export function createLiveRunProjection(runId: string): LiveRunProjection {
   return {
     runId, executionState: "unknown", connectionState: "idle", lastSeq: 0,
-    lastEventAt: null, phase: null, round: 0, rounds: [], counts: null, end: null, resumable: false, sessions: [],
+    lastEventAt: null, phase: null, round: 0, rounds: [], counts: null, end: null, resumable: false, runStartedAt: null, supersededEndTs: null, sessions: [],
   };
 }
 
@@ -45,6 +49,21 @@ function runEnd(end: LiveRunMeta["end"]): LiveRunEnd | null {
 
 function terminal(state: ExecutionState): boolean {
   return state === "completed" || state === "incomplete" || state === "failed";
+}
+
+/**
+ * A run whose row still says `running` because its process died mid-round:
+ * nothing finalized it, its checkpoint says it can be continued, and the
+ * server read a heartbeat too old to be executing anything (ADR 0029; dogfood
+ * F-401). The page reads it as a run to resume and to watch, not as one in
+ * progress — in its headline, in the record it shows, and in what it waits for.
+ */
+export function isDeadProcess(detail: RunDetail | null | undefined): boolean {
+  const run = detail?.run;
+  const resume = detail?.resume;
+  return run !== undefined && resume !== undefined && resume !== null
+    && run.status === "running" && run.finishedAt === null
+    && resume.resumable === true && resume.looksLive === false;
 }
 
 /**
@@ -67,12 +86,31 @@ export function reduceLiveRunProjection(state: LiveRunProjection, action: Projec
   if (action.type === "detail") {
     const { run, live, manifest, resume } = action.detail;
     if (run.runId !== state.runId) return state;
-    const end = state.end ?? runEnd(live?.end ?? null);
+    const rowStatus = run.status as ExecutionState;
+    // A snapshot taken before the resume arrives after the stream saw the run start again: an end it carries that is older than that start is not the run's state. The registry's copy of the ended segment is one (dogfood F-362); the row's own finish is the other, in a snapshot with no registry copy at all — the page's server holds nothing of a run that was resumed elsewhere (dogfood F-433).
+    const seenSince = state.runStartedAt !== null && state.executionState === "running";
+    const liveEnd = runEnd(live?.end ?? null);
+    const staleEnd = liveEnd !== null && state.runStartedAt !== null && liveEnd.ts <= state.runStartedAt;
+    const staleRow = state.runStartedAt !== null && seenSince && state.end === null && terminal(rowStatus) && run.finishedAt !== null && run.finishedAt < state.runStartedAt
+      && (live === null || live === undefined || staleEnd);
+    // A row written down again after the end the page folded is the run's state now: it was continued elsewhere and finished there, and no stream of this server said so — a page that watches it through the replay of the ended segment folds that end, and would otherwise keep it for good (dogfood F-361, F-432). The row is finished before its segment's end is emitted, so a finish after a folded end is always another segment's.
+    const refinished = state.end !== null && terminal(rowStatus) && run.finishedAt !== null && run.finishedAt > state.end.ts;
+    // The registry holds the segment that ended for a while after the row was finished again, and a record read in that time carries its end back. Refused once, it stays refused until the run starts again (dogfood F-475).
+    const supersededEnd = liveEnd !== null && state.supersededEndTs !== null && liveEnd.ts <= state.supersededEndTs;
+    const end = refinished ? null : state.end ?? (staleEnd || supersededEnd ? null : liveEnd);
     // A run the stream has already seen restart is running while the registry
-    // holds it without an end, whatever a row fetched a moment earlier says.
-    const restarted = state.executionState === "running" && live !== null && live !== undefined && live.end === null;
+    // holds it without an end, whatever a row fetched a moment earlier says —
+    // an end older than that start is the same row's. A row finished after
+    // that start is not from a moment earlier: the segment the page saw start
+    // died without an end reaching the registry, which keeps it without one
+    // for good, and the run was continued elsewhere and written down there
+    // (dogfood F-489).
+    const finishedSinceStart = state.runStartedAt !== null && terminal(rowStatus) && run.finishedAt !== null && run.finishedAt > state.runStartedAt;
+    const restarted = seenSince && ((live !== null && live !== undefined && (live.end === null || staleEnd) && !finishedSinceStart) || staleRow);
+    // A stopped run's row that says it stopped again is the newest fact about it — continued elsewhere and finished there, which no
+    // stream of this server told (dogfood F-361); a row that says it runs is not, for a snapshot fetched before a restart says so too.
     const executionState: ExecutionState = end?.status as ExecutionState
-      ?? (terminal(state.executionState) ? state.executionState : restarted ? "running" : run.status as ExecutionState);
+      ?? (terminal(state.executionState) ? (terminal(rowStatus) ? rowStatus : state.executionState) : restarted ? "running" : rowStatus);
     const rounds = [...new Map([...(manifest?.rounds ?? []), ...state.rounds].map((round) => [round.round, round])).values()]
       .sort((a, b) => a.round - b.round);
     const sessions = state.sessions.slice();
@@ -87,7 +125,8 @@ export function reduceLiveRunProjection(state: LiveRunProjection, action: Projec
     const counts = end?.counts ?? (terminal(executionState) && run.finishedAt !== null
       ? { rounds: run.rounds, candidates: run.candidates, confirmed: run.confirmed, rejected: run.rejected, uncertain: run.uncertain, pending: 0 }
       : state.counts);
-    return { ...state, executionState, end, counts,
+    // `phase: "done"` was that end's too: left, the page would read a run whose row says it stopped again as finished outright.
+    return { ...state, executionState, end, counts, ...(refinished ? { phase: null, supersededEndTs: state.end!.ts } : {}),
       round: Math.max(state.round, run.rounds, ...rounds.map((item) => item.round)), rounds, sessions,
       resumable: resume?.resumable === true,
       lastEventAt: Math.max(state.lastEventAt ?? 0, live?.lastEventAt ?? 0) || null };
@@ -95,7 +134,7 @@ export function reduceLiveRunProjection(state: LiveRunProjection, action: Projec
 
   const event = action.event;
   if (event.kind === "ready" || event.kind === "waiting" || event.kind === "unavailable" || event.runId !== state.runId || event.seq <= state.lastSeq) return state;
-  const next: LiveRunProjection = { ...state, lastSeq: event.seq, lastEventAt: event.ts };
+  const next: LiveRunProjection = { ...state, lastSeq: event.seq, lastEventAt: event.ts, ...(event.kind === "run-start" && action.replay !== true ? { runStartedAt: event.ts } : {}) };
   // A resumed segment (ADR 0029) starts under the same run id: when this
   // projection folded the segment that ended (an event-carried end), or knows
   // from the detail that the run stopped — with something to continue, or
@@ -110,6 +149,7 @@ export function reduceLiveRunProjection(state: LiveRunProjection, action: Projec
     next.end = null;
     next.phase = null;
     next.counts = null;
+    next.supersededEndTs = null;
   } else if (event.kind === "run-start" && !terminal(state.executionState)) {
     next.executionState = "running";
   }

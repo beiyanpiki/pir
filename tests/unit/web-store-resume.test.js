@@ -190,6 +190,22 @@ test("web-store resume: a run whose rules came from the repository's or the user
   }
 });
 
+test("web-store resume: a checkpoint whose identity or verified list the view cannot read is the unreadable view, not a failed detail (dogfood F-359)", async () => {
+  const f = await fixture();
+  try {
+    const run = f.memory.findings.createRun({ base: "b".repeat(40), head: "h".repeat(40) });
+    // An identity that is no record is refused by the predicate; a verified list with an entry that is no record is refused by the view, which reads each. Either way the run's page gets the unreadable view, not a failed detail.
+    f.memory.checkpoints.save(run.id, checkpoint({ identity: undefined }), true);
+    assert.match(f.detail(run.id).reason, /^the run's checkpoint cannot be read by this pir$/);
+    f.memory.checkpoints.save(run.id, checkpoint({ loop: { ...checkpoint().loop, verified: [null] } }), true);
+    assert.match(f.detail(run.id).reason, /^the run's checkpoint cannot be read by this pir$/);
+    assert.equal(f.detail(run.id).resumable, false);
+    assert.equal(f.detail(run.id).complete, false);
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("web-store resume: a run without a checkpoint — or an archive without the table — reports none, and the detail still loads", async () => {
   const f = await fixture();
   try {

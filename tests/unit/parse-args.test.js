@@ -112,6 +112,6 @@ test("resumeFlag: what a resumed run cannot take is refused before the superviso
   const usage = (argv, pattern) => assert.throws(() => resumeFlag(flags(argv)), (error) => error instanceof UsageError && pattern.test(error.message));
   usage(["find", "--resume-force"], /--resume-force says a run may be continued although its heartbeat looks live; it needs --resume/);
   usage(["find", "--resume", "  "], /invalid --resume: a run id or `latest` is required/);
-  usage(["find", "--resume", "abc", "--angles", "security"], /--resume continues past round 1, the only round --angles and --slices shape — remove them/);
-  usage(["find", "--resume", "abc", "--slices", "off"], /the only round --angles and --slices shape/);
+  usage(["find", "--resume", "abc", "--angles", "security"], /--resume continues a run with the options it started with, and --angles and --slices are among them — remove them/);
+  usage(["find", "--resume", "abc", "--slices", "off"], /--angles and --slices are among them — remove them/);
 });

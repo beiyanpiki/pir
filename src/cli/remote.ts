@@ -159,7 +159,9 @@ async function reviewViaBundle(url: URL, argv: string[], options: RemoteOptions)
     return 2;
   }
   // Refused here, before the snapshot is taken: the executor's own refusal never runs for a forwarded command — by then the flag is a snapshot commit and the server resumes the run on its recorded range regardless (dogfood F-424).
-  if (argv.includes("--uncommitted") && (flags.has("--resume") || flags.has("--resume-force"))) {
+  // The flag is read as the token it is, not as an entry of the map a value fills: --resume-force never has one, and alone it reached the snapshot (dogfood F-443).
+  const resumes = argv.some((a) => a === "--resume" || a === "--resume-force" || a.startsWith("--resume="));
+  if (argv.includes("--uncommitted") && resumes) {
     process.stderr.write("pir: --resume continues the run's own range, and --uncommitted starts a review of the working tree — remove one\n");
     return 2;
   }

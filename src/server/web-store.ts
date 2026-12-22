@@ -614,6 +614,11 @@ function sessionsFor(stateRoot: string, projectId: string, runId: string, manife
   });
 }
 
+/** Enough of a stored value's shape to read a field of it without assuming it. */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
 /**
  * The resume standing of one run, read from its checkpoint row (ADR 0029).
  * Null when the run has none — a run from before checkpoints existed, or an
@@ -633,6 +638,16 @@ function resumeFor(db: DatabaseSync, row: RawRunRow, runId: string, now: number)
   let parsed: unknown = null;
   try { parsed = JSON.parse(stored.checkpoint); } catch { parsed = null; }
   if (!isRunCheckpoint(parsed)) {
+    return {
+      resumable: false, mode: row.mode === "audit" ? "audit" : "change", reason: "the run's checkpoint cannot be read by this pir", stoppedBecause: null, complete: false,
+      roundsUsed: 0, tokensSpent: 0, usageComplete: false, pendingCandidates: 0, limits: null, suggested: {}, looksLive,
+      needsRule: false, needsBackground: false,
+    };
+  }
+  // The predicate reads the envelope and the identity; the entries of the verified list — the view reads each — are checked here, so a damaged row is the unreadable view and not a failed detail (dogfood F-359, F-420).
+  const storedLoop = (parsed as { loop?: unknown }).loop as Record<string, unknown> | null;
+  const verified = storedLoop === null ? undefined : storedLoop.verified;
+  if (verified !== undefined && !(Array.isArray(verified) && verified.every((finding) => isRecord(finding)))) {
     return {
       resumable: false, mode: row.mode === "audit" ? "audit" : "change", reason: "the run's checkpoint cannot be read by this pir", stoppedBecause: null, complete: false,
       roundsUsed: 0, tokensSpent: 0, usageComplete: false, pendingCandidates: 0, limits: null, suggested: {}, looksLive,

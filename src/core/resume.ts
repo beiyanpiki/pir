@@ -115,7 +115,11 @@ export async function resolveResume<S extends RunCheckpoint>(memory: Memory, req
     throw new ResumeRefusedError(`run ${runId} has no checkpoint to continue from: nothing of its progress was kept — it predates run checkpoints, or its process died before the first one was written — start a new run`);
   }
   if (!isRunCheckpoint(row.checkpoint)) {
-    throw new ResumeRefusedError(`run ${runId} has a checkpoint this pir cannot read (schema ${row.schemaVersion}, this pir reads ${row.schemaVersion === 1 ? "nothing else" : "1"})`);
+    // The schema number names the build that wrote the checkpoint. One under this build's own number that still fails to read is not of another schema: its content is not a checkpoint — truncated, or written under a build that read more into the schema than this one does (dogfood F-371).
+    const unreadable = row.schemaVersion === 1
+      ? "its content is not a checkpoint this pir can read: truncated, or written under a build that read more into the schema than this one does"
+      : "this pir reads schema 1";
+    throw new ResumeRefusedError(`run ${runId} has a checkpoint this pir cannot read (schema ${row.schemaVersion}: ${unreadable})`);
   }
   const checkpoint = row.checkpoint as S;
   if (!row.resumable) {
@@ -246,10 +250,15 @@ export function compareResumeIdentity(stored: RunIdentity, current: RunIdentity)
         : `${field}: the run started with ${stored[field] ?? "none"}, this invocation resolves ${current[field] ?? "none"}`);
     }
   }
-  if (JSON.stringify(stored.plugins) !== JSON.stringify(current.plugins)) {
+  // Packs are a set: auto activation sorts them, a manual list keeps the order
+  // it was typed in, and the same packs typed in another order are the same
+  // identity (dogfood F-273).
+  const storedPacks = [...stored.plugins].sort();
+  const currentPacks = [...current.plugins].sort();
+  if (JSON.stringify(storedPacks) !== JSON.stringify(currentPacks)) {
     const only = (of: string[], not: string[]) => of.filter((entry) => !not.includes(entry));
-    const lost = only(stored.plugins, current.plugins);
-    const gained = only(current.plugins, stored.plugins);
+    const lost = only(storedPacks, currentPacks);
+    const gained = only(currentPacks, storedPacks);
     mismatches.push(
       `language packs: the run started with [${stored.plugins.join(", ")}], this invocation resolves [${current.plugins.join(", ")}]`
       + `${lost.length > 0 ? ` — no longer active: ${lost.join(", ")}` : ""}${gained.length > 0 ? ` — newly active: ${gained.join(", ")}` : ""}`,
@@ -364,9 +373,17 @@ export function resumeCommand(runId: string, suggested: ResumeOverrides, mode: "
   return parts.join(" ");
 }
 
-/** A value the way a POSIX shell reads it literally: in single quotes, an embedded quote closed, escaped and reopened. */
+/**
+ * A value the way a POSIX shell reads it literally: in single quotes, an embedded
+ * quote closed, escaped and reopened. One with line breaks cannot stay on one
+ * line that way, and a printed command is one line: it is quoted `$'…'`, its
+ * breaks written `\n`, which bash and zsh read back as the text it was
+ * (dogfood F-388); a shell without that quoting takes the text from
+ * `--background-file`.
+ */
 export function shellQuote(value: string): string {
-  return `'${value.replace(/'/g, "'\\''")}'`;
+  if (!/[\r\n]/.test(value)) return `'${value.replace(/'/g, "'\\''")}'`;
+  return `$'${value.replace(/\\/g, "\\\\").replace(/'/g, "\\'").replace(/\r/g, "\\r").replace(/\n/g, "\\n")}'`;
 }
 
 /** A token count the way an operator reads one — `85.0M`, `430.0K`, `912` — with `~` in front while any session's usage is an estimate. */

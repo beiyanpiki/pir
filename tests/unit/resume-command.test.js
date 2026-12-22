@@ -20,7 +20,12 @@ const resume = (over = {}) => ({
   usageComplete: true, pendingCandidates: 2, limits: LIMITS, suggested: { maxRounds: 18 }, looksLive: false, needsRule: false, needsBackground: false, ...over,
 });
 
-const command = (view, draft = initialResumeDraft(view)) => resumeCommandFor(view.mode, RUN_ID, resumeFlags(view, draft).flags);
+// The dialog offers a command only for a draft without errors: a helper that read the flags alone pinned commands it never shows (dogfood F-360).
+const command = (view, draft = initialResumeDraft(view)) => {
+  const { flags, errors } = resumeFlags(view, draft);
+  assert.deepEqual(errors, [], "a draft with an error offers no command");
+  return resumeCommandFor(view.mode, RUN_ID, flags);
+};
 
 test("resume command: the dialog opens on the raised limit and adds only what the draft changes", () => {
   const view = resume();
@@ -39,7 +44,7 @@ test("resume command: token and findings ceilings, and raising a ceiling to unli
   assert.equal(initialResumeDraft(tokens).maxTokens, "44201");
   assert.equal(command(tokens), `pir find --resume ${RUN_ID} --max-tokens 44201`);
 
-  const unlimited = resume({ stoppedBecause: "token budget exhausted (100 tokens)", tokensSpent: 100, limits: { ...LIMITS, maxTokens: 100 }, suggested: { maxTokens: null } });
+  const unlimited = resume({ stoppedBecause: "token budget exhausted (100 tokens)", roundsUsed: 5, tokensSpent: 100, limits: { ...LIMITS, maxTokens: 100 }, suggested: { maxTokens: null } });
   assert.equal(initialResumeDraft(unlimited).maxTokens, "unlimited");
   assert.equal(command(unlimited), `pir find --resume ${RUN_ID} --max-tokens unlimited`);
 

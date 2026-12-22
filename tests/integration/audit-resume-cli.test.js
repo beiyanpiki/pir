@@ -13,6 +13,11 @@ import { createAppContext } from "../../dist/app/context.js";
 
 const USAGE = { inputTokens: 10, outputTokens: 2, totalTokens: 12 };
 
+// A fresh audit's limits are the flags' defaults whatever the shell running the suite exports: a `PIR_VERIFY_CONCURRENCY`,
+// `PIR_MIN_CONFIDENCE` or `PIR_VERIFIER_MODEL` in it would fail the assertions on those defaults for reasons of their own
+// (dogfood F-431, F-478). The test that needs a variable sets it itself, and puts the shell back.
+for (const name of ["PIR_VERIFY_CONCURRENCY", "PIR_MIN_CONFIDENCE", "PIR_VERIFIER_MODEL"]) delete process.env[name];
+
 function seed() {
   const repo = createTempGitRepo("pir-audit-resume-cli-");
   repo.write("src/a/util.ts", "export const id = (x) => x;\n");

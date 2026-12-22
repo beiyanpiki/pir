@@ -128,6 +128,15 @@ export interface FindLoopState {
   /** The unverified queue, as places in `known`: the same objects, so a restored queue lands by identity as before. */
   pending: PendingRef[];
   verified: StoredVerified[];
+  /**
+   * Queued candidates a user decided against between segments: out of the
+   * queue and of the report, they keep their ids in the transcripts of the
+   * segments that recorded them (dogfood F-322). They travel in the
+   * checkpoint, or a later segment — restoring a queue without them — would
+   * remap those transcripts without them (dogfood F-469). Absent in
+   * checkpoints written before they were recorded.
+   */
+  decided?: StoredCandidate[];
   changeCoverage: ChangeCoverageSnapshot;
 }
 
@@ -209,15 +218,47 @@ export function isRunCheckpoint(value: unknown): value is RunCheckpoint {
     && (checkpoint.mode === "change" || checkpoint.mode === "audit")
     && typeof checkpoint.startedAt === "number"
     && typeof checkpoint.round === "number"
-    && checkpoint.limits !== null && typeof checkpoint.limits === "object"
     && checkpoint.budget !== null && typeof checkpoint.budget === "object"
     && Array.isArray(checkpoint.resumes)
     && Array.isArray(checkpoint.sessions)
-    && checkpoint.loop !== null && typeof checkpoint.loop === "object";
+    && checkpoint.loop !== null && typeof checkpoint.loop === "object"
+    // Compared field by field before anything starts: every field of the identity the comparison reads — the build
+    // digest and the packs among them — and the options the resumed segment inherits (dogfood F-283, F-348, F-416).
+    && isRunIdentity(checkpoint.identity)
+    // Inherited field by field: a limit missing from the payload would otherwise be resumed as if there were none.
+    && isRunLimits(checkpoint.limits)
+    && isRecord(checkpoint.options);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/** Every input `compareResumeIdentity` reads, each of its kind: one missing or of another kind is refused as unreadable, not compared. */
+function isRunIdentity(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  const { base, head, model, verifierModel, thinking, plugins, projectRulesHash, backgroundSha256, build } = value;
+  return isNullableString(base) && typeof head === "string"
+    && isNullableString(model) && isNullableString(verifierModel) && isNullableString(thinking)
+    && Array.isArray(plugins) && plugins.every((pack) => typeof pack === "string")
+    && isNullableString(projectRulesHash) && isNullableString(backgroundSha256)
+    && isRecord(build) && typeof build.digest === "string";
+}
+
+/** The limits `mergeLimits` reads, each present and of its kind — null where the run had none. */
+function isRunLimits(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  const { maxRounds, maxTokens, maxWallClockMs, maxFindings, maxVerificationsPerRound, verifyConcurrency, minConfidence } = value;
+  return isNullableNumber(maxRounds) && isNullableNumber(maxTokens) && isNullableNumber(maxWallClockMs) && isNullableNumber(maxFindings)
+    && typeof maxVerificationsPerRound === "number" && typeof verifyConcurrency === "number" && typeof minConfidence === "number";
+}
+
+function isNullableString(value: unknown): boolean {
+  return value === null || typeof value === "string";
+}
+
+function isNullableNumber(value: unknown): boolean {
+  return value === null || typeof value === "number";
 }
 
 /**
@@ -239,9 +280,24 @@ export function isFindLoopState(value: unknown): value is FindLoopState {
   if (!Array.isArray(review.focus) || !Array.isArray(review.investigationFeedback) || !Array.isArray(review.rounds)) return false;
   if (!isRecord(errors) || typeof errors.verificationErrors !== "number" || !isRecord(errors.uncertaintyReasons)) return false;
   if (!isRecord(changeCoverage) || !Array.isArray(changeCoverage.paged) || !Array.isArray(changeCoverage.deliveryOnly)) return false;
-  if (!Array.isArray(changeCoverage.delivered) || !Array.isArray(changeCoverage.reads)) return false;
-  return known.every((candidate) => isRecord(candidate) && isRecord(candidate.identity) && typeof candidate.identity.fingerprint === "string")
-    && value.verified.every((finding) => isRecord(finding) && isRecord(finding.identity) && typeof finding.identity.fingerprint === "string");
+  // Each entry of the two keyed lists is a `[key, list]` pair the ledger's restore maps over (dogfood F-283).
+  if (!keyedLists(changeCoverage.delivered, (interval) => Array.isArray(interval) && interval.length === 2 && interval.every((bound) => typeof bound === "number"))) return false;
+  if (!keyedLists(changeCoverage.reads, (range) => isRecord(range) && typeof range.start === "number" && (range.end === null || typeof range.end === "number"))) return false;
+  if (value.decided !== undefined && !(Array.isArray(value.decided) && value.decided.every(isStoredCandidate))) return false;
+  return known.every(isStoredCandidate) && value.verified.every(isStoredCandidate);
+}
+
+/** A candidate the loop goes on to dedup, restore and verify: the fields its identity is read through are present (dogfood F-283). */
+function isStoredCandidate(value: unknown): boolean {
+  if (!isRecord(value) || !isRecord(value.identity)) return false;
+  const { identity } = value as { identity: Record<string, unknown> };
+  return typeof identity.fingerprint === "string" && typeof identity.category === "string"
+    && typeof identity.normalizedClaim === "string" && typeof identity.normalizedTrigger === "string";
+}
+
+/** `[[key, entry, entry…], …]`: a keyed list with a string key, every entry of which `valid` accepts. */
+function keyedLists(value: unknown, valid: (entry: unknown) => boolean): boolean {
+  return Array.isArray(value) && value.every((pair) => Array.isArray(pair) && pair.length === 2 && typeof pair[0] === "string" && Array.isArray(pair[1]) && pair[1].every(valid));
 }
 
 /**

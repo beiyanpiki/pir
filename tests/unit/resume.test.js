@@ -1,5 +1,6 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createTempGitRepo } from "../fixtures/helpers.js";
 import {
   RESUME_HEARTBEAT_STALE_MS,
@@ -12,7 +13,7 @@ import {
   suggestResumeLimits,
   wouldStopMessage,
 } from "../../dist/core/resume.js";
-import { captureRunIdentity, isFindLoopState, RUN_CHECKPOINT_SCHEMA_VERSION } from "../../dist/core/run-checkpoint.js";
+import { captureRunIdentity, isFindLoopState, isRunCheckpoint, RUN_CHECKPOINT_SCHEMA_VERSION } from "../../dist/core/run-checkpoint.js";
 
 const RUN = "11111111-1111-4111-8111-111111111111";
 const NOW = 1_800_000_000_000;
@@ -166,7 +167,28 @@ test("resumeCommand: what a resume cannot inherit is repeated, quoted for a shel
     `pir find --resume ${RUN} --max-rounds 18 --rule 'docs/review-rules.md' --background 'Focus on the payment flow'\\''s error paths'`);
   assert.equal(resumeCommand(RUN, {}, "change", { backgroundFile: "context/billing.md" }), `pir find --resume ${RUN} --background-file 'context/billing.md'`);
   assert.equal(shellQuote("plain path.md"), "'plain path.md'");
+  // A background with line breaks keeps the printed command on one line: `$'…'` (dogfood F-388). That bash reads it back as the text it was is the next test's.
+  const text = "first line\nit's a second \\ line\nthird";
+  const twoLines = resumeCommand(RUN, {}, "change", { background: text });
+  assert.ok(!twoLines.includes("\n"), "the command is one line");
+  assert.equal(twoLines, `pir find --resume ${RUN} --background $'first line\\nit\\'s a second \\\\ line\\nthird'`);
   assert.equal(shellQuote("it's"), "'it'\\''s'", "an embedded quote is closed, escaped and reopened");
+});
+
+// Bash is not on every host this suite runs on: Windows has none on PATH, nor does a minimal container (dogfood F-501).
+const bashOnPath = (() => {
+  try {
+    execFileSync("bash", ["-c", "true"], { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+})();
+
+test("resumeCommand: bash reads a background with line breaks back as the text it was (dogfood F-388)", { skip: bashOnPath ? false : "bash is not on PATH" }, () => {
+  const text = "first line\nit's a second \\ line\nthird";
+  const command = resumeCommand(RUN, {}, "change", { background: text });
+  assert.equal(execFileSync("bash", ["-c", `printf '%s' ${command.slice(command.indexOf("--background ") + "--background ".length)}`], { encoding: "utf8" }), text, "bash reads the text back as it was");
 });
 
 test("resumeCommand: the command an incomplete result prints", () => {
@@ -183,6 +205,20 @@ test("resumeCommand: the command an incomplete result prints", () => {
 test("resolveResume: a run that cannot be continued is refused with the reason", async () => {
   await assert.rejects(resolveResume(memoryWith({ stored: null }), request()), /has no checkpoint to continue from/);
   await assert.rejects(resolveResume(memoryWith({ stored: { ...checkpoint(), schemaVersion: 7 } }), request()), /cannot read \(schema 7/);
+  // The identity is compared before anything starts, so a payload without one is not a checkpoint this build can read (dogfood F-283).
+  assert.equal(isRunCheckpoint({ ...checkpoint(), identity: undefined }), false);
+  assert.equal(isRunCheckpoint({ ...checkpoint(), identity: { ...identity(), plugins: "typescript" } }), false);
+  // … as are the parts of it the comparison and the resumed options read (dogfood F-348).
+  assert.equal(isRunCheckpoint({ ...checkpoint(), identity: { ...identity(), build: undefined } }), false);
+  assert.equal(isRunCheckpoint({ ...checkpoint(), identity: { ...identity(), head: undefined } }), false);
+  assert.equal(isRunCheckpoint({ ...checkpoint(), options: undefined }), false);
+  // … and every field of it the comparison reads is of its kind, as is every limit the resume inherits: a missing one would be compared — a raw error — or inherited as none (dogfood F-416).
+  assert.equal(isRunCheckpoint({ ...checkpoint(), identity: { ...identity(), projectRulesHash: 5 } }), false);
+  assert.equal(isRunCheckpoint({ ...checkpoint(), identity: { ...identity(), plugins: ["typescript", 7] } }), false);
+  assert.equal(isRunCheckpoint({ ...checkpoint(), limits: { ...limits(), maxFindings: undefined } }), false);
+  assert.equal(isRunCheckpoint({ ...checkpoint(), limits: { ...limits(), maxRounds: "3" } }), false);
+  await assert.rejects(resolveResume(memoryWith({ stored: { ...checkpoint(), limits: { ...limits(), maxTokens: undefined } } }), request()), /cannot read \(schema 1: its content is not a checkpoint/);
+  await assert.rejects(resolveResume(memoryWith({ stored: { ...checkpoint(), identity: undefined } }), request()), /cannot read \(schema 1/);
   await assert.rejects(resolveResume(memoryWith({ resumable: false, row: runRow({ status: "completed" }) }), request()), /is complete: there is nothing to continue/);
   // Incomplete with nothing a resume can pick up: a run whose reviewer signaled completion with an empty queue, whatever stop reason it carries (the cap is checked before completion).
   await assert.rejects(resolveResume(memoryWith({ resumable: false, stored: checkpoint({ stoppedBecause: "max findings reached (10)" }) }), request()), /has nothing a resume can continue: its reviewer signaled completion/);
@@ -312,10 +348,13 @@ test("isFindLoopState: the parts the resume path reads are checked, and a queue 
   };
   assert.equal(isFindLoopState({ ...loop, known: [candidate], pending: [{ index: 0 }] }), true);
   assert.equal(isFindLoopState({ ...loop, known: [candidate], pending: [{ index: 1 }] }), false, "a place past the end of known");
-  assert.equal(isFindLoopState({ ...loop, pending: [{ index: 0.5 }] }), false);
+  assert.equal(isFindLoopState({ ...loop, known: [candidate], pending: [{ index: 0.5 }] }), false, "a queue place is a whole number: the bound alone would not say so (dogfood F-298)");
+  assert.equal(isFindLoopState({ ...loop, known: [{ ...candidate, identity: { ...candidate.identity, normalizedClaim: undefined } }] }), false, "a candidate dedup cannot read is not one the resume starts with (dogfood F-283)");
+  assert.equal(isFindLoopState({ ...loop, changeCoverage: { paged: [], delivered: [["a\u00000", [0]]], deliveryOnly: [], reads: [] } }), false, "a delivered interval is a pair of bounds (dogfood F-283)");
+  assert.equal(isFindLoopState({ ...loop, changeCoverage: { paged: [], delivered: [], deliveryOnly: [], reads: [["a", [{ start: 1, end: "9" }]]] } }), false, "a read window ends in a number or nothing (dogfood F-283)");
   assert.equal(isFindLoopState({ ...loop, known: [{ displayId: "F-101" }] }), false, "a candidate without an identity is not one dedup can read");
   assert.equal(isFindLoopState({ ...loop, review: { ...loop.review, focus: "x" } }), false);
-  assert.equal(isFindLoopState({ ...loop, changeCoverage: { paged: "x" } }), false);
+  assert.equal(isFindLoopState({ ...loop, changeCoverage: { paged: "x", delivered: [], deliveryOnly: [], reads: [] } }), false, "the paged list is an array: the other three are all present, so this one clause decides (dogfood F-298)");
   assert.equal(isFindLoopState(null), false);
 });
 
@@ -358,4 +397,15 @@ test("resolveResume: an audit's given head must be its own snapshot commit, and 
     resolveResume(memoryWith({ stored, row, resumable: false }), request({ mode: "audit" })),
     /has nothing a resume can continue: no work unit is left to run and no candidate awaits verification — start a new audit$/,
   );
+});
+
+test("compareResumeIdentity: language packs are compared as a set — a manual reorder is the same identity (dogfood F-273)", () => {
+  const typescript = { name: "typescript", version: "1.1.0", activation: "manual", title: "TypeScript", markerFiles: [], reviewerGuidance: "", verifierGuidance: "" };
+  const golang = { name: "golang", version: "1.1.0", activation: "manual", title: "Go", markerFiles: [], reviewerGuidance: "", verifierGuidance: "" };
+  // The same packs named in the other order: nothing differs.
+  assert.deepEqual(compareResumeIdentity(identity({ plugins: [typescript, golang] }), identity({ plugins: [golang, typescript] })), { mismatches: [], buildChanged: null });
+  // A pack actually missing is still refused, with the set difference named.
+  const { mismatches } = compareResumeIdentity(identity({ plugins: [typescript, golang] }), identity({ plugins: [golang] }));
+  assert.equal(mismatches.length, 1);
+  assert.match(mismatches[0], /^language packs: the run started with \[typescript@1\.1\.0:manual, golang@1\.1\.0:manual\], this invocation resolves \[golang@1\.1\.0:manual\] — no longer active: typescript@1\.1\.0:manual$/);
 });

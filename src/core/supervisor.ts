@@ -177,9 +177,12 @@ export interface FindOutcome {
   /**
    * ADR 0029 Part I: a resume would be accepted for this run — it stopped
    * incomplete with work a resume can pick up: discovery still open
-   * (`needsReview`) or candidates queued. A run whose reviewer signaled
-   * completion with an empty queue has nothing, however it stopped and
-   * whatever it is incomplete for: the preflight stops it at once.
+   * (`needsReview`), candidates queued, or diff no session has read whose
+   * coverage pass a ceiling refused. Work left is one thing and a resume that
+   * stops at once another: a run at its round cap with discovery open is
+   * resumable, and a bare resume of it is refused until the rounds are raised.
+   * A run whose reviewer signaled completion with an empty queue and the diff
+   * read has nothing, however it stopped and whatever it is incomplete for.
    */
   resumable: boolean;
   /** ADR 0029 Part I: this invocation continued an earlier segment of the run (`--resume`); false for a run that started here. */
@@ -1134,6 +1137,8 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
   // (`pir feedback` between two segments). The restored verdict takes the
   // row's status, so the counts, the verdict and the cap read what the report
   // shows (dogfood F-275); the row itself is never rewritten.
+  // A queued candidate the user decided against stays out of the report, but a session of an earlier segment recorded it: it and its row travel to the id maps, or that session's transcript loses the id (dogfood F-322). They are the checkpoint's too, or a segment resumed after the one that dropped them would remap those transcripts without them (dogfood F-469).
+  const decided: typeof state.pending = loop?.decided ? [...loop.decided] : [];
   if (loop) {
     for (const finding of state.verified) {
       const row = finding.rowId === undefined ? null : deps.memory.findings.get(finding.rowId);
@@ -1157,9 +1162,14 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
         return true;
       }
       if (row.status === "confirmed") state.verified.push({ ...candidate, status: "confirmed", severity: row.severity as VerifiedFinding["severity"], memoryMatches: [] });
+      else decided.push(candidate);
       return false;
     });
   }
+  const decidedRows = decided.flatMap((candidate) => {
+    const row = candidate.rowId === undefined ? null : deps.memory.findings.get(candidate.rowId);
+    return row ? [row] : [];
+  });
   const transcriptDir = transcriptsEnabled() ? runTranscriptDir(deps.memory.store.dbPath, run.id) : undefined;
   // A resumed run reports the whole run: its first segment's start, and the time every segment was active.
   const startedAtMs = resume ? resume.checkpoint.startedAt : Date.now();
@@ -1336,6 +1346,7 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
         const rowId = rows?.pendingFindings[index]?.id ?? candidate.rowId;
         return { index: state.known.indexOf(candidate), ...(rowId !== undefined ? { rowId } : {}) };
       }),
+      decided,
       verified: state.verified.map((finding, index) => ({ ...finding, ...(rows?.persisted[index] ? { rowId: rows.persisted[index]!.id } : {}) })),
       changeCoverage: changeCoverage.exportState(),
     },
@@ -1486,8 +1497,8 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
     // The one stop that is no refusal: a review its reviewer completed, on a row still `running`. The process died after
     // its last round boundary and before it wrote the run down — that boundary's checkpoint says resumable, and the
     // verified findings exist nowhere but in it. Refused, the run could never be written down; the resumed segment runs
-    // no session, its loop stops at once, and the terminal path writes the run down (dogfood F-343).
-    const diedBeforeWritingDown = first.kind === "stop" && first.reason === "reviewer signaled completion" && resume.run.status === "running";
+    // no session, its loop stops at once, and the terminal path writes the run down (dogfood F-343). What tells the crash is the review being over — its reviewer done, nothing queued — not the loop's wording of it: at the findings cap the loop says the cap first, completion or not (dogfood F-372).
+    const diedBeforeWritingDown = first.kind === "stop" && resume.run.status === "running" && !needsReview && state.pending.length === 0;
     if (first.kind === "stop" && !diedBeforeWritingDown) {
       throw new ResumeRefusedError(wouldStopMessage(run.id, first.reason, {
         mode: "change", stoppedBecause: first.reason, roundsUsed: state.round, limits,
@@ -1737,7 +1748,7 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
     // findings twice.
     deps.memory.store.transaction(() => {
       const failureRows = persistFindings(deps.memory, run.id, state);
-      mapSessionFindingIds(sessionFiles, [...failureRows.persisted, ...failureRows.pendingFindings], [...state.verified, ...state.pending]);
+      mapSessionFindingIds(sessionFiles, [...failureRows.persisted, ...failureRows.pendingFindings, ...decidedRows], [...state.verified, ...state.pending, ...decided]);
       deps.memory.findings.finishRun(run.id, {
         rounds: state.round, candidates: state.known.length, confirmed: state.verified.filter((f) => f.status === "confirmed").length,
         rejected: state.verified.filter((f) => f.status === "rejected").length, uncertain: state.verified.filter((f) => f.status === "uncertain").length,
@@ -1797,7 +1808,7 @@ export async function findIssues(deps: FindDeps): Promise<FindOutcome> {
   // write the findings twice.
   const { persisted, pendingFindings } = deps.memory.store.transaction(() => {
     const rows = persistFindings(deps.memory, run.id, state);
-    mapSessionFindingIds(sessionFiles, [...rows.persisted, ...rows.pendingFindings], [...state.verified, ...state.pending]);
+    mapSessionFindingIds(sessionFiles, [...rows.persisted, ...rows.pendingFindings, ...decidedRows], [...state.verified, ...state.pending, ...decided]);
     deps.memory.findings.finishRun(run.id, {
       rounds: state.round, candidates: state.known.length,
       confirmed: state.verified.filter((f) => f.status === "confirmed").length,

@@ -112,9 +112,10 @@ export function resumeFlags(resume: RunResumeView, draft: ResumeDraft): { flags:
   return { flags, errors };
 }
 
-/** A value the way a POSIX shell reads it literally — the quoting the CLI's printed `resume:` command uses (`shellQuote` in src/core/resume.ts). */
+/** A value the way a POSIX shell reads it literally — the quoting the CLI's printed `resume:` command uses (`shellQuote` in src/core/resume.ts), kept the same line for line: in single quotes, and `$'…'` for one with line breaks, which would else break a one-line command. */
 export function shellQuote(value: string): string {
-  return `'${value.replace(/'/g, "'\\''")}'`;
+  if (!/[\r\n]/.test(value)) return `'${value.replace(/'/g, "'\\''")}'`;
+  return `$'${value.replace(/\\/g, "\\\\").replace(/'/g, "\\'").replace(/\r/g, "\\r").replace(/\n/g, "\\n")}'`;
 }
 
 /** The local command the dialog shows: `pir find --resume <run id> <flags>`, or `pir audit --resume` for an audit. */
